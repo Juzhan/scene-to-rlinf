@@ -41,10 +41,49 @@ def actuated(node):
         factory, factory_capabilities(factory), field('parameters') or {}))
 
 
+def coupled_followers(node):
+    """Joints that follow another joint (``usd_object.couplings``): the linkage moves them, a target would not.
+
+    ``node`` is a scene description node or a scene.yaml entity."""
+    from collections.abc import Mapping
+    parameters = node.get('parameters') if isinstance(node, Mapping) else getattr(node, 'parameters', None)
+    couplings = (parameters or {}).get('couplings') if isinstance(parameters, Mapping) else None
+    return set(couplings) if isinstance(couplings, Mapping) else set()
+
+
+def driven_joints(node, path):
+    """Movable joints a target of this robot names: all of them, or, with couplings, the ones not following
+    another (a gripper's fingers follow its drive joint)."""
+    followers = coupled_followers(node)
+    if not followers:
+        return ['.*']
+    from collections.abc import Mapping
+    parameters = node.get('parameters') if isinstance(node, Mapping) else getattr(node, 'parameters', None)
+    usd = (parameters or {}).get('usd_path') if isinstance(parameters, Mapping) else None
+    from shared.asset_formats import recorded_joint_order
+    joints = list(recorded_joint_order(usd) or ()) if isinstance(usd, str) and usd else []
+    if not joints and isinstance(usd, str) and usd:
+        try:  # a file no ASSET.json lists (e.g. the Isaac importer's own output): read its joints
+            from shared.asset_formats import usd_joint_order
+            joints = list(usd_joint_order(usd))
+        except ModuleNotFoundError:  # core alone: no pxr to read the file with
+            joints = []
+    if not joints:
+        raise ValueError(f'{path}: couplings are recorded without a joint list; convert the asset '
+                         f'(run.py asset convert, so its ASSET.json carries joint_order) or run this where pxr '
+                         f'is installed (the import group) to read the USD')
+    missing = followers - set(joints)
+    if missing:
+        raise ValueError(f'{path}: couplings name joints the asset does not have: {", ".join(sorted(missing))}')
+    return [joint for joint in joints if joint not in followers]
+
+
 def automatic_outputs(world, modes=None):
-    """One control target per robot of the scene, named after it, driving all its joints in the order of its
-    joint readings (obs.<robot>.joint_position). ``modes`` (control.modes) gives a robot velocity or effort
-    targets, or ``none``: not driven by the policy (it keeps its default targets)."""
+    """One control target per robot of the scene, named after it, driving its joints in the order of its
+    joint readings (obs.<robot>.joint_position) except the ones that follow another joint through
+    ``couplings``: a coupled gripper is driven at its drive joint and its fingers move with it.
+    ``modes`` (control.modes) gives a robot velocity or effort targets, or ``none``: not driven by the
+    policy (it keeps its default targets)."""
     modes = dict(modes or {})
     if not isinstance(modes, dict) or any(mode not in (*CONTROL_MODES, 'none') for mode in modes.values()):
         raise ValueError(f'policy.modes (control.modes) maps robot names to one of {", ".join((*CONTROL_MODES, "none"))}')
@@ -55,10 +94,29 @@ def automatic_outputs(world, modes=None):
         key = path.split('/', 1)[1].replace('/', '__')
         mode = modes.pop(key, 'joint_position')
         if mode != 'none':
-            outputs[key] = {'type': mode, 'asset_name': key, 'joint_names': ['.*']}
+            outputs[key] = {'type': mode, 'asset_name': key, 'joint_names': driven_joints(node, path)}
     if modes:
         raise ValueError(f'policy.modes (control.modes) names entities that are not robots: {", ".join(sorted(modes))}')
     return outputs
+
+
+def _reject_coupled_followers(outputs, world):
+    """A follower joint takes no target of its own: the linkage moves it (``usd_object.couplings``)."""
+    from shared.assembly.properties import joint_selected
+    index = world.index()
+    for name, output in outputs.items():
+        entity = output.get('asset_name') if isinstance(output, dict) else None
+        node = next((candidate for path, (candidate, _) in index.items()
+                     if path.split('/', 1)[-1].replace('/', '__') == entity), None)
+        followers = coupled_followers(node) if node is not None else set()
+        if not followers:
+            continue
+        patterns = output.get('joint_names') or ()
+        hit = sorted({follower for follower in followers
+                      for pattern in patterns if joint_selected(pattern, follower)})
+        if hit:
+            raise ValueError(f'{entity}: {", ".join(hit)} follow another joint through couplings; leave them out of '
+                             f'the control target (the linkage moves them) and keep the leader joint')
 
 
 def effective_outputs(control, world):
@@ -67,6 +125,7 @@ def effective_outputs(control, world):
     if 'output' in control:
         if 'modes' in control:
             raise ValueError('policy.modes applies to automatic targets; with policy.output (control.output) set the type per target')
+        _reject_coupled_followers(control['output'], world)
         return control['output']
     return automatic_outputs(world, control.get('modes'))
 

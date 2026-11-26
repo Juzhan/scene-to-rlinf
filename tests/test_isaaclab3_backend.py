@@ -107,6 +107,20 @@ def test_height_scanner_targets_the_global_world_only(tmp_path):
             validate(world, settings)
 
 
+def test_actuators_skip_joints_that_follow_another():
+    """A coupled follower is moved by its linkage: an implicit PD group must not command it, and a pattern
+    that only matches followers drops its group."""
+    from shared.backends.isaaclab3.assets import _pd_actuators
+    joints = ['drive_joint', 'left_finger_joint', 'right_finger_joint']
+    groups = _pd_actuators('gripper.usd', {'.*': {'stiffness': 100., 'damping': 10.}}, joints,
+                           {'left_finger_joint', 'right_finger_joint'})
+    assert list(groups) == ['drive_0'] and groups['drive_0'].joint_names_expr == ['drive_joint']
+    assert _pd_actuators('gripper.usd', {'.*': {'stiffness': 1.}}, ['left_finger_joint'],
+                         {'left_finger_joint'}) == {}
+    with pytest.raises(ValueError, match='matches no movable joint'):
+        _pd_actuators('gripper.usd', {'wrist_.*': {'stiffness': 1.}}, joints, set())
+
+
 def test_an_unreadable_usd_names_the_entity_and_file(tmp_path):
     """A missing or empty asset must not surface later as a mount body that the USD does not have."""
     import yaml

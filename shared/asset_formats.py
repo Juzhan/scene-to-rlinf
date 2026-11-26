@@ -2060,6 +2060,11 @@ def joint_coupling_layer(path, couplings):
         edited.CreateAttribute(f'physxMimicJoint:{instance}:offset', Sdf.ValueTypeNames.Float).Set(-edit['offset'])
         edited.CreateRelationship(f'physxMimicJoint:{instance}:referenceJoint').SetTargets([leader.GetPath()])
         edited.CreateAttribute(f'physxMimicJoint:{instance}:referenceJointAxis', Sdf.ValueTypeNames.Token).Set(axis(leader))
+        # A follower takes no drive of its own: the asset may author one (the Isaac importer writes 625 N·m/rad for
+        # every joint of a URDF), and a position drive would fight the linkage it is supposed to follow.
+        drive = UsdPhysics.DriveAPI.Apply(edited, 'angular' if instance.startswith('rot') else 'linear')
+        drive.CreateStiffnessAttr(0.0)
+        drive.CreateDampingAttr(0.0)
     del out, stage, joints  # no stage recomposes the layer once its path turns relative
     layer.subLayerPaths[0] = os.path.relpath(path, output.parent)
     staging = output.with_suffix(f'.{os.getpid()}.usda')

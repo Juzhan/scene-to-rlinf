@@ -1168,7 +1168,7 @@
         + '按这里选的方式（位置 / 速度 / 力矩）下发；“不控制”的机器人保持默认姿态', driven.length > 0)
       + `<div class="rl-comp rl-targets"><div class="top"><strong>控制对象</strong><span class="grow"></span></div>${s.robots.map(r =>
         `<div class="rl-robot${r.mode === 'none' ? ' none' : ''}"><span class="ico">${svg(ICON.robot)}</span>
-          <span class="nm" data-path="${esc(r.path || '')}">${esc(r.key)}</span><em>${r.joints ? `${r.joints} 个关节` : ''}</em>
+          <span class="nm" data-path="${esc(r.path || '')}">${esc(r.key)}</span><em>${r.joints ? `${r.joints} 个关节${r.followers ? ` +${r.followers} 联动跟随` : ''}` : ''}</em>
           ${dd(MODES, r.mode, mode => act('outliner/mode', {id: 'entity:' + r.path, mode}), {disabled: !s.automatic || !r.path})}</div>`).join('')}</div>` : '';
     const train = two ? `<div class="rl-field"><span class="rl-lbl">训练</span><div class="rl-seg">${layers.map(c =>
       `<button data-train="${c.role}" class="${c.trained ? 'on' : ''}">${c.trained ? '🔥 ' : ''}${esc(roleName(c.role))}</button>`).join('')}</div></div>` : '';

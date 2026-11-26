@@ -2637,7 +2637,8 @@ class Editor:
                        for key in self.observation_order.get(role, []) if self.observation_enabled.get((role, key))]}
             for role, saved in components.items()]
         context['robots'] = [{'key': key, 'path': self.native_path(key), 'mode': mode,
-                              'joints': len(self.joint_rows(self.native_path(key))) if self.native_path(key) else None}
+                              'joints': len(self.driven_joint_rows(self.native_path(key))) if self.native_path(key) else None,
+                              'followers': len(self._couplings(self.native_path(key)) or {}) if self.native_path(key) else 0}
                              for key, mode in modes.items()]
         owner = self.selected
         if owner and owner[0] == 'entity' and owner[1] in self.items:
@@ -3437,6 +3438,12 @@ class Editor:
                 entry['changes']['initial_state'] = state
             self._apply(payload)
             self.report(f'{joint} 初始值 {value:.3f}')
+
+    def driven_joint_rows(self, path):
+        """Joint rows a target drives: the joints that do not follow another through ``couplings`` (a gripper
+        is driven at its drive joint; its fingers move with it and are read, not commanded)."""
+        followers = self._couplings(path) or {}
+        return [row for row in self.joint_rows(path) if row['name'] not in followers]
 
     def _couplings(self, path):
         """{follower: {leader, ratio, offset}} of an entity whose factory takes ``couplings``; None if it takes none."""

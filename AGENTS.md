@@ -89,7 +89,7 @@
   不为普通任务强制引入状态类。Task 与观察读取独立，模型反馈不经过 Task 缓存。
 - 新 Python Task 项目不接受 scene.yaml 中的 task/variables 评价配置，不保留双重配置入口。
   原公式引擎不是新模板要求，未迁移历史实验的运行记录不重写。
-- 控制按机器人自动：每台机器人的全部关节受策略控制，`policy.modes` 只写例外（速度/力矩/不控制）；decode_action 返回实际单位目标，缩放/偏移在模型代码完成。频率由各层的 period 声明。
+- 控制按机器人自动：每台机器人的关节受策略控制，`usd_object.couplings` 里跟随别的关节的不在其列（不建执行器、USD 驱动清零，只有主动关节下令）；`policy.modes` 只写例外（速度/力矩/不控制）；decode_action 返回实际单位目标，缩放/偏移在模型代码完成。频率由各层的 period 声明。
 - targets 是实体的显式固定期望值。点、方向、矩形、长方体等空间量是 `entities` 中 `kind: abstract` 的抽象体：
   与物体同等地添加、选中、编辑、删除和选作观察（`<名>.position/orientation`，另有 size 或 direction），
   只是没有模型和物理。没有 goal/随机区域类型，含义由 Task 或模型代码决定；不再有 `regions:` 段。
@@ -186,8 +186,10 @@
 
 ## 机器人控制（按机器人自动）
 
-- 场景里每台机器人（资产能力含 articulation 或 `kind: robot`，非 kinematic）的全部关节都受策略控制，默认关节位置目标
-  （`shared/assembly/control.py` `automatic_outputs`）。柜子、门等只有 joint_state 的铰接物体不受控。编辑器里是策略卡片末尾的“控制对象”。
+- 场景里每台机器人（资产能力含 articulation 或 `kind: robot`，非 kinematic）的关节都受策略控制，默认关节位置目标
+  （`shared/assembly/control.py` `automatic_outputs`）。有了 `usd_object.couplings`，跟随别的关节的那些不在控制之列：
+  目标只列主动关节，跟随关节既没有执行器、导入器/资产写在它上面的驱动也被清零（`joint_coupling_layer`），由联动带着动，
+  读数与观察照旧有它。柜子、门等只有 joint_state 的铰接物体不受控。编辑器里是策略卡片末尾的“控制对象”（显示为“N 个关节 +M 联动跟随”）。
 - `policy.modes`（可选）只写例外：`<机器人>: joint_velocity | joint_effort | none`；`none` 表示不受策略控制（保持默认目标，
   如由场景运动驱动的机器人）。modes 写了非机器人或未知模式时报错。
 - `policy.decode` 引用 policy.py 中的 decode_action(action, obs)，返回 `{机器人名: Tensor[B, 关节数]}`，每台受控机器人一项、

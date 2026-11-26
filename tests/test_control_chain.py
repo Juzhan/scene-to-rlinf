@@ -233,4 +233,15 @@ def test_without_control_output_every_robot_is_driven_by_name():
                                 backend='isaaclab3', world=world)
     assert result['control']['output'] == outputs and 'modes' not in result['control']
 
+def test_a_coupled_gripper_is_driven_at_its_leader_only():
+    """zz_dual_arm_microwave: five finger joints follow the gripper's drive joint (usd_object.couplings), so a
+    policy target names that one joint; the followers are read and move with the linkage, not commanded."""
+    from shared.assembly.control import automatic_outputs
+    from shared.assembly.layout import load_world_spec
+    world = load_world_spec(ROOT / 'projects/zz_dual_arm_microwave/scene.yaml')
+    outputs = automatic_outputs(world, {'M20': 'none', 'xarm7': 'none'})
+    assert outputs['gripper'] == {'type': 'joint_position', 'asset_name': 'gripper', 'joint_names': ['drive_joint']}
+    assert outputs['piper_x']['joint_names'] == ['.*']  # no couplings: every joint takes a target
+
+
 pytestmark = pytest.mark.group_isaaclab3  # runs in the [isaaclab3] dependency group

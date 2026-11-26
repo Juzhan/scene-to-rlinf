@@ -674,6 +674,8 @@ def test_a_coupled_joint_follows_its_leader_through_the_physx_mimic_schema(tmp_p
     for name, axis in (('pedal', 'Y'), ('lid', 'Y'), ('drawer', 'X')):
         joint = (UsdPhysics.PrismaticJoint if name == 'drawer' else UsdPhysics.RevoluteJoint).Define(stage, f'/bin/{name}')
         joint.CreateAxisAttr(axis)
+    for name, stiffness in (('pedal', 100.0), ('lid', 625.0)):  # the importer writes a drive for every joint
+        UsdPhysics.DriveAPI.Apply(stage.GetPrimAtPath(f'/bin/{name}'), 'angular').CreateStiffnessAttr(stiffness)
     stage.GetRootLayer().Save()
     layer = joint_coupling_layer(tmp_path / 'bin.usda', {'lid': {'leader': 'pedal', 'ratio': -6.4, 'offset': .1}})
     coupled = Usd.Stage.Open(str(layer))
@@ -683,6 +685,10 @@ def test_a_coupled_joint_follows_its_leader_through_the_physx_mimic_schema(tmp_p
     assert lid.GetAttribute('physxMimicJoint:rotY:gearing').Get() == pytest.approx(6.4)
     assert lid.GetAttribute('physxMimicJoint:rotY:offset').Get() == pytest.approx(-.1)
     assert lid.GetRelationship('physxMimicJoint:rotY:referenceJoint').GetTargets() == ['/bin/pedal']
+    # The follower takes no drive of its own (the linkage moves it); the leader keeps the one it authors.
+    assert UsdPhysics.DriveAPI.Get(lid, 'angular').GetStiffnessAttr().Get() == 0.0
+    pedal = coupled.GetPrimAtPath('/bin/pedal')
+    assert UsdPhysics.DriveAPI.Get(pedal, 'angular').GetStiffnessAttr().Get() == 100.0
     for couplings, match in (({'lid': {'leader': 'lid'}}, 'itself'), ({'lid': {'leader': 'pedal'}, 'pedal': {'leader': 'drawer'}}, 'follows another'),
                              ({'lid': {'leader': 'door'}}, 'unknown joint')):
         with pytest.raises(ValueError, match=match):

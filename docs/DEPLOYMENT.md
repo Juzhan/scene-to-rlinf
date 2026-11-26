@@ -138,8 +138,8 @@ bash run.sh evaluate my_task env.eval.total_num_envs=16
 
 | 文件 | 写什么 |
 | --- | --- |
-| `scene.yaml` | 实体、抽象体，`policy`（一层或两层：模型、频率、输入；机器人的全部关节自动受控，`policy.modes` 写例外）；用编辑器或终端修改 |
-| `policy.py` | 每层一个 PyTorch 模块（`forward(obs)` 返回动作；PPO 的动作噪声和价值网络由框架补上），`decode_action`（动作 → 每台机器人全部关节的实际单位目标），可选 `initial_action` |
+| `scene.yaml` | 实体、抽象体，`policy`（一层或两层：模型、频率、输入；机器人的关节自动受控，`policy.modes` 写例外，`couplings` 的跟随关节不单独下令）；用编辑器或终端修改 |
+| `policy.py` | 每层一个 PyTorch 模块（`forward(obs)` 返回动作；PPO 的动作噪声和价值网络由框架补上），`decode_action`（动作 → 每台机器人受控关节的实际单位目标；联动跟随的关节不在其中），可选 `initial_action` |
 | `task.py` | `evaluate(obs)` 或 `Task.evaluate(self, obs)`：返回 reward / success / failure / metrics，可选 `set`；跨步状态用 `reset(env_ids)` 或 `TaskMemory` |
 | `train.yaml` | 后端与物理引擎、环境数、回合长度、PPO 参数、模型参数 |
 
@@ -220,7 +220,7 @@ piper_pick 在 Newton 上从头训练（带质量/摩擦随机化）后，在 7 
 - 项目只描述场景、观察、动作和任务：模型通过 `obs.robot.joint_position` 这样的对象属性读取张量，
   不依赖字段字符串或拼接好的状态向量；`observation.py` 由场景生成，给出形状、单位和坐标系。
 - Task 用 Python/Torch 直接写奖励、成功和失败；场景配置不承担任务语义。
-- 策略默认一层，需要不同频率或现成模型时增加一层（`policy.layers`，两层时 `train` 选择训练哪层）；层的结果由 policy.py 定义，每台机器人的全部关节自动受控（`policy.modes` 写速度、力矩或不控制的例外），换算在 `decode_action` 中完成。
+- 策略默认一层，需要不同频率或现成模型时增加一层（`policy.layers`，两层时 `train` 选择训练哪层）；层的结果由 policy.py 定义，每台机器人的关节自动受控（`policy.modes` 写速度、力矩或不控制的例外；`usd_object.couplings` 的跟随关节不单独下令），换算在 `decode_action` 中完成。
 - 后端相关代码都在 `shared/backends/<后端>/`，上层只调用各后端的同名钩子，不写 `if backend == ...`；
   某后端不支持的能力在钩子内明确报错。
 - 不修改第三方源码，不用全局 monkey patch；需要的补充放在共享接入层。

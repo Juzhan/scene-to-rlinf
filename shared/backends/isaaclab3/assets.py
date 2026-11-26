@@ -267,16 +267,27 @@ def franka_panda(fix_root_link=True, tracking: FrankaTracking = 'native'):
     return config
 
 
-def _pd_actuators(usd_path, actuators):
-    """Implicit PD actuator groups of usd_object(actuators=...), one per joint-name pattern."""
+def _pd_actuators(usd_path, actuators, joints, followers=()):
+    """Implicit PD actuator groups of usd_object(actuators=...), one per joint-name pattern.
+
+    A joint that follows another through ``couplings`` takes no drive of its own: the linkage moves it, and a
+    position target would fight the constraint. Such joints are left out of the groups; a pattern that only
+    matches them drops its group."""
+    import re
     from isaaclab.actuators import ImplicitActuatorCfg
     groups = {}
     for index, (pattern, gains) in enumerate((actuators or {}).items()):
         if not isinstance(gains, dict) or 'stiffness' not in gains or set(gains) - {'stiffness', 'damping', 'effort_limit'}:
             raise ValueError(f'{usd_path}: actuators[{pattern!r}] takes stiffness, damping and an optional effort_limit')
+        matched = [joint for joint in joints if re.fullmatch(pattern, joint)]
+        if not matched:
+            raise ValueError(f'{usd_path}: actuators[{pattern!r}] matches no movable joint; joints: {", ".join(joints)}')
+        names = [joint for joint in matched if joint not in followers]
+        if not names:
+            continue  # every joint it matches follows another one
         limit = gains.get('effort_limit')
         groups[f'drive_{index}'] = ImplicitActuatorCfg(
-            joint_names_expr=[pattern], stiffness=float(gains['stiffness']), damping=float(gains.get('damping', 0.0)),
+            joint_names_expr=names, stiffness=float(gains['stiffness']), damping=float(gains.get('damping', 0.0)),
             joint_effort_limit=None if limit is None else float(limit))
     return groups
 
@@ -300,7 +311,9 @@ def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dic
     ``{stiffness, damping, effort_limit?}`` (N·m/rad and N·m·s/rad, prismatic N/m and N·s/m; the limit
     defaults to the USD's), Isaac Lab implicit PD actuators following the position targets (the executor's,
     or the default pose of a robot set to ``none``). Without it the joints follow only the USD's drives, so
-    an imported robot whose USD authors no stiffness hangs limp.
+    an imported robot whose USD authors no stiffness hangs limp. A joint that ``couplings`` makes follow
+    another takes no actuator of its own: its own drive (the one the USD authors) is zeroed and the linkage
+    moves it.
     ``exclude`` lists prims (relative to the default prim) left out, e.g. objects removed from an indoor
     scene in the editor, and ``moved`` gives objects another pose, still static (object -> ``{position,
     orientation}`` in the entity frame; ``scene_edit_layer``, shared/assembly/composition.py).
@@ -359,7 +372,8 @@ def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dic
         elif outside := usd_zero_outside_limits(path):
             # A joint that cannot be at 0 starts at its nearest limit (a scene's initial_state may set others).
             initial.joint_pos = {name: outside.get(name, 0.) for name in joints}
-        return ArticulationCfg(prim_path="", spawn=spawn, init_state=initial, actuators=_pd_actuators(usd_path, actuators))
+        return ArticulationCfg(prim_path="", spawn=spawn, init_state=initial,
+                               actuators=_pd_actuators(usd_path, actuators, joints, set(couplings or ())))
     if actuators:
         raise ValueError(f'{usd_path}: actuators drive movable joints; this object has none')
     if structure == 'static' and mass is None:
