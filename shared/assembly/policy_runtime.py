@@ -5,8 +5,91 @@ import torch
 from .control import load_factory, component_observations
 
 
+class ObservationNoise:
+    """The sensor model ``randomization.<entity>.observation_noise`` puts on one policy input (never on the Task).
+
+    Per element: a bias drawn at every reset, a drift that wanders as an Ornstein-Uhlenbeck process (standard
+    deviation ``drift``, time constant ``drift_time`` s) and white noise, the last two advanced once per decision
+    of the layer, so the policy and its decode see the same value within a decision. Uses torch's seeded RNG."""
+
+    def __init__(self, terms, example, period):
+        self.bias_std, self.drift_std, self.white_std = (float(terms.get(k, 0.)) for k in ('bias', 'drift', 'white'))
+        time = float(terms.get('drift_time') or 0.)
+        self.decay = float(torch.exp(torch.tensor(-period / time))) if self.drift_std and time > 0 else 0.
+        zeros = torch.zeros_like(example, dtype=torch.float32 if not example.is_floating_point() else example.dtype)
+        self.bias, self.drift, self.offset = zeros.clone(), zeros.clone(), zeros.clone()
+        self.reset(None)
+
+    def _rows(self, rows):
+        if rows is None or rows is True:
+            return slice(None)
+        return rows
+
+    def reset(self, env_ids):
+        rows = self._rows(env_ids)
+        shape = self.bias[rows].shape
+        self.bias[rows] = self.bias_std * torch.randn(shape, device=self.bias.device, dtype=self.bias.dtype)
+        self.drift[rows] = self.drift_std * torch.randn(shape, device=self.bias.device, dtype=self.bias.dtype)
+        self._draw(rows)
+
+    def advance(self, rows=None):
+        rows = self._rows(rows)
+        shape = self.drift[rows].shape
+        noise = torch.randn(shape, device=self.drift.device, dtype=self.drift.dtype)
+        self.drift[rows] = self.decay * self.drift[rows] + (1 - self.decay ** 2) ** .5 * self.drift_std * noise
+        self._draw(rows)
+
+    def _draw(self, rows):
+        shape = self.offset[rows].shape
+        white = self.white_std * torch.randn(shape, device=self.offset.device, dtype=self.offset.dtype)
+        self.offset[rows] = self.bias[rows] + self.drift[rows] + white
+
+
+class TargetDelay:
+    """``randomization.<robot>.latency``: a robot's decoded joint targets reach its controller ``d`` decisions late,
+    ``d`` drawn per environment from ``[low, high]`` at every reset (torch's seeded RNG). After a reset the first
+    targets fill the whole line, so nothing from the previous episode is ever sent."""
+
+    def __init__(self, ranges, num_envs, device):
+        self.ranges = dict(ranges)
+        self.depth = 1 + max((high for _, high in self.ranges.values()), default=0)
+        self.delays = {key: torch.zeros(num_envs, dtype=torch.long, device=device) for key in self.ranges}
+        self.fresh = torch.ones(num_envs, dtype=torch.bool, device=device)
+        self.lines, self.index = {}, 0
+        self.reset(None)
+
+    def reset(self, env_ids):
+        rows = slice(None) if env_ids is None else env_ids
+        for key, (low, high) in self.ranges.items():
+            count = self.delays[key][rows].shape[0]
+            self.delays[key][rows] = torch.randint(low, high + 1, (count,), device=self.fresh.device)
+        self.fresh[rows] = True
+
+    def __call__(self, targets, robot_of):
+        """``targets`` {endpoint: [B, n]} -> the same, each robot's ``delay`` decisions old."""
+        if not self.ranges:
+            return targets
+        self.index = (self.index + 1) % self.depth
+        delayed = {}
+        for name, value in targets.items():
+            key = robot_of.get(name)
+            if key not in self.delays:
+                delayed[name] = value
+                continue
+            line = self.lines.get(name)
+            if line is None:
+                line = self.lines[name] = value.unsqueeze(0).repeat(self.depth, *([1] * value.dim()))
+            line[self.index] = value
+            line[:, self.fresh] = value[self.fresh].unsqueeze(0)
+            slot = (self.index - self.delays[key]) % self.depth
+            delayed[name] = line[slot, torch.arange(value.shape[0], device=value.device)]
+        self.fresh[:] = False
+        return delayed
+
+
 class ComponentInput:
-    """Read named native tensors without flattening, encoding or adding noise.
+    """Read named native tensors without flattening or encoding; a declared ``observation_noise`` is the only noise
+    added (:class:`ObservationNoise`).
 
     Observations listed in ``history`` are kept as per-environment windows [B, T, ...]
     (oldest -> newest, see shared/assembly/history.py). A window advances once per decision
@@ -28,6 +111,10 @@ class ComponentInput:
                 reader = bind_reader(source)
             self.signals.register(source, Signal(reader))
         current = self.selection.read(self.signals)
+        from shared.assembly.randomization import noise_sources
+        noise = noise_sources(settings.get('_randomization', ()) if isinstance(settings, dict) else ())
+        self.noise = {source: ObservationNoise(noise[source], current[source], float(config.get('period') or 1.))
+                      for source in self.selection.fields if source in noise}
         history = validate_history(config.get('history'), self.selection.fields)
         self.windows = {source: HistoryWindow(current[source], length) for source, length in history.items()}
         self.pending = {source: torch.ones_like(window.count, dtype=torch.bool) for source, window in self.windows.items()}
@@ -37,6 +124,8 @@ class ComponentInput:
     def read(self, source, rows=None):
         """Current value; for a windowed source push it into ``rows`` (None: only show the window)."""
         value = self.signals.read(source)
+        if source in self.noise:
+            value = value + self.noise[source].offset
         window = self.windows.get(source)
         if window is None:
             self.last[source].copy_(value)
@@ -58,14 +147,22 @@ class ComponentInput:
     def mark(self, env_ids=None):
         for pending in self.pending.values():
             pending[slice(None) if env_ids is None else env_ids] = True
+        if env_ids is None:  # the trained layer's decision boundary (FeedbackChain.process)
+            for noise in self.noise.values():
+                noise.advance()
 
     def __call__(self, rows=None):
+        if rows is not None:  # a fixed layer's decision (FeedbackChain._infer)
+            for noise in self.noise.values():
+                noise.advance(rows)
         if not isinstance(self.view_type, type):
             from shared.assembly.objects import ObjectView
             self.view_type = load_factory(self.view_type) if self.view_type else ObjectView
         return self.view_type({source: self.read(source, rows) for source in self.selection.fields}, robots=self.robots)
 
     def reset(self, env_ids):
+        for noise in self.noise.values():
+            noise.reset(env_ids)
         for key, value in self.last.items():
             if key in self.windows:
                 self.windows[key].reset(env_ids)

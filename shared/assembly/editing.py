@@ -1046,9 +1046,18 @@ def apply_edits(path, payload):
     for role, fields in payload.get('components', {}).items():
         _, layers, key = policy_section(document.data)
         component = layers.get(role)
-        editable = {'period'} if key == 'inputs' else {'period', 'dimension'}  # a policy layer's sizes come from its model
+        editable = {'period', 'history'} if key == 'inputs' else {'period', 'dimension', 'history'}  # a layer's sizes come from its model
         if component is None or not isinstance(fields, dict) or fields.keys() - editable:
             raise ValueError('组件只能修改 ' + ' 与 '.join(sorted(editable)))
+        fields = dict(fields)
+        if 'history' in fields:  # {input: frames >= 2}; the inputs it names are checked with them below
+            history = fields.pop('history')
+            if not isinstance(history, dict) or any(type(n) is not int or n < 2 for n in history.values()):
+                raise ValueError(f'{role}.history：每项为保留的帧数（>= 2 的整数；只读当前一帧时不写）')
+            if history:
+                component['history'] = dict(history)
+            else:
+                component.pop('history', None)
         from .control import period_steps
         dt = float(document.data.get('simulation', {}).get('dt', .005))
         if 'period' in fields:

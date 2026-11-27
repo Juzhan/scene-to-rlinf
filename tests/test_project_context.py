@@ -78,6 +78,30 @@ def test_new_environment_is_a_trainable_template_copy(tmp_path, monkeypatch):
         shutil.rmtree(scene.parent.parent, ignore_errors=True)
 
 
+def test_publishing_a_draft_keeps_the_exported_meshes(tmp_path, monkeypatch):
+    """The draft's .cache goes away with its temporary directory: the copied manifest must name the copies, or every
+    entity is drawn as a placeholder box (and a fixed child loses the link frames that place it) until a re-export."""
+    import json
+
+    from shared.assembly import starter
+
+    monkeypatch.setattr(starter, 'PROJECTS', tmp_path)
+    scene = starter.create_draft('mesh_kept')
+    try:
+        cache = scene.parent / '.cache'
+        cache.mkdir()
+        exported = cache / 'abc.light-v7.mesh.json.gz'
+        exported.write_text('{}')
+        (cache / 'scene_visuals.json').write_text(json.dumps({'entities': {
+            'world/robot': {'key': 'abc', 'path': str(exported)}}}))
+        published = starter.publish_draft(scene, 'mesh_kept')
+        record = json.loads((published.parent / '.cache/scene_visuals.json').read_text())['entities']['world/robot']
+        assert record['path'] == str(published.parent / '.cache' / exported.name)
+        assert Path(record['path']).is_file()
+    finally:
+        shutil.rmtree(scene.parent.parent, ignore_errors=True)
+
+
 def test_edit_opens_browser_by_default(monkeypatch, tmp_path):
     import run
     from shared.assembly import runtimes

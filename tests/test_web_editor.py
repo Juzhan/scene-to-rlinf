@@ -2,6 +2,7 @@
 import gzip
 from importlib.util import find_spec
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -116,16 +117,19 @@ editor.redo_edit()
 assert [round(float(v), 6) for v in SceneDocument(editor.scene).entities['world/table']['pose']['position']] == [0.6, 0.1, 0.0]
 assert not editor.unsaved()
 import tools.web_editor as W
+state = editor.ui_state()
+assert state['viewers'] == 0 and state['exporting'] in (True, False)  # the page tells a busy export and a missing socket apart
 assert W.observation_group('robot.target.linear_velocity', {{'group_label': 'robot'}}) == ('robot', 'target.linear_velocity')
 assert W.observation_group('planner.output', {{}}, {{'planner': {{}}}}) == ('planner · 组件接口', 'output')
 W.LIBRARY, W.THUMBNAILS = W.Path({str(tmp_path)!r}) / 'library.json', W.Path({str(tmp_path)!r}) / 'thumbs'
 editor.start_thumbnails = lambda keys=None: None
 assert editor.shelf_items and editor.asset_choice is None  # nothing chosen until a card is picked
 editor.import_path.value = 'projects/piper_phone_sim/assets/piper_x.urdf'
-editor._import_asset()
-library = W.load_library()
+editor._import_asset()  # into this project's shelf, never the shared workspace library
+library = W.load_library(editor._project_library())
 assert library[0]['factory'] == 'urdf_robot' and library[0]['parameters']['urdf_path'].endswith('piper_x.urdf'), library
-assert editor.asset_choice == 'library:piper_x', editor.asset_choice
+assert W.load_library(W.LIBRARY) == [], 'a user asset must not reach the workspace library'
+assert editor.asset_choice == 'project:piper_x', editor.asset_choice  # this project's shelf
 editor._add_asset()
 assert any(item.get('factory') == 'urdf_robot' for item in SceneDocument(editor.scene).snapshot()['entities'])
 assert open(scene).read() == saved and editor.unsaved(), 'adding an entity wrote scene.yaml before save'
@@ -161,6 +165,61 @@ editor.server.stop()
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
 
 
+def test_leaving_an_unsaved_environment_removes_its_temporary_directory(tmp_path):
+    """create_draft builds a throwaway project in /tmp; leaving it unsaved must not leave the directory behind."""
+    from types import SimpleNamespace
+
+    import tools.web_editor as W
+
+    draft = tmp_path / 'rlinf-environment-abc123' / 'my_scene'
+    draft.mkdir(parents=True)
+    scene = draft / '.scene.yaml.99.editing'
+    scene.write_text('')
+    W.Editor.discard_copy(SimpleNamespace(scene=scene), drop_draft=True)
+    assert not (tmp_path / 'rlinf-environment-abc123').exists()
+    project = tmp_path / 'projects' / 'my_scene'
+    project.mkdir(parents=True)
+    copy = project / '.scene.yaml.99.editing'
+    copy.write_text('')
+    W.Editor.discard_copy(SimpleNamespace(scene=copy), drop_draft=True)
+    assert project.is_dir() and not copy.exists()  # a saved project keeps its own directory
+
+
+def test_an_empty_scene_says_what_to_add():
+    """A blank project is a room with nothing in it: the load message must not leave the empty view unexplained."""
+    from types import SimpleNamespace
+
+    import tools.web_editor as W
+
+    hint = W.Editor._empty_scene_hint
+    empty = SimpleNamespace(items={'world/ground': {'factory': 'ground_plane', 'category': 'terrain'},
+                                   'world/sky_light': {'factory': 'clear_sky', 'category': 'light'}})
+    assert '添加' in hint(empty)
+    robot = SimpleNamespace(items={'world/arm': {'factory': 'usd_object', 'category': 'robot'}})
+    assert hint(robot) == ''
+
+
+def test_abandoned_upload_batches_are_discarded_at_startup():
+    """The page stages uploads in .cache/imports; a batch nobody finished importing must not stay forever."""
+    import time
+
+    import tools.web_editor as W
+
+    staging = W.ROOT / '.cache' / 'imports'
+    abandoned, inflight = staging / 'testabandoned1', staging / 'testinflight01'
+    try:
+        for batch in (abandoned, inflight):
+            (batch / 'source').mkdir(parents=True, exist_ok=True)
+            (batch / 'source' / 'file.urdf').write_text('')
+        old = time.time() - 48 * 3600
+        os.utime(abandoned, (old, old))
+        W.Editor._discard_stale_uploads(None)
+        assert not abandoned.exists() and inflight.exists(), 'cleanup must keep the batch an import is using'
+    finally:
+        for batch in (abandoned, inflight):
+            shutil.rmtree(batch, ignore_errors=True)
+
+
 def test_urdf_quick_import_names_the_conversion_on_backends_without_it(tmp_path):
     """Only the isaac backend builds a scene from a URDF; isaaclab3/mjlab need the converted USD."""
     from tools.web_editor import Editor
@@ -171,9 +230,12 @@ def test_urdf_quick_import_names_the_conversion_on_backends_without_it(tmp_path)
         'defaults: [state_ppo, _self_]\nenv:\n  train:\n    init_params:\n      backend: isaaclab3\n')
     editor = Editor(scene, port=0, native_preview=False)
     try:
+        import tools.web_editor as W
+
         editor.import_path.value = 'projects/piper_phone_sim/assets/piper_x.urdf'
         editor._import_asset()  # guarded: the page shows the reason instead of raising
         assert editor.messages and editor.messages[-1]['error']
+        assert W.load_library(W.LIBRARY) == []  # nothing registered into the shared library
         assert '不能直接用 URDF 生成实体' in editor.messages[-1]['text']
         assert 'asset import' in editor.messages[-1]['text']
     finally:
@@ -488,6 +550,39 @@ assert [(row['name'], row['depth'], row['index']) for row in editor.joint_rows('
     [('j1', 0, 0), ('f1', 1, 2), ('f2', 1, 3), ('j2', 1, 1)]
 editor.select_joint('world/robot', 'j2')
 assert editor.panel_context()['joint']['name'] == 'j2' and editor.selected == ('entity', 'world/robot')
+# Any read input keeps its latest frames (history), its own previous action too; scene.yaml names them as inputs.
+import yaml
+editor.outliner_post('history', {{'role': 'executor', 'key': 'robot.joint_position', 'frames': 3}})
+editor.outliner_post('history', {{'role': 'executor', 'key': 'executor.output', 'frames': 2}})
+rows = {{row['key']: row['frames'] for c in editor.ui_scene()['components'] if c['role'] == 'executor'
+        for g in c['inputs'] for row in g['rows']}}
+assert rows['robot.joint_position'] == 3 and rows['executor.output'] == 2 and rows['robot.joint_velocity'] == 1, rows
+editor.ui_post('undo', {{}})
+assert 'executor.output' not in editor.input_history('executor')
+editor.ui_post('redo', {{}})
+editor.save()
+layer = lambda: yaml.safe_load(open({str(project / 'scene.yaml')!r}))['policy']['layers']['executor']
+assert layer()['history'] == {{'robot.joint_position': 3, 'executor': 2}}, layer()
+editor.outliner_post('history', {{'role': 'executor', 'key': 'executor.output', 'frames': 1}})  # the current frame only
+editor.outliner_post('observe', {{'role': 'executor', 'key': 'robot.joint_position', 'on': False}})  # its window goes with it
+editor.save()
+assert 'history' not in layer() and 'robot.joint_position' not in layer()['inputs'], layer()
+try:
+    editor.set_history.__wrapped__(editor, 'executor', 'robot.joint_velocity', 0)
+    raise AssertionError('0 frames must be refused')
+except ValueError:
+    pass
+# Training the other layer says what that leaves inconsistent: the executor still reads its own actions.
+editor.outliner_post('observe', {{'role': 'executor', 'key': 'executor.output', 'on': True}})
+editor.outliner_post('train', {{'role': 'planner'}})
+assert editor.messages[-1]['error'] and 'executor（自己）' in editor.messages[-1]['text'], editor.messages[-1]
+# An import keeps its converter process (to cancel it); the shelf state the page polls stays JSON.
+import json, subprocess
+editor.jobs = [{{'key': 'import:x', 'name': 'x', 'running': True, 'error': False, 'done': 0, 'total': 0, 'message': '导入 x…',
+                'started': 0, 'process': subprocess.Popen(['true'])}}]
+json.dumps(editor._shelf_state())
+assert editor._job_cards()[0]['cancel']
+editor.jobs[0]['process'].wait()
 editor.server.stop()
 '''
     result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=120)
@@ -511,10 +606,12 @@ try:
     raise AssertionError('a listed control.output must not take modes')
 except ValueError:
     pass
-# Planner sees no component interfaces, executor only the planner's.
+# Planner (fixed) sees no component interfaces; executor (trained) reads the planner's and its own previous actions.
 groups = {{role: [g['key'] for g in editor.observation_groups(role)] for role in editor.observation_order}}
-assert not {{'planner', 'executor'}} & set(groups['planner']) and 'executor' not in groups['executor'], groups
-assert 'planner' in groups['executor']
+assert not {{'planner', 'executor'}} & set(groups['planner']), groups
+assert 'planner' in groups['executor'] and 'executor' in groups['executor'], groups
+own = next(g for g in editor.observation_groups('executor') if g['key'] == 'executor')
+assert [row['name'] for row in own['rows']] == ['output'], own
 state = editor.outliner_post('train', {{'role': 'planner'}})
 assert state['train'] == 'planner' and editor.collect()['control_train'] == 'planner'
 editor.undo_edit()

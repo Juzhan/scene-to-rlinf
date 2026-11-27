@@ -18,7 +18,11 @@ def load_factory(path):
 
 
 def component_observations(selection):
-    if not isinstance(selection, list) or not selection or any(not isinstance(s, str) or not s for s in selection):
+    """A component's inputs as ``[{'source': name}]``. Empty is allowed: the editor saves a layer while its inputs are
+    still being chosen, and the control compiler names a component that has none (``<name> 尚未选择输入``)."""
+    if selection is None:
+        return []
+    if not isinstance(selection, list) or any(not isinstance(s, str) or not s for s in selection):
         raise ValueError('observations must be an ordered list of basic information names')
     if len(selection) != len(set(selection)):
         raise ValueError('Duplicate observations')

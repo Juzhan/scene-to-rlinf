@@ -1067,6 +1067,7 @@
     if (kind === 'joint') return final ? finish('ui/initial', {joint: a, value, commit: true}) : sendLive('ui/initial', {joint: a, value});
     if (!final) return;
     if (kind === 'period') return act('outliner/component', {role: a, field: kind, value});
+    if (kind === 'hist') return act('outliner/history', {role: a, key: key.split(':').slice(2).join(':'), frames: Math.max(1, Math.round(value))});
     if (kind === 'param') {
       const field = (d.parameters || []).find(f => f.name === a);
       if (field && field.type === 'vector') { const v = [...field.value]; v[+b] = value; field.value = v; return act('ui/parameter', {name: a, value: v}); }
@@ -1186,7 +1187,9 @@
     // What it reads, and what was just added; the rest (unread entities, the simulation's gravity, other
     // components' outputs) waits in 添加输入.
     const shown = c.inputs.filter(g => g.read || inputsAdded.has(`${c.role}|${g.key}`));
-    const more = c.inputs.filter(g => !shown.includes(g)).map(g => [g.key, g.path ? g.label : roleName(g.key)]);
+    // A layer that reads its own name reads its previous actions: the group is the layer itself, its row says what.
+    const groupName = g => g.path ? g.label : g.key === c.role ? `${roleName(g.key)}（自己）` : roleName(g.key);
+    const more = c.inputs.filter(g => !shown.includes(g)).map(g => [g.key, g.key === c.role && !g.path ? `${groupName(g)} 上一步的动作` : groupName(g)]);
     const add = more.length ? dd(more, null, key => { inputsAdded.add(`${c.role}|${key}`); inputsOpen.add(`${c.role}|${key}`);
       saveInputs(); renderInspector(); }, {placeholder: '添加输入…'}) : '';
     return `<div class="rl-sub">输入</div><div class="rl-inputs">${shown.map(g => {
@@ -1194,21 +1197,27 @@
       const head = `<div class="rl-ig${g.read ? '' : ' none'}" data-group="${esc(id)}" title="${esc(g.path || g.key)}">
         <span class="caret${open ? ' open' : ''}">${I.caret}</span><span class="ico">${g.path ? svg(ICON[g.icon] || ICON.box) : g.key === 'simulation' ? svg(ICON.sim)
           : `<i style="background:${roleVar(g.key)}"></i>`}</span>
-        <span class="nm">${esc(g.path ? g.label : roleName(g.key))}</span><b>${g.read}/${g.rows.length}</b>
+        <span class="nm">${esc(groupName(g))}</span><b>${g.read}/${g.rows.length}</b>
         ${g.path ? `<button class="rl-icon sm" data-path="${esc(g.path)}" title="打开它的属性">${I.open}</button>` : '<span class="rl-icon sm"></span>'}
         <button class="rl-icon sm" data-drop="${esc(id)}" title="不再读取它（取消它的全部量）">${I.x}</button></div>`;
-      const rows = open ? g.rows.map(q => `<label class="rl-iq" data-extra="${esc(q.key)}" data-role="${c.role}" data-on="${q.enabled ? 1 : 0}"
-          title="obs.${esc(q.key)} · ${esc([q.label, q.shape, q.unit, q.description].filter(Boolean).join(' · '))}"><span class="nm">${esc(g.path ? short(q.label || q.name).replace(/（.*）/, '') : extraLabel({...q, group: g.key}, c.role))}</span>
-          <em>${esc([q.shape, q.unit].filter(Boolean).join(' '))}</em><span class="rl-tick${q.enabled ? ' on' : ''}" style="${q.enabled ? `background:${roleVar(c.role)}` : ''}"></span></label>`).join('') : '';
-      return head + rows;
+      // A read quantity also says how many of its latest frames the layer keeps (history): obs gains a time axis.
+      const rows = open ? g.rows.map(q => { const shape = q.enabled && q.frames > 1 ? withFrames(q.shape, q.frames) : q.shape;
+        return `<div class="rl-iq" data-extra="${esc(q.key)}" data-role="${c.role}" data-on="${q.enabled ? 1 : 0}"
+          title="obs.${esc(q.key)} · ${esc([q.label, shape, q.unit, q.description].filter(Boolean).join(' · '))}"><span class="nm">${esc(g.path ? short(q.label || q.name).replace(/（.*）/, '') : extraLabel({...q, group: g.key}, c.role))}</span>
+          <em>${esc([shape, q.unit].filter(Boolean).join(' '))}</em>${q.enabled ? `<span class="rl-hist" title="保留最近几帧（history）：1 = 只读当前一帧；N 帧时 obs 多一维时间，从旧到新，复位后用第一帧补齐">${nf(`hist:${c.role}:${q.key}`, q.frames || 1, {step: 1, digits: 0, unit: '帧'})}</span>` : ''}<span class="rl-tick${q.enabled ? ' on' : ''}" style="${q.enabled ? `background:${roleVar(c.role)}` : ''}"></span></div>`; }).join('') : '';
+      // Its earlier inputs are not here: each input keeps its own frames on its row.
+      const hint = open && g.key === c.role && !g.path
+        ? '<div class="rl-ihint">之前的输入：在各输入行把“帧”调大</div>' : '';
+      return head + rows + hint;
     }).join('') || `<span class="rl-none">${add ? '还没有输入' : '场景里还没有可读的东西：先添加机器人或物体'}</span>`}${add ? `<div class="rl-iadd">${add}</div>` : ''}</div>`;
   }
   const saveInputs = () => store && store.setItem('rl.inputs', JSON.stringify([...inputsOpen]));
+  const withFrames = (shape, frames) => shape ? shape.replace(/^B×/, `B×${frames}×`) : `B×${frames}×…`;
   // A quantity outside the scene's entities, named for what it is to this component.
   function extraLabel(q, role) {
     const label = String(q.label || q.name).replace(/（.*）/, '');
     if (q.group === 'simulation') return label;
-    if (q.group === role) return q.name === 'output' ? roleName(role) : label;
+    if (q.group === role) return q.name === 'output' ? '上一步的动作' : label;
     return `${roleName(q.group)} ${label}`;
   }
   function entitySections(d) {
@@ -1478,7 +1487,7 @@
     }
     const train = t.closest('[data-train]'); if (train && !train.classList.contains('on')) return act('outliner/train', {role: train.dataset.train});
     const reads = t.closest('[data-reads]'); if (reads) return act('outliner/lens', reading() === reads.dataset.reads ? {lens: 'scene'} : {lens: 'observe', role: reads.dataset.reads});
-    const extra = t.closest('[data-extra]'); if (extra) return act('outliner/observe', {role: extra.dataset.role, key: extra.dataset.extra, on: extra.dataset.on !== '1'});
+    const extra = t.closest('[data-extra]'); if (extra && !t.closest('.rl-nf')) return act('outliner/observe', {role: extra.dataset.role, key: extra.dataset.extra, on: extra.dataset.on !== '1'});
     const mode = t.closest('[data-mode]'); if (mode) return act('outliner/mode', {id: d.owner, mode: mode.dataset.mode});
     const tick = t.closest('.rl-tick[data-key]'); if (tick && !tick.classList.contains('na'))
       return act('outliner/observe', {role: tick.dataset.role, key: tick.dataset.key, on: tick.dataset.on !== '1'});
@@ -1558,14 +1567,23 @@
   const sleep = ms => new Promise(resolve => { const t = setTimeout(resolve, ms); wake = () => { clearTimeout(t); resolve(); }; });
   api('ui/classic', {on: false}).catch(() => {});  // viser's own panels stay hidden and are not kept up to date
   // The 3D view gets its scene over viser's websocket; the patched client marks the end of the server's replay
-  // (window.__rlinfReplayDone, tools/viser_client/rlinf.patch). A page whose socket connected but replayed nothing
-  // (seen in VS Code's browser on reloading) loads once more; a second time it says so instead of looping.
-  setTimeout(() => {
-    const received = window.__rlinfReplayDone === true, tried = sessionStorage.getItem('rl-view-retry');
-    if (received) sessionStorage.removeItem('rl-view-retry');
-    else if (!tried) { sessionStorage.setItem('rl-view-retry', '1'); location.reload(); }
+  // (window.__rlinfReplayDone, tools/viser_client/rlinf.patch). Opening a project, or the first native-mesh export of
+  // a new scene, keeps the editor's server busy for a while (ui.exporting) and the view legitimately stays empty, so
+  // judge only once it settles: then reload once per tab, and if the scene still does not come, say whether the
+  // editor saw any viewer at all — 0 means the socket never arrived (VS Code's browser blocks the other port).
+  (async () => {
+    let quiet = 0;  // consecutive seconds the editor settled without a scene in the view
+    for (let waited = 0; waited < 180; waited += 1) {
+      if (window.__rlinfReplayDone === true) { sessionStorage.removeItem('rl-view-retry'); return; }
+      quiet = (ui && ui.exporting) ? 0 : quiet + 1;
+      if (quiet > (sessionStorage.getItem('rl-view-retry') ? 40 : 20)) break;
+      await sleep(1000);
+    }
+    if (window.__rlinfReplayDone === true) { sessionStorage.removeItem('rl-view-retry'); return; }
+    if (!sessionStorage.getItem('rl-view-retry')) { sessionStorage.setItem('rl-view-retry', '1'); location.reload(); return; }
+    if (ui && ui.viewers === 0) toast(`3D 视图没连上编辑器（编辑器没有收到任何查看器）：VS Code 内置浏览器常拦下另一个端口的连接，用 Chrome / Firefox 打开 ${location.origin}/ 即可`, true);
     else toast('3D 视图没有收到场景：刷新页面再试，或重启编辑器', true);
-  }, 10000);
+  })();
   (async function poll() {
     for (;;) {
       try {

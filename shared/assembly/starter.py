@@ -5,6 +5,7 @@ already has control targets, policy.py, task.py and train.yaml and can be checke
 trained. The draft lives in a temporary directory until the first save moves the whole
 project to ``projects/<name>``; an existing project is never overwritten.
 """
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -37,4 +38,31 @@ def publish_draft(scene, name):
         raise FileExistsError(f'项目目录已经存在：projects/{name}')
     shutil.copytree(source, destination)
     shutil.rmtree(source.parent, ignore_errors=True)
+    _repoint_visuals(destination, source)
     return destination / 'scene.yaml'
+
+
+def _repoint_visuals(destination, source):
+    """The copied mesh manifest still names the draft's ``.cache`` files, which are gone after publishing: point it at
+    the copies, or every entity would be drawn as a placeholder box (and a mounted or fixed child lose the link
+    frames that place it) until the editor exports the scene again."""
+    manifest = destination / '.cache' / 'scene_visuals.json'
+    if not manifest.is_file():
+        return
+    try:
+        data = json.loads(manifest.read_text())
+    except (OSError, ValueError):
+        return
+    changed = False
+    for record in (data.get('entities') or {}).values():
+        path = record.get('path') if isinstance(record, dict) else None
+        if not path:
+            continue
+        try:
+            relative = Path(path).relative_to(source)
+        except ValueError:
+            continue
+        record['path'] = str(destination / relative)
+        changed = True
+    if changed:
+        manifest.write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n')

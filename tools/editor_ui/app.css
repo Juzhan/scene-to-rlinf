@@ -286,6 +286,9 @@ body.rl-picking canvas { cursor: crosshair !important; }
 .rl-iq .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rl-iq em { font-style: normal; font-size: 11px; color: var(--rl-mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 48%; }
 .rl-iq .rl-tick { justify-self: auto; flex: none; margin-right: 3px; }  /* centred under the rows' 22 px slot */
+.rl-iq .rl-hist { flex: none; width: 64px; }
+.rl-ihint { padding: 2px 0 4px 26px; font-size: 11.5px; color: var(--rl-mute); }
+.rl-iq .rl-hist .rl-nf { height: 22px; }
 .rl-iadd { margin-top: 4px; }
 .rl-iadd .rl-dd { width: 100%; }
 /* several of a fixed set (a camera's images): a grid of check tiles */

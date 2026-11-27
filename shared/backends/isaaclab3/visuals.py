@@ -9,7 +9,7 @@ from contextlib import contextmanager
 # Files whose changes invalidate this backend's exported geometry (workspace-relative globs).
 SOURCES = ('shared/backends/isaaclab3/assets.py', 'shared/backends/isaaclab3/scene.py',
            'shared/backends/isaaclab3/spawners.py', 'shared/backends/isaaclab3/visuals.py',
-           'shared/backends/isaac/initial_state.py')
+           'shared/backends/isaac/initial_state.py', 'tools/export_scene_visuals.py')
 
 
 def launch_options(prepared):

@@ -29,6 +29,7 @@ def validate(description, settings):
     if extra:
         raise NotImplementedError(f'isaaclab3 backend does not implement: {sorted(extra)}')
     connection_scopes(description)
+    validate_connection_bodies(description)
     simulation = settings.get('simulation', {})
     if simulation.keys() - SIMULATION_KEYS:
         raise NotImplementedError(f'isaaclab3 simulation supports only {sorted(SIMULATION_KEYS)}')
@@ -426,6 +427,37 @@ def _body_path(prim_paths, mount, namespace, bodies):
     return path + '/' + body_subpath(bodies(mount['entity']), mount['body'], mount['entity'])
 
 
+def validate_connection_bodies(description):
+    """An attachment must name bodies that exist in the asset's USD, because the Newton hook resolves them by path
+    and would fail there after check had passed. A child that names none is attached by its only body."""
+    joints = description.ordered_connections()
+    if not joints:
+        return
+    bodies = asset_bodies(description)
+    for joint in joints:
+        for side, mount in (('parent', joint.parent), ('child', joint.child)):
+            if mount is None:
+                continue
+            available = bodies(mount.entity)
+            if mount.body:
+                body_subpath(available, mount.body, mount.entity)
+            elif side == 'child' and available and len(available) != 1:
+                raise ValueError(f'Connection {joint.name}: name the body of {mount.entity} to attach'
+                                 + (f' (one of {sorted(available)})' if available else ''))
+
+
+def _attached_child(paths, mount, bodies):
+    """The child side of an attachment: an object with one rigid body is attached by it when no body is named
+    (a scene written before the editor asked for the body), a robot or a multi-body asset must name one."""
+    if mount['body']:
+        return _body_path(paths, mount, '', bodies)
+    available = bodies(mount['entity']) or {}
+    if len(available) != 1:
+        raise ValueError(f'Connection child {mount["entity"]}: name the body to attach'
+                         + (f' (one of {sorted(available)})' if available else ''))
+    return _body_path(paths, {**mount, 'body': next(iter(available))}, '', bodies)
+
+
 def asset_bodies(description):
     """entity path -> {body name: sub-path} of the imported USD it spawns, or None for a factory's own asset.
 
@@ -494,7 +526,7 @@ def newton_connections(description, physics, dt):
     prim_paths = scene_metadata(description).prim_paths
     bodies = asset_bodies(description)
     path_of = lambda mount: _body_path(prim_paths, asdict(mount), '', bodies)
-    welds = [(joint.name, joint.parent and path_of(joint.parent), path_of(joint.child),
+    welds = [(joint.name, joint.parent and path_of(joint.parent), _attached_child(prim_paths, asdict(joint.child), bodies),
               _relative(joint.parent_pose, joint.child_pose)) for joint in joints]
 
     def tail(worlds, current):
@@ -711,9 +743,13 @@ def _float_articulation(stage, root_path, body_path):
 
 
 def reset_connections(env, env_ids, *, joints, keys):
-    """Place each attached root at its joint frame with zero velocity, after the parents' resets."""
+    """Place each attached root at its joint frame with zero velocity, after the parents' resets.
+
+    Articulations are told apart by the scene's own registry: on Isaac Lab 3 ``isaaclab.assets.Articulation`` is a
+    backend-dispatching factory and the live object (``isaaclab_newton...Articulation``) is not an instance of it, so an
+    ``isinstance`` test read the parent's root instead of its link and placed the child at the robot's base, where
+    the weld then dragged the arm on the first step."""
     import torch
-    from isaaclab.assets import Articulation
     from shared.assembly.abstract import mounted_pose
     env_ids = _env_ids(env, env_ids)
     if not len(env_ids):
@@ -725,18 +761,20 @@ def reset_connections(env, env_ids, *, joints, keys):
             parent = torch.zeros((len(env_ids), 7), device=env.device)
             parent[:, :3], parent[:, 3] = env.scene.env_origins[env_ids], 1.
         else:
-            asset = env.scene[keys[joint['parent']['entity']]]
+            key = keys[joint['parent']['entity']]
+            asset = env.scene[key]
             name = joint['parent']['body'].rsplit('/', 1)[-1]
-            if isinstance(asset, Articulation) and name:
+            if key in env.scene.articulations and name:
                 if name not in asset.body_names:
                     raise ValueError(f"Connection {joint['name']}: {joint['parent']['entity']} has no body {name!r}")
                 pose = asset.data.body_link_pose_w.torch[env_ids, asset.body_names.index(name)]
             else:
                 pose = asset.data.root_link_pose_w.torch[env_ids]
             parent = torch.cat((pose[:, :3], wxyz(pose[:, 3:7])), -1)
-        child = env.scene[keys[joint['child']['entity']]]
+        child_key = keys[joint['child']['entity']]
+        child = env.scene[child_key]
         name = joint['child']['body'].rsplit('/', 1)[-1]
-        if isinstance(child, Articulation) and name and name != child.body_names[0]:
+        if child_key in env.scene.articulations and name and name != child.body_names[0]:
             raise ValueError(f"Connection {joint['name']}: attach the root body {child.body_names[0]!r} "
                              f"of {joint['child']['entity']}")
         relative = _relative(Pose(**joint['parent_pose']), Pose(**joint['child_pose']))

@@ -1,7 +1,10 @@
 """Domain randomization bound to Isaac Lab 3's native event terms (Newton and OvPhysX).
 
-Mass, centre of mass and friction are ``startup`` events, pushes ``interval`` events; the
-sampling itself is Isaac Lab's. Friction is a PhysX material coefficient: OvPhysX combines it
+Mass, centre of mass, friction and actuator gains are ``startup`` events, pushes ``interval``
+events; the sampling itself is Isaac Lab's (``randomize_actuator_gains`` writes implicit-actuator
+gains through the CPU, which Isaac Lab recommends only at initialisation). ``latency`` is applied by
+the control chain (control.py) and ``observation_noise`` by the shared policy runtime: neither is
+an event. Friction is a PhysX material coefficient: OvPhysX combines it
 with the partner's by ``simulation.physics_material.friction_combine_mode``. Newton
 (MuJoCo-Warp) has no combine mode and takes the larger coefficient at equal priority, so the
 randomized entity's geoms get contact priority at startup and sample the coefficient PhysX
@@ -77,6 +80,12 @@ def events(randomizations, settings, physics):
         elif item.property == 'com':
             terms[name] = EventTermCfg(func=mdp.randomize_rigid_body_com, mode='startup', params={
                 'asset_cfg': entity(item), 'com_range': dict(item.axes)})
+        elif item.property == 'actuator':
+            gains = {f'{gain}_distribution_params': item.axes[gain] for gain in item.axes}
+            terms[name] = EventTermCfg(func=mdp.randomize_actuator_gains, mode='startup', params={
+                'asset_cfg': SceneEntityCfg(item.key), 'operation': 'scale', 'distribution': item.distribution, **gains})
+        elif item.property in ('latency', 'observation_noise'):
+            continue  # applied by the control chain and the policy runtime
         else:  # push
             terms[name] = EventTermCfg(func=mdp.push_by_setting_velocity, mode='interval',
                                        interval_range_s=item.interval_s,

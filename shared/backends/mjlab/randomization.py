@@ -7,13 +7,15 @@ its coefficient, mapped as PhysX would combine it with a friction-1 partner, gov
 contacts, as ``world.contact_materials`` does here. Derived constants MuJoCo computes at
 compile time (``body_invweight0``, ``body_subtreemass``) keep their compiled values.
 """
-from shared.assembly.randomization import unit_contact_friction
+from shared.assembly.randomization import refuse, unit_contact_friction
 
 AXIS = {'x': 0, 'y': 1, 'z': 2}
 
 
 def validate(randomizations, settings):
-    """Every declared property has a native counterpart; names resolve at startup."""
+    """Every declared property has a native counterpart; names resolve at startup. Observation noise is the shared
+    policy runtime's; actuator gains and latency are not bound on mjlab yet."""
+    refuse('mjlab', randomizations, ('actuator', 'latency'))
 
 
 def raise_contact_priority(env, env_ids, asset_cfg, priority):
@@ -68,6 +70,8 @@ def events(randomizations, settings):
             terms[name] = EventTermCfg(func=randomize_field, mode='startup', domain_randomization=True, params={
                 'field': 'body_ipos', 'operation': 'add', 'asset_cfg': bodies(item),
                 'ranges': {AXIS[axis]: bounds for axis, bounds in item.axes.items()}})
+        elif item.property == 'observation_noise':
+            continue  # applied to the policy inputs by the shared runtime
         else:  # push
             terms[name] = EventTermCfg(func=push_by_setting_velocity, mode='interval',
                                        interval_range_s=item.interval_s,

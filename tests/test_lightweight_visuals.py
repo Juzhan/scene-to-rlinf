@@ -7,7 +7,7 @@ import shutil
 import numpy as np
 import pytest
 
-from shared.assembly.mesh_preview import MIN_PART_TRIANGLES, TRIANGLE_BUDGET, write_mesh_source
+from shared.assembly.mesh_preview import MIN_PART_TRIANGLES, TRIANGLE_BUDGET, part_body, write_mesh_source
 from shared.assembly.visuals import _ensure_lightweight
 
 
@@ -199,3 +199,13 @@ def test_jointed_assets_are_shown_as_modelled_up_to_a_ceiling():
     assert TRIANGLE_BUDGET * 4 < sum(targets) <= ARTICULATED_TRIANGLES and targets[0] == 3 * targets[1]
 
 pytestmark = pytest.mark.group_core  # runs in the [core] dependency group
+
+
+def test_a_part_belongs_to_the_deepest_link_in_its_path():
+    """Nested links (the Kit-free URDF converter): link2's mesh sits under link_base/link1/, and must turn with
+    link2, not with link_base."""
+    frames = {'link_base': {}, 'link1': {}, 'link2': {}, 'link10': {}}
+    assert part_body('/World/robot/Geometry/world/link_base/link1/link2/link2', frames) == 'link2'
+    assert part_body('/World/robot/link_base/visuals/mesh', frames) == 'link_base'
+    assert part_body('/World/robot/link_base/link1/link10/mesh', frames) == 'link10'
+    assert part_body('/World/robot/other/mesh', frames) is None

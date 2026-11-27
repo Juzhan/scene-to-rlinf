@@ -31,6 +31,13 @@ MESH_SOURCE_SUFFIX = '.mesh.npz'
 SOURCE_SUFFIXES = (MESH_SOURCE_SUFFIX, '.mesh.json.gz')
 
 
+def part_body(name, frames):
+    """The link a mesh part belongs to: the deepest link named in its prim path (links may nest, as the
+    Kit-free URDF converter writes them: ``.../link_base/link1/link2/...``), or None."""
+    found = [(name.rfind('/' + body + '/'), body) for body in frames if '/' + body + '/' in name]
+    return max(found)[1] if found else None
+
+
 def mean_color(parts):
     """Base colour of parts drawn as one: their ``color`` (r, g, b in 0-1) weighted by triangles; None if none has one."""
     coloured = [(part['color'], len(part['faces'])) for part in parts if part.get('color') is not None]
@@ -322,7 +329,7 @@ def merged_parts(geometry, cells=2048):
     size = max(float((high - low).max()), 1e-9) / cells
     groups = {}
     for part in parts:
-        body = next((body for body in geometry['frames'] if '/' + body + '/' in part['name']), None)
+        body = part_body(part['name'], geometry['frames'])
         keys = np.floor((part['vertices'] - low) / size).astype(np.int64)
         _, inverse = np.unique(keys, axis=0, return_inverse=True)
         inverse = inverse.reshape(-1)

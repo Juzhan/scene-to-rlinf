@@ -241,8 +241,11 @@
 
 ## 域随机化与多条件评估
 
-- 域随机化写在 train.yaml `env.train.init_params.randomization`（实体 → mass/friction/com/push），评估默认跟随；
-  声明由 `shared/assembly/randomization.py` 校验，各后端 `randomization.py` 绑成原生事件项，后端不支持时明确报错。
+- 域随机化写在 train.yaml `env.train.init_params.randomization`（实体 → mass/friction/com/push/actuator/latency/
+  observation_noise），评估默认跟随；声明由 `shared/assembly/randomization.py` 校验，各后端 `randomization.py` 绑成原生事件项，
+  后端不支持时明确报错。`actuator`（机器人关节刚度/阻尼倍数）是原生事件；`latency`（机器人解码目标推迟若干决策步，每回合按环境抽取）
+  由后端控制链实现，目前只有 isaaclab3；`observation_noise`（`<实体>.<量>` 的每回合偏置 + OU 漂移 + 每步白噪声）只加在策略层输入上、
+  不进 Task，由共享 `policy_runtime.ComponentInput` 实现，三个后端通用。
   摩擦按 PhysX 材料系数理解；MuJoCo 系引擎（Newton、mjlab）给被随机化实体的几何体接触优先级并换算成同等组合结果。
   尺寸等无法按环境随机的量通过评估条件改场景，不在 randomization 里伪造。
 - 评估条件写在 train.yaml 顶层 `evaluation.conditions`（不传给 RLinf），`run.py evaluate <项目> --conditions all`

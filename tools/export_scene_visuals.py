@@ -226,10 +226,12 @@ def _export(scene, visuals, prepared, revision, *, force=False):
                 if points is None or counts is None or not len(points):
                     continue
                 world = transforms.GetLocalToWorldTransform(child)
-                for body_path, (body_inverse, live) in body_transforms.items():
-                    if str(child.GetPath()).startswith(body_path + '/'):
-                        world = world * body_inverse * live
-                        break
+                # Its own link: the deepest one containing it (links nest in a Kit-free URDF conversion).
+                owner = max((body_path for body_path in body_transforms if str(child.GetPath()).startswith(body_path + '/')),
+                            key=len, default=None)
+                if owner is not None:
+                    body_inverse, live = body_transforms[owner]
+                    world = world * body_inverse * live
                 matrix = np.asarray(world * inverse)
                 vertices = np.asarray(points, dtype=np.float64) @ matrix[:3, :3] + matrix[3, :3]
                 counts, indices = np.asarray(counts, dtype=np.int64), np.asarray(indices, dtype=np.int64)

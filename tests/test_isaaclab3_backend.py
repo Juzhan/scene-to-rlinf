@@ -41,6 +41,59 @@ def test_unimplemented_features_fail_before_simulator():
     validate(world, {**settings, 'simulation': {'newton': {'num_substeps': 1, 'solver': {'njmax': 600}}}})
 
 
+def test_an_attachment_without_a_child_body_uses_the_only_body():
+    """A scene written before the editor asked for the child body (body '') must still resolve: a single rigid
+    body is that object's root. A multi-body child that names none is refused with the candidates."""
+    from shared.backends.isaaclab3.scene import _attached_child
+
+    paths = {'world/bat': '{ENV_REGEX_NS}/bat'}
+    one = lambda entity: {'body_01_obj_00': 'Geometry/body_01_obj_00'}
+    assert _attached_child(paths, {'entity': 'world/bat', 'body': ''}, one) == '/bat/Geometry/body_01_obj_00'
+    two = lambda entity: {'base': '', 'lid': 'Geometry/lid'}
+    with pytest.raises(ValueError, match='name the body to attach'):
+        _attached_child(paths, {'entity': 'world/bat', 'body': ''}, two)
+
+
+def test_an_attached_child_is_placed_on_the_parent_link_not_its_base():
+    """Isaac Lab 3's live articulation is not an instance of the ``isaaclab.assets.Articulation`` factory: the reset
+    must still read the parent's link (the scene's articulation registry), or the paddle lands above the arm's base
+    and the weld drags the arm there on the first step."""
+    import torch
+    from types import SimpleNamespace
+
+    from shared.backends.isaaclab3.scene import reset_connections
+
+    class Proxy:
+        def __init__(self, value):
+            self.torch = value
+
+    class Arm:  # stands in for isaaclab_newton's Articulation (not an isaaclab.assets.Articulation instance)
+        body_names = ['base_link', 'link6']
+        data = SimpleNamespace(root_link_pose_w=Proxy(torch.tensor([[0., 0., 0., 0., 0., 0., 1.]])),
+                               body_link_pose_w=Proxy(torch.tensor([[[0., 0., 0., 0., 0., 0., 1.],
+                                                                     [.3, 0., .5, 0., 0., 0., 1.]]])))
+
+    written = {}
+
+    class Paddle:
+        def write_root_pose_to_sim_index(self, root_pose, env_ids):
+            written['pose'] = root_pose
+
+        def write_root_velocity_to_sim_index(self, root_velocity, env_ids):
+            written['velocity'] = root_velocity
+
+    assets = {'arm': Arm(), 'paddle': Paddle()}
+    scene = type('Scene', (), {'articulations': {'arm': assets['arm']}, 'env_origins': torch.zeros((1, 3)),
+                               'update': lambda self, dt: None, '__getitem__': lambda self, key: assets[key]})()
+    env = SimpleNamespace(scene=scene, sim=SimpleNamespace(forward=lambda: None), device='cpu', num_envs=1)
+    joint = {'name': 'paddle_attachment', 'parent': {'entity': 'world/arm', 'body': 'link6'},
+             'child': {'entity': 'world/paddle', 'body': 'body'},
+             'parent_pose': {'position': [0., 0., .2], 'orientation': [1., 0., 0., 0.]},
+             'child_pose': {'position': [0., 0., 0.], 'orientation': [1., 0., 0., 0.]}}
+    reset_connections(env, torch.tensor([0]), joints=[joint], keys={'world/arm': 'arm', 'world/paddle': 'paddle'})
+    assert torch.allclose(written['pose'][0, :3], torch.tensor([.3, 0., .7]))  # link6 + offset, not base + offset
+
+
 def test_newton_overrides_use_the_native_preset():
     pytest.importorskip('isaaclab_newton')
     from shared.backends.isaaclab3.environment import physics_config

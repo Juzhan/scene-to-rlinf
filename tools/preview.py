@@ -245,8 +245,14 @@ def preview(cfg, options, *, recording):
                     observations, rewards, terminated, truncated, step_info = environment.step(actions)
                     if bool((terminated | truncated).any()):
                         update_environment_camera(native)
+                except NotImplementedError:
+                    raise  # unwritten project code (a policy.py stub), never a closed window
                 except (ReferenceError, RuntimeError):
-                    if not recording and (stop_requested or application is None or not application.is_running()):
+                    # Closing the window mid-step tears the stage down under the step; only then is the error
+                    # the window's. Without Kit (isaaclab3, mjlab) the backend reports its own window.
+                    closed = stop_requested or getattr(native, "window_closed", False) or \
+                        (application is not None and not application.is_running())
+                    if not recording and closed:
                         break
                     raise
                 dones = terminated | truncated

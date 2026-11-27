@@ -9,7 +9,7 @@ import os
 # Files whose changes invalidate this backend's exported geometry (workspace-relative globs).
 SOURCES = ('shared/backends/isaac/assets.py', 'shared/backends/isaac/scene.py',
            'shared/backends/isaac/environment.py', 'shared/backends/isaac/visuals.py',
-           'shared/backends/isaac/robots/*.py')
+           'shared/backends/isaac/robots/*.py', 'tools/export_scene_visuals.py')
 
 
 def launch_options(prepared):

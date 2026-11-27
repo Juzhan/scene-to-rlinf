@@ -45,7 +45,7 @@ from shared import environments, simready  # noqa: E402
 from shared.assembly import frames as F  # noqa: E402
 from shared.assembly.composition import MAX_PARTS, display_parts  # noqa: E402
 from shared.assembly.editing import SceneDocument, apply_edits, editing_copy  # noqa: E402
-from shared.assembly.mesh_preview import triangles  # noqa: E402
+from shared.assembly.mesh_preview import part_body, triangles  # noqa: E402
 from shared.assembly.visuals import (ExportWorker, SceneChanged, cache_path, ensure_visuals, exporter_available,  # noqa: E402
                                     exporter_python, geometry_backend, geometry_keys, load_visuals,
                                      previous_visuals)
@@ -223,6 +223,7 @@ b.textContent='已复制';setTimeout(()=>b.textContent='复制',1200)};</script>
 # Scene information that is never a policy input: simulator configuration, the same in every step and absent on a real
 # robot (the default joint pose of an asset). The Task can still read it; an older scene that selects it keeps it.
 NOT_INPUTS = ('.default_joint_position', '.default_joint_velocity')
+HISTORY_LIMIT = 64  # frames of one input a layer may keep (a window, not a recording)
 # Ways of looking at the scene in the tree: as it is, or as what one component reads (and, for the executor,
 # drives); the second tints the 3D view in the component's colour.
 LENSES = ('scene', 'observe')
@@ -778,7 +779,7 @@ def mesh_parts(record, positions=None):
     current = F.forward_kinematics(frames, joints, positions) if joints else \
         {name: F.pose_matrix(pose) for name, pose in frames.items()}
     for name, vertices, faces in parts:
-        body = next((body for body in frames if '/' + body + '/' in name), None)
+        body = part_body(name, frames)
         matrix = current[body] @ np.linalg.inv(F.pose_matrix(frames[body])) if body else np.eye(4)
         yield vertices @ matrix[:3, :3].T + matrix[:3, 3], faces
 
@@ -872,11 +873,12 @@ def recorded_assets():
     return items
 
 
-def save_library(entries):
-    LIBRARY.parent.mkdir(parents=True, exist_ok=True)
-    temporary = LIBRARY.with_suffix('.tmp')
+def save_library(entries, path=None):
+    library = Path(path or LIBRARY)
+    library.parent.mkdir(parents=True, exist_ok=True)
+    temporary = library.with_suffix('.tmp')
     temporary.write_text(json.dumps({'assets': entries}, ensure_ascii=False, indent=1) + '\n')
-    os.replace(temporary, LIBRARY)
+    os.replace(temporary, library)
 
 
 def action(method):
@@ -949,6 +951,7 @@ class Editor:
         self.shown = (None, None)
         self.camera_image, self.render_wanted = None, threading.Event()
         self.undo, self.redo, self.undo_tag, self.history_scene = [], [], None, None
+        self._discard_stale_uploads()
         self._build_gui()
         self.load()
         self.server.on_client_connect(self._client_connected)
@@ -966,6 +969,20 @@ class Editor:
         self._start_library(host, library_port or (port if self.patched else self.server.get_port() + 1))
         threading.Thread(target=self._load_simready, daemon=True).start()
         threading.Thread(target=self._load_environments, args=(True,), daemon=True).start()
+
+    def _discard_stale_uploads(self):
+        """Delete upload batches abandoned before an import finished: the page stages them in .cache/imports and
+        import_finish moves them into the project. A day-old batch belongs to no running import."""
+        staging = ROOT / '.cache' / 'imports'
+        if not staging.is_dir():
+            return
+        cutoff = time.time() - 24 * 3600
+        for batch in staging.iterdir():
+            try:
+                if batch.is_dir() and batch.stat().st_mtime < cutoff:
+                    shutil.rmtree(batch, ignore_errors=True)
+            except OSError:
+                pass
 
     def guarded(self, function):
         def wrapper(*args, **kwargs):
@@ -988,9 +1005,15 @@ class Editor:
             self.discard_copy()  # the previous environment's copy
         self.target, self.scene, self.saved_text = target, working, text
 
-    def discard_copy(self):
+    def discard_copy(self, drop_draft=False):
+        """Delete the working copy. ``drop_draft`` also removes a new environment's throwaway directory
+        (shared.assembly.starter.create_draft) when the editor leaves it unsaved; the save path keeps it until
+        publish_draft has copied it into projects/."""
         if self.scene is not None:
             self.scene.unlink(missing_ok=True)
+            draft = self.scene.parent.parent
+            if drop_draft and draft.name.startswith('rlinf-environment-'):
+                shutil.rmtree(draft, ignore_errors=True)
 
     def load(self, snapshot=None, state=None):
         with self.lock:
@@ -1039,8 +1062,16 @@ class Editor:
                     self._show_scale(path)
             self.panel_revision += 1
             self._check_backend()
-            self.report(f'已加载 {len(self.snapshot["entities"])} 个实体 · {self.target.parent.name}/{self.target.name}')
+            self.report(f'已加载 {len(self.snapshot["entities"])} 个实体 · {self.target.parent.name}/{self.target.name}'
+                        + self._empty_scene_hint())
         threading.Thread(target=self._harvest_thumbnails, daemon=True).start()
+
+    def _empty_scene_hint(self):
+        """The blank template is a room with nothing in it; say so instead of leaving the view looking empty."""
+        kinds = {item.get('category') for item in getattr(self, 'items', {}).values() if item.get('factory')}
+        if kinds & {'robot', 'object'}:
+            return ''
+        return '（只有地面/地形和灯光：点左下“添加”选机器人或物体，或“导入”自己的文件）'
 
     def _check_backend(self):
         """Run the project backend's static scene check on what was just written.
@@ -1182,7 +1213,7 @@ class Editor:
             parts = _join_parts(parts, {key: names for key, names in shown_parts.items() if key not in batched},
                                 colors, surfaces)
         for index, (name, vertices, faces) in enumerate(parts):
-            body = next((body for body in frames if '/' + body + '/' in name), None)
+            body = part_body(name, frames)
             parent = info['bodies'][body] if body else info['node']
             local = np.linalg.inv(F.pose_matrix(frames[body])) if body else None
             mesh = self._node(f'{item["path"]}@{index}', local, parent, owner=('entity', item['path']),
@@ -2341,8 +2372,10 @@ class Editor:
     def outliner_post(self, name, request):
         with self.lock:
             try:
-                if name in ('lens', 'observe', 'train', 'component'):  # about the policy, not one row
-                    if name == 'lens':
+                if name in ('lens', 'observe', 'train', 'component', 'history'):  # about the policy, not one row
+                    if name == 'history':
+                        self.set_history.__wrapped__(self, request.get('role'), request.get('key'), request.get('frames'))
+                    elif name == 'lens':
                         self.set_lens(request.get('lens'), request.get('role'))
                     elif name == 'observe':
                         self.set_observation.__wrapped__(self, request.get('role'), request.get('key'), request.get('on'))
@@ -2477,16 +2510,19 @@ class Editor:
 
     def observation_groups(self, role):
         """The observable quantities, grouped by what they read (an entity, the simulation, a component),
-        with their selection for ``role``. A component reads earlier components' outputs, not later ones."""
+        with their selection for ``role``. A component reads earlier components' outputs, not later ones; the
+        trained layer may also read its own previous actions (a fixed layer keeps no state, so it cannot)."""
         components = (self.snapshot.get('control') or {}).get('components', {})
         roles = list(self.observation_order)
-        hidden = roles[roles.index(role):] if role in roles else ()
+        hidden = roles[roles.index(role) + (role == self.train_role):] if role in roles else ()
         groups, order = {}, self.observation_order.get(role, [])
         for key in [key for key in self.observation_meta if key in order] + [key for key in order if key not in self.observation_meta]:
             enabled = bool(self.observation_enabled.get((role, key)))
             native = key.partition('.')[0]
             if native in hidden and not enabled:
                 continue
+            if native == role and not key.endswith('.output') and not enabled:
+                continue  # of itself a layer reads only its output: its previous action
             meta = self.observation_meta.get(key, {})
             source = meta.get('source_groups', {}).get('default', {})
             label, name = observation_group(key, source, components)
@@ -2618,6 +2654,39 @@ class Editor:
         self.pending['components'].setdefault(role, {})[field] = str(value)
         self.panel_revision += 1
 
+    def input_history(self, role):
+        """Frames ``role`` keeps of each input that has a window (>= 2; the rest read only the current frame), keyed
+        by the quantity: as saved, or as edited."""
+        pending = self.pending['components'].get(role, {})
+        if 'history' in pending:
+            return dict(pending['history'])
+        saved = ((self.snapshot.get('control') or {}).get('components', {}).get(role) or {}).get('history')
+        return dict(saved or {})
+
+    @action
+    def set_history(self, role, key, frames):
+        """How many of its latest frames ``role`` reads of input ``key`` (1 = only the current one): its
+        ``history`` in scene.yaml, ``obs.<key>`` becoming [B, frames, ...]."""
+        if key not in self.observation_order.get(role, ()):
+            raise ValueError(f'{role} 没有可选的观察 {key}')
+        try:
+            frames = int(round(float(frames)))
+        except (TypeError, ValueError):
+            raise ValueError('历史帧数须为整数') from None
+        if not 1 <= frames <= HISTORY_LIMIT:
+            raise ValueError(f'历史帧数在 1 到 {HISTORY_LIMIT} 之间（1 = 只读当前一帧）')
+        self.checkpoint(('history', role, key))
+        history = self.input_history(role)
+        for part in self.layer_parts(key):
+            if frames > 1:
+                history[part] = frames
+            else:
+                history.pop(part, None)
+        self.pending['components'].setdefault(role, {})['history'] = history
+        self.panel_revision += 1
+        self.report(f'{role} 读 {key} ' + (f'最近 {frames} 帧（obs 多一维时间，旧到新）' if frames > 1 else '只读当前一帧')
+                    + '；保存后写入 scene.yaml')
+
     def panel_context(self):
         """What the tree and the properties read about the policy (ui_inspector, app.js): its components, the selected
         entity's observations and control, the selected joint."""
@@ -2726,6 +2795,8 @@ class Editor:
                 'boot': self.boot, 'status': self.last_status, 'last_error': self.last_error, 'jobs': self._job_cards(), 'simulation': simulation, 'command': command,
                 'textures': self.show_textures, 'style': self.style, 'outline': self._outlined(),
                 'problem': self.backend_problem, 'gizmo': self.gizmo_mode, 'snap': self.snap, 'start': self.start_screen,
+                'viewers': len(self.server.get_clients()),  # 0 while the page's websocket never reached the 3D view
+                'exporting': bool(self.export_thread and self.export_thread.is_alive()),  # meshes still being made
                 'camera': self.camera_revision, 'picking': self.parent_picking, 'parent_choice': self.parent_choice, 'hit': self.last_hit, 'view': self.ui_view(), 'classic': self.classic,
                 'sensors': [[entry['id'], entry.get('label') or entry['id']] for entry in self.snapshot['catalog']['assets']
                             if entry.get('category') == 'sensor']}
@@ -2879,6 +2950,8 @@ class Editor:
                 if not rows:
                     continue
                 path = group['path'] if group['path'] in self.items else None
+                history = self.input_history(role)
+                rows = [{**row, 'frames': history.get(row['key'], 1)} for row in rows]
                 entry = {'key': group['key'], 'label': group['label'], 'path': path, 'rows': rows,
                          'read': sum(row['enabled'] for row in rows),
                          'abstract': bool(path) and self.items[path].get('kind') == 'abstract'}
@@ -4144,6 +4217,15 @@ class Editor:
                 changed['period'] = period
             if 'dimension' in fields and (dimension := component_dimension(fields['dimension'])) != saved.get('dimension', 'auto'):
                 changed['dimension'] = dimension
+            if 'history' in fields:
+                # Only what is read keeps a window; scene.yaml names inputs as its inputs list does.
+                read = {key for key in self.observation_order.get(role, ()) if self.observation_enabled.get((role, key))}
+                history = {key: frames for key, frames in fields['history'].items() if key in read}
+                if history != {key: frames for key, frames in (saved.get('history') or {}).items() if key in read}:
+                    if control.get('layers') is True:
+                        from shared.assembly.layers import layer_tokens
+                        history = {layer_tokens([key], control['components'])[0]: frames for key, frames in history.items()}
+                    changed['history'] = history
             if changed:
                 payload.setdefault('components', {})[role] = changed
         saved_modes = (control or {}).get('modes', {})
@@ -4209,11 +4291,17 @@ class Editor:
             self.saved_text = text
         if self.draft:
             from shared.assembly.starter import publish_draft
+            exporting = bool(self.export_thread and self.export_thread.is_alive())
             self.discard_copy()  # not part of the published project
             target, self.draft = publish_draft(self.target, self.draft).resolve(), None
             self.scene = None
             self._edit(target)
             self.load()
+            if exporting or self._needs_native():
+                # An export still writing into the draft moved with it (it can leave a half-written manifest), so
+                # build the meshes here: otherwise every entity is a placeholder and an attached child waits for
+                # the robot's link frames until 刷新网格.
+                self.start_export(force=exporting)
             self.report(f'环境已保存：{target.parent}；训练模型和任务可继续配置')
             return result
         if not quiet:
@@ -4641,14 +4729,15 @@ class Editor:
                     lambda event: self._open_library(event.client))
                 self.simready_link = gui.add_markdown('')
                 gui.add_button('生成缺失示意图（Isaac 后台）', icon='photo').on_click(lambda _: self.start_thumbnails())
-            with gui.add_folder('导入 URDF / USD', expand_by_default=False):
-                gui.add_markdown('<small>登记到资产库（assets/library.json），所有项目的陈列栏都可使用；'
-                                 '文件留在原处，建议放在工作区内。</small>')
+            with gui.add_folder('登记已有 USD / URDF', expand_by_default=False):
+                gui.add_markdown('<small>登记到<b>本项目</b>的资产库（projects/&lt;项目&gt;/assets/library.json），'
+                                 '只在本项目的陈列栏出现；文件留在原处，建议放进项目目录。'
+                                 '工作区公共库只由维护者用 <code>run.py asset import</code>（不带 --project）添加。</small>')
                 self.import_path = gui.add_text('文件路径', '', hint='.urdf / .usd / .usda / .usdc；相对路径按工作区根目录解析')
                 self.import_kind = gui.add_dropdown('类型', list(IMPORT_KINDS))
                 self.import_label = gui.add_text('名称', '', hint='陈列栏中显示的名称；留空用文件名')
                 self.import_fixed = gui.add_checkbox('固定底座', True, hint='机械臂通常固定；移动机器人取消')
-                gui.add_button('导入到资产库', icon='file-import').on_click(lambda _: self._import_asset())
+                gui.add_button('登记到本项目', icon='file-import').on_click(lambda _: self._import_asset())
             with gui.add_folder('布局组合', expand_by_default=False):
                 gui.add_markdown('<small>仅编辑器内一起摆放，不产生物理约束。</small>')
                 self.group_name = gui.add_text('组合名称', 'workstation')
@@ -5880,12 +5969,14 @@ class Editor:
         job['message'] = f'正在取消 {job["name"]}…'
 
     def _shown_job(self):
-        """The job the shelf shows: the newest running one (with how many others run), else the newest."""
+        """The job the shelf shows: the newest running one (with how many others run), else the newest. Without
+        its converter process (kept for cancelling): the page gets JSON."""
         running = [job for job in self.jobs if job['running']]
         if not running:
-            return self.jobs[-1] if self.jobs else None
+            return {k: v for k, v in self.jobs[-1].items() if k != 'process'} if self.jobs else None
         others = len(running) - 1
-        return {**running[-1], 'message': running[-1]['message'] + (f'（另有 {others} 项在后台准备）' if others else '')}
+        shown = {k: v for k, v in running[-1].items() if k != 'process'}
+        return {**shown, 'message': shown['message'] + (f'（另有 {others} 项在后台准备）' if others else '')}
 
     def library_add(self, key, name, position):
         """Download/wrap ``key`` in the background, then add it to the scene as a usd_object at ``position``."""
@@ -6057,7 +6148,9 @@ class Editor:
             return
         if data:
             THUMBNAILS.mkdir(parents=True, exist_ok=True)
-            temporary = THUMBNAILS / (key + '.tmp')
+            # Several editors (and their harvest threads) may draw the same asset: each writes its own temporary file,
+            # and the last complete one wins the rename.
+            temporary = THUMBNAILS / f'{key}.{os.getpid()}.{threading.get_ident()}.tmp'
             temporary.write_bytes(data)
             os.replace(temporary, THUMBNAILS / (key + '.png'))
 
@@ -6117,9 +6210,13 @@ class Editor:
 
     @action
     def _import_asset(self):
+        """Register an existing USD/URDF on this project's shelf (never the shared workspace library: what a user
+        brings in stays in their project). ``run.py asset import`` without --project is the maintainer's way in."""
         raw = self.import_path.value.strip()
         if not raw:
             raise ValueError('请填写 URDF / USD 文件路径')
+        if self.draft:
+            raise ValueError('新项目还没保存：先保存，登记的资产放进 projects/<项目>/assets/library.json')
         path = Path(raw).expanduser()
         path = (path if path.is_absolute() else ROOT / path).resolve()
         if not path.is_file():
@@ -6150,7 +6247,8 @@ class Editor:
         identifier = re.sub(r'\W', '_', path.stem).strip('_') or 'asset'
         if identifier[0].isdigit():
             identifier = 'asset_' + identifier
-        library = load_library()
+        library_path = self._project_library()
+        library = load_library(library_path)
         same = next((item for item in library if item['factory'] == factory and item.get('parameters') == parameters), None)
         if same is None:
             taken, candidate, index = {item['id'] for item in library}, identifier, 2
@@ -6159,9 +6257,9 @@ class Editor:
             same = {'id': candidate, 'label': self.import_label.value.strip() or path.stem,
                     'factory': factory, 'parameters': parameters}
             library.append(same)
-            save_library(library)
+            save_library(library, library_path)
         self._refresh_assets()
-        self._choose_asset('library:' + same['id'])
+        self._choose_asset('project:' + same['id'])  # the shelf lists this project's imports first
         joints = f'，带 {len(usd_joints(path))} 个被动关节' if factory == 'usd_object' and usd_joints(path) else ''
         self.report(f'已登记资产 {same["label"]}{joints}；添加到场景后加载。示意图在后台生成')
         self.start_thumbnails(keys={thumbnail_key(factory, parameters)})
@@ -6275,6 +6373,8 @@ class Editor:
                 shutil.rmtree(directory, ignore_errors=True)
             self.report(f'⚠️ {job["message"]}', error=True,
                         detail=getattr(error, 'detail', '') or ''.join(traceback.format_exception(error))[-6000:])
+        finally:
+            job.pop('process', None)  # the converter has ended: nothing left to cancel
 
     @action
     def _refresh_native(self):
@@ -6574,8 +6674,11 @@ class Editor:
             if any('root_state' not in capabilities.get(p, []) for p in (path, target)):
                 raise ValueError('物理固定需要两个物理资产；静态桌子请选择“共同摆放”')
             child_body = self.initial_display(path).get('root_body', '')
-            if item['category'] == 'robot' and not child_body:
-                raise ValueError('请先刷新原生预览，解析机器人根连杆')
+            if not child_body:  # no mesh yet: a single rigid body is still unambiguous
+                known = self.bodies(path)
+                child_body = known[0] if len(known) == 1 else ''
+            if not child_body:
+                raise ValueError(f'「{item["label"]}」的根连杆未知：先“刷新网格”并等导出完成，再设为物理固定')
             if info['fixed'] and not info['fixed']['project']:
                 raise ValueError('共享组合内部连接请在模板中编辑')
             if item.get('reset'):
@@ -6663,10 +6766,11 @@ class Editor:
         abstract = self.items[path]['category'] == 'abstract'
         # Any static abstract rectangle/box can bound a placement; Task code
         # decides what else it means.
-        areas = [item['path'] for item in self.snapshot['entities']
-                 if item['category'] == 'abstract' and item['path'] != path and not item.get('mount')
-                 and not item.get('reset')
-                 and self.abstract_geometry(item['path'])[0] in ('rectangle', 'box')]
+        shaped = [item['path'] for item in self.snapshot['entities']
+                  if item['category'] == 'abstract' and item['path'] != path
+                  and self.abstract_geometry(item['path'])[0] in ('rectangle', 'box')]
+        areas = [candidate for candidate in shaped
+                 if not self.items[candidate].get('mount') and not self.items[candidate].get('reset')]
         current = self.pending['resets'][path] if path in self.pending['resets'] else self.items[path].get('reset')
         current = current or {}
         with self._section(title):
@@ -6678,7 +6782,11 @@ class Editor:
             if current.get('joint_positions'):
                 gui.add_markdown('关节随机范围（scene.yaml 中编辑，此处保留）：' + '，'.join(
                     f'`{joint}` {list(bounds)}' for joint, bounds in current['joint_positions'].items()))
-            if not areas:
+            if not areas and shaped:
+                gui.add_markdown('<small>区域 ' + '、'.join(f'`{candidate}`' for candidate in shaped)
+                                 + ' 跟随实体（“跟随根部”）或自身随机复位，不能作为放置范围：去掉它的跟随或复位后再选，'
+                                   '或者添加一个固定的。</small>')
+            elif not areas:
                 gui.add_markdown('先在“添加 › 资产”陈列栏中添加抽象矩形或长方体，作为放置范围。')
             else:
                 region = gui.add_dropdown('随机放置于', areas, initial_value=current.get('region')
@@ -6778,7 +6886,8 @@ class Editor:
                 reset = self.pending['resets'][path] if path in self.pending['resets'] else item.get('reset')
                 own = (reset or {}).get('region')
                 areas = sorted(p for p in self._areas() if p != path)
-                options = ([f'随机复位区域（{own}）'] if own else []) + areas or ['（先添加抽象矩形或长方体）']
+                options = ([f'随机复位区域（{own}）'] if own else []) + areas or \
+                    (['（跟随实体或自身复位的区域不能游走）'] if shaped else ['（先添加抽象矩形或长方体）'])
                 current = draft.get('region')
                 fields['region'] = gui.add_dropdown('区域', options, initial_value=current if current in options else options[0])
                 top = max(float(v) for v in speed)
@@ -7105,8 +7214,14 @@ class Editor:
         self.checkpoint()
         if role not in self.observation_order:
             raise ValueError('选择 planner 或 executor')
-        self.train_role = role
-        self.report(f'训练模块改为 {role}；保存后生效')
+        previous, self.train_role = self.train_role, role
+        # What the switch leaves inconsistent, said now rather than at run.py check.
+        problems = []
+        if previous and self.observation_enabled.get((previous, previous + '.output')):
+            problems.append(f'{previous} 不再训练，就不能读自己的动作：在 {previous} 的输入里去掉“{previous}（自己）”')
+        if ((self.snapshot.get('control') or {}).get('structure') or {}).get(role, {}).get('parts'):
+            problems.append(f'{role} 的 forward 返回字典；被训练层要返回一个动作张量 [B, 动作个数]（policy.py 里改）')
+        self.report(f'训练模块改为 {role}；保存后生效' + ''.join(f'。⚠️ {p}' for p in problems), error=bool(problems))
 
     # ----------------------------------------------------------------- control
     def bindings(self):
@@ -7181,7 +7296,7 @@ def main(argv=None):
             time.sleep(3600)
     except KeyboardInterrupt:
         editor.server.stop()
-        editor.discard_copy()
+        editor.discard_copy(drop_draft=True)
     return 0
 
 

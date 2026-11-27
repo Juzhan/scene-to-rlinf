@@ -210,6 +210,16 @@ def test_component_without_observations_is_named_at_check():
         component_config(cfg, 'projects.planner_executor')
 
 
+def test_a_layer_without_inputs_is_editable_and_named_by_the_compiler():
+    """The editor saves a layer before its inputs are chosen (the blank template starts that way); the compiler,
+    not the scene writer, reports it — so adding the first robot to an empty scene is not rejected."""
+    from shared.assembly.control import component_observations
+
+    assert component_observations([]) == [] and component_observations(None) == []
+    with pytest.raises(ValueError, match='ordered list'):
+        component_observations('robot.joint_position')
+
+
 def test_without_control_output_every_robot_is_driven_by_name():
     """go2_piper_wholebody: the dog and the arm are robots; the cube and the terrain stay passive."""
     from shared.assembly.control import automatic_outputs, effective_outputs
@@ -239,7 +249,9 @@ def test_a_coupled_gripper_is_driven_at_its_leader_only():
     from shared.assembly.control import automatic_outputs
     from shared.assembly.layout import load_world_spec
     world = load_world_spec(ROOT / 'projects/zz_dual_arm_microwave/scene.yaml')
-    outputs = automatic_outputs(world, {'M20': 'none', 'xarm7': 'none'})
+    # The robots the project leaves to scene motion (it is edited in place: the second arm's name has changed).
+    names = {path.rsplit('/', 1)[-1] for path in world.index()}
+    outputs = automatic_outputs(world, {name: 'none' for name in ('M20', 'xarm7', 'xarm_device') if name in names})
     assert outputs['gripper'] == {'type': 'joint_position', 'asset_name': 'gripper', 'joint_names': ['drive_joint']}
     assert outputs['piper_x']['joint_names'] == ['.*']  # no couplings: every joint takes a target
 
