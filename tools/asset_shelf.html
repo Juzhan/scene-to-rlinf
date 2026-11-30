@@ -154,8 +154,9 @@ async function loadItems() {
 
 const OTHER = 'simready:~other';
 const shelfCategory = item => state.small && state.small.has(item.category) ? OTHER : item.category;
+// A value ending in ':' (SimReady 全部, NeoWorld 全部) is every category of that source.
 const inCategory = (item, category) => !category || shelfCategory(item) === category
-                                       || category === 'simready:' && item.category.startsWith('simready:');
+                                       || category.endsWith(':') && item.category.startsWith(category);
 function refresh(keepScroll) {
   const words = $('search').value.toLowerCase().split(/\s+/).filter(Boolean), category = $('category').value;
   const matching = state.items.filter(item => words.every(word => item.search.includes(word)));
@@ -187,7 +188,7 @@ function save() {
 function picture(item, image) {
   image = image === undefined ? item.image : image;
   if (image) return `<img loading="lazy" alt="" src="${API + image}">`;
-  const icon = item.shape || item.category.replace(/^simready:.*/, '');
+  const icon = item.shape || item.category.replace(/^(simready|neoworld):.*/, '');
   return SHAPES[icon] ? shapeSvg(icon) : '<span class="none">无预览</span>';
 }
 function card(item) {

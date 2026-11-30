@@ -43,6 +43,16 @@ class TaskMemory:
         seen.fill_(1)
         return result
 
+    def stage(self, name, holds, dt):
+        """Index [B] (long) of the first stage of a sequence not reached yet: ``holds`` [B, S] says which stages hold
+        now; the index moves to the next stage once the current one holds, never back, until a reset. It stays at the
+        last stage (S - 1) once there."""
+        current = self._get(name, dt)
+        index = current.long().clamp(max=holds.shape[1] - 1)
+        rows = torch.arange(holds.shape[0], device=holds.device)
+        current.add_((holds[rows, index] & (index < holds.shape[1] - 1)).to(current.dtype))
+        return current.long()
+
     def reset(self, env_ids=None):
         for value in self._values.values():
             value[slice(None) if env_ids is None else env_ids] = 0

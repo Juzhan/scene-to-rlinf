@@ -404,9 +404,13 @@ def main():
         else:
             print("Environment: native (the train group is not installed; trainer registration is not checked)")
         check = getattr(module, "check", None)
+        report = None
         if check is not None:
-            print(json.dumps(check(cfg), indent=2, ensure_ascii=False))
+            report = check(cfg)
+            print(json.dumps(report, indent=2, ensure_ascii=False))
         print("PASS static project configuration and registration; no simulator or model instantiated")
+        for warning in (report or {}).get("warnings") or ():
+            print(f"WARN {warning}")
         if not declares_backend(ROOT / "projects" / args.project, overrides):
             print(f"WARN the project recipes do not set env.train.init_params.backend; running on the shared default "
                   f"{OmegaConf.select(environment, 'init_params.backend')!r} (configs/state_ppo.yaml); "

@@ -17,6 +17,9 @@ editor = ["viser==1.1.1", "trimesh>=4", "pillow>=10"]
 # ROS xacro for .xacro sources.
 import = ["usd-exchange>=3.0.1", "urdf-usd-converter>=0.4", "trimesh>=4", "pillow>=10", "mujoco>=3.2",
           "xacro>=2.0"]
+# Scanned maps (shared/scan_map.py): Poisson reconstruction of point clouds and Gaussian centres; .las/.laz
+# LiDAR clouds. The other collision modes (an uploaded mesh, a heightfield) read and write without these.
+scan = ["open3d>=0.19", "laspy>=2.4"]
 # Kit-free MJCF -> USD. It needs mujoco-core 4.x, whose ``mujoco`` module cannot share an environment with the
 # import group's mujoco 3.12 (Newton pins ~=3.12.0 in the simulator group), so it gets its own environment.
 usd = ["mujoco-usd-converter>=0.10"]

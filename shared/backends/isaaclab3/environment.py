@@ -4,6 +4,7 @@ Isaac Lab 3 owns physics, managers and episode steps; its ``launch_simulation`` 
 whether a Kit application is needed (kitless for Newton and OvPhysX without Kit cameras/visualizers).
 """
 import math
+import os
 from types import SimpleNamespace
 from shared.backends.environment import Environment
 
@@ -168,19 +169,40 @@ class Preview:
     def __init__(self, viewer, *, window, renderer='newton'):
         self.viewer, self.window, self.renderer = viewer, window, renderer
         self.origin = None
+        self.drawn = False
         # render: camera draws the viewpoint with the scene cameras' renderer (preview_camera_config).
         self.camera = viewer.get('render') == 'camera'
 
-    def config(self):
+    def config(self, headless=None):
+        """The visualizer's cfg: ``headless`` defaults to drawing without a window (record); a desktop whose pyglet
+        refuses the EGL canvas records through a window instead (make_environment retries that way)."""
         from isaaclab_visualizers.newton import NewtonGLVisualizerCfg, NewtonRTXVisualizerCfg
         width, height = self.viewer.get('resolution', (1280, 720))
         config = NewtonRTXVisualizerCfg if self.renderer == 'ovrtx' else NewtonGLVisualizerCfg
-        return config(headless=not self.window, window_width=width, window_height=height,
-                      visible_env_indices=[0], enable_live_plots=False)
+        if headless is None:
+            # A machine with a display gives pyglet an X11 window, and the headless option Isaac Lab 3 then sets
+            # fails the offscreen canvas outright (its own note says the option is a no-op there — it is worse).
+            # Record through a window instead: same frames, the window can be ignored.
+            headless = not self.window and not os.environ.get('DISPLAY')
+        return config(headless=headless,
+                      window_width=width, window_height=height, visible_env_indices=[0], enable_live_plots=False)
 
     def visualizer(self, native):
         kind = 'newton_rtx' if self.renderer == 'ovrtx' else 'newton_gl'
         return next(item for item in native.sim.visualizers if item.cfg.visualizer_type == kind)
+
+    def draw_scanned_maps(self, native):
+        """Draw what the visualizer leaves out once: a scanned map's Gaussian splats, which neither it nor Newton's
+        collider display draws (the map's collision mesh is ``guide`` purpose)."""
+        if self.drawn:
+            return
+        self.drawn = True
+        import isaaclab.sim as sim_utils
+        from . import gaussians
+        drawn = gaussians.log_gaussians(self.visualizer(native), sim_utils.get_current_stage())
+        if drawn:
+            print(f'preview: {len(drawn)} scanned map(s) drawn as point clouds (Newton draws no splat prim); '
+                  'scene cameras and record draw the splats themselves', flush=True)
 
     def aim(self, native):
         import numpy as np
@@ -330,16 +352,29 @@ def make_environment(parameters, num_envs, seed, horizon, *, scene_config, proje
                 result = super().reset(*args, **kwargs)
                 if preview is not None:
                     preview.aim(self)
+                    preview.draw_scanned_maps(self)
                 return result
 
             def step(self, action):
                 result = super().step(action)
                 if preview is not None:
                     preview.aim(self)
+                    preview.draw_scanned_maps(self)
                 return result
 
-        with newton_connections(prepared.description, cfg.sim.physics, cfg.sim.dt):
-            native = NativeEnv(cfg=cfg)
+        try:
+            with newton_connections(prepared.description, cfg.sim.physics, cfg.sim.dt):
+                native = NativeEnv(cfg=cfg)
+        except RuntimeError as error:
+            # pyglet gives an EGL (headless) canvas to a server and an X11 one to a desktop, where the offscreen
+            # path then refuses it. Recording only needs a GL context: retry through a window over the same frames.
+            if preview is None or preview.window or 'HeadlessCanvas' not in str(error):
+                raise
+            print('recording through a GL window: this machine has a display and pyglet gives no headless canvas',
+                  flush=True)
+            cfg.sim.visualizer_cfgs = [preview.config(headless=False)]
+            with newton_connections(prepared.description, cfg.sim.physics, cfg.sim.dt):
+                native = NativeEnv(cfg=cfg)
         if native.max_episode_length != horizon:
             raise ValueError(f'Native horizon {native.max_episode_length} does not match requested {horizon}')
         validate_terminal_observations(native.observation_manager)

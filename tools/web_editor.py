@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from shared import environments, simready  # noqa: E402
+from shared import environments, neoworld, presets, simready  # noqa: E402
 from shared.assembly import frames as F  # noqa: E402
 from shared.assembly.composition import MAX_PARTS, display_parts  # noqa: E402
 from shared.assembly.editing import SceneDocument, apply_edits, editing_copy  # noqa: E402
@@ -51,7 +51,8 @@ from shared.assembly.visuals import (ExportWorker, SceneChanged, cache_path, ens
                                      previous_visuals)
 
 CATEGORY_LABELS = {'robot': '机器人', 'object': '物体 / 设备', 'terrain': '地面 / 地形',
-                   'sensor': '传感器', 'light': '照明', 'group': '组合', 'abstract': '抽象体', 'environment': '场景环境'}
+                   'sensor': '传感器', 'light': '照明', 'group': '组合', 'abstract': '抽象体',
+                   'environment': '场景环境'}
 ABSTRACT_SHAPES = {'point': '点', 'direction': '方向', 'rectangle': '矩形', 'box': '长方体'}
 ABSTRACT_ICONS = {'point': 'point', 'direction': 'arrow-narrow-right', 'rectangle': 'square', 'box': 'box-model'}
 ABSTRACT_NOTES = {'point': '位置；可选作观察 position / orientation。',
@@ -63,7 +64,9 @@ ALIGN = {'保留朝向': 'none', 'XYZ 轴对齐': 'all', 'X 轴同向': 'x', 'Y 
 PLACEMENT = {'保持当前位置': 'keep', '对齐到父物体': 'origin', '自定义偏移': 'custom'}
 COLORS = {'mesh': (178, 189, 201), 'terrain': (89, 110, 128), 'dex_cube': (217, 102, 26),
           'proxy': (89, 140, 217), 'selected': (255, 170, 40), 'abstract': (51, 230, 102),
-          'light': (255, 220, 120), 'sensor': (60, 60, 60)}
+          'light': (255, 220, 120), 'sensor': (60, 60, 60), 'collision': (226, 120, 96)}
+# A scanned map's points are a decimetre apart at most: drawn this large so the room reads as a surface, not dust.
+MAP_POINT_SIZE = .01
 NONE = '（未选择）'
 ROOT_BODY = '根部'
 FREE = '（不安装，固定在世界中）'
@@ -88,6 +91,7 @@ GIZMO_PIXELS = 110  # the gizmo keeps this on-screen size (CSS pixels) at any zo
 # Entities a press-and-drag in the view slides over the floor; robots and terrain move only with the gizmo
 # so dragging across them still orbits the camera.
 DRAGGABLE = ('object', 'abstract')
+DRAG_START = 0.004  # a press moves its object once the pointer has gone this far (fraction of the view distance)
 # Pressing on an object and dragging slides it (off: only the gizmo moves things, a drag on an object turns the view).
 BODY_DRAG = False
 # The "Newton" view style, after Newton's OpenGL viewer (newton/_src/viewer/gl/opengl.py): a sky fading from
@@ -104,6 +108,10 @@ FLOOR_SIZE = 120.0
 SHELF_PAGE = Path(__file__).with_name('asset_shelf.html')  # the add tab's asset shelf (an iframe)
 OUTLINER_PAGE = Path(__file__).with_name('scene_outliner.html')  # the scene tab's outliner (an iframe)
 # Physics of an object row (outliner toggle and inspector): label, outliner hint.
+MODEL_TEMPLATES = {
+    'mlp': ('全连接', '全部输入展平后接多层感知机，输出一个张量；层宽取 train.yaml 的 actor.model.hidden_dims'),
+    'through': ('原样转交输入', '把这一层读到的量原样交给下一层（固定层、上层规划的起点）'),
+}
 PHYSICS = {'dynamic': ('受力运动', '动态：受重力和接触力'),
            'kinematic': ('不受力', '运动学：位置由场景运动或 Task 给出，能推动别的物体'),
            'fixed': ('固定', '根部固定在原处（fix_root_link）'),
@@ -243,6 +251,11 @@ def sketch_on_white(path):
     return stream.getvalue()
 
 
+def neoworld_picture(object_id):
+    """The shelf URL of a NeoWorld-10K object's picture: the dataset's render, fetched when the page shows it."""
+    return 'thumb/' + urllib.parse.quote('neoworld:' + object_id) + '.png'
+
+
 def simready_preview_url(entry):
     """The official SimReady preview, as served beside the editor (tools/simready_library.py)."""
     return f"preview/320/{urllib.parse.quote(entry['publisher'])}/{urllib.parse.quote(entry['name'])}.jpg"
@@ -359,6 +372,12 @@ def ray_shape(shape, origin, direction):
         if _ray_box(origin - (low + high) / 2, direction, (high - low) / 2 + 1e-4) is None:
             return None
         return _ray_triangles(origin, direction, shape['vertices'].astype(float), shape['faces'])
+    if kind in ('points', 'gaussians'):  # a scanned map selects by its own extent, as its placeholder box did
+        centres = shape.get('points', shape.get('centers'))
+        if 'bounds' not in shape:
+            shape['bounds'] = (centres.min(0), centres.max(0))
+        low, high = shape['bounds']
+        return _ray_box(origin - (low + high) / 2, direction, (high - low) / 2 + 1e-4)
     if kind == 'box':
         return _ray_box(origin, direction, np.asarray(shape['size'], float) / 2)
     if kind == 'sphere':
@@ -411,6 +430,7 @@ class Node:
         self.key, self.parent, self.shape, self.owner = key, parent, shape, owner
         self.local = np.eye(4) if local is None else np.array(local, dtype=float)
         self.name, self.handle = None, None
+        self.mode = None  # for a scanned map: which display it belongs to, 'appearance' or 'collision'
 
     def world(self):
         return self.local if self.parent is None else self.parent.world() @ self.local
@@ -691,6 +711,45 @@ def _shade(color):
     return tuple(int(round(255 * (.08 + .92 * min(max(float(value), 0.), 1.)))) for value in color[:3])
 
 
+_MAP_DISPLAY = {}
+
+
+def map_parts(item):
+    """``(display, collision)`` of a scanned-map entity (``usd_object``): the appearance the editor draws and the
+    meshes that collide. ``(None, [])`` for any other entity."""
+    from shared import scan_map
+    from shared.assembly.assets import workspace_file
+    parameters = item.get('parameters') or {}
+    if not isinstance(parameters.get('usd_path'), str):
+        return None, []
+    try:
+        path = workspace_file(parameters['usd_path'])
+        signature = (str(path), Path(path).stat().st_mtime_ns)
+    except (OSError, ValueError):
+        return None, []
+    if signature not in _MAP_DISPLAY:
+        display, collision = scan_map.map_display(path), []
+        if display is not None:
+            collision = scan_map.collision_pieces(path)
+            scale = parameters.get('scale', 1.)
+            display, collision = scan_map.scale_display(display, scale), scan_map.scale_display(collision, scale)
+            if display.get('kind') == 'gaussian':
+                display['covariances'] = _rotated_scales(display['rotations'], display['scales'])
+        _MAP_DISPLAY[signature] = (display, collision)
+    return _MAP_DISPLAY[signature]
+
+
+def _rotated_scales(rotations, scales):
+    """``(N, 3, 3)`` second moments viser's Gaussian splats take: R (x, y, z, w) times per-axis metres."""
+    x, y, z, w = (np.asarray(rotations, np.float64).reshape(-1, 4)[:, i] for i in range(4))
+    matrix = np.stack([np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+                       np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+                       np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], -2)
+    axes = np.asarray(scales, np.float64).reshape(-1, 3)
+    stretched = matrix * axes[:, None, :]
+    return (stretched @ stretched.transpose(0, 2, 1)).astype(np.float32)
+
+
 def usd_placeholder(item):
     """``(low, high)`` root-frame corners of an imported USD entity (``usd_path`` and ``scale``), or None."""
     from shared.asset_formats import usd_bounds
@@ -922,6 +981,7 @@ class Editor:
         self.inspector_items, self.tree_rows = [], {}
         self.outliner_page, self.outliner_revision, self.tree_changed = False, 0, set()
         self.lens, self.lens_role, self.tints, self.selected_joint, self.panel_revision = 'scene', None, {}, None, 0
+        self.task_draft = None  # the task card's conditions while one is incomplete (task.py is written once all are)
         self.last_status = {'id': 0, 'text': '', 'error': False}
         # Every report, kept for the page's message list (ui/log): ids count up, the last error is marked.
         self.messages, self.message_count, self.last_error = collections.deque(maxlen=200), 0, 0
@@ -940,6 +1000,7 @@ class Editor:
         # Objects of an imported scene (shared/assembly/composition.py): the one selected, and those hidden here.
         self.selected_object, self.hidden_objects = None, set()
         self.split_objects = {}  # entity -> scene objects drawn on their own to be moved
+        self.map_display = {}  # scanned map entity -> 'appearance' (the scan itself) or 'collision'
         self.also_selected = []  # multi-selection beyond self.selected (Ctrl/Shift-click in the outliner)
         self.show_textures = True  # draw exported textures and surface colours (surface_glb)
         self.style, self.style_handles = 'newton', []  # view style: 'newton' or viser's 'default' (_apply_style)
@@ -960,6 +1021,7 @@ class Editor:
         self.server.scene.on_click(modifier='cmd/ctrl')(
             functools.partial(self._scene_clicked_extend, mode='toggle'))
         self.server.scene.on_click(modifier='shift')(functools.partial(self._scene_clicked_extend, mode='add'))
+        self.native_preview = native_preview
         if native_preview and self._needs_native():
             self.start_export()
         threading.Thread(target=self._watch_changes, daemon=True).start()
@@ -968,6 +1030,7 @@ class Editor:
         threading.Thread(target=self._animate_loading, daemon=True).start()
         self._start_library(host, library_port or (port if self.patched else self.server.get_port() + 1))
         threading.Thread(target=self._load_simready, daemon=True).start()
+        threading.Thread(target=self._load_neoworld, daemon=True).start()
         threading.Thread(target=self._load_environments, args=(True,), daemon=True).start()
 
     def _discard_stale_uploads(self):
@@ -1004,6 +1067,7 @@ class Editor:
         if self.scene is not None and self.scene != working:
             self.discard_copy()  # the previous environment's copy
         self.target, self.scene, self.saved_text = target, working, text
+        self.task_draft = None  # another project's task does not apply here
 
     def discard_copy(self, drop_draft=False):
         """Delete the working copy. ``drop_draft`` also removes a new environment's throwaway directory
@@ -1030,7 +1094,7 @@ class Editor:
             self.preview_restore = None  # Previews refer to the nodes being replaced.
             self.pending = {'actions': {}, 'resets': {}, 'meshes': {}, 'shapes': {}, 'kinematic': {}, 'shown': None,
                             'components': {}, 'motion': {}, 'visible': {}, 'simulation': {}, 'selectable': {},
-                            'modes': {}}
+                            'modes': {}, 'training': {}}
             self.motion_drafts = {}  # motions being edited, not yet complete (e.g. a path of one point)
             self._show_command()
             self._show_simulation()
@@ -1248,11 +1312,39 @@ class Editor:
         else:
             info['note'] = record.get('note', info['note'])
 
+    def _attach_map(self, item, info):
+        """Draw a scanned map as the scan itself (its thinned points, coloured as the room looks) or as the meshes
+        that collide, switched in the inspector (_map_display_section)."""
+        display, collision = map_parts(item)
+        gaussian = display.get('kind') == 'gaussian'
+        info["note"] = ("扫描地图：外观为" + ("高斯（三维高斯泼溅，和仿真里渲染的一样）" if gaussian else "降采样的扫描点云") +
+                        (f"，碰撞为 {len(collision)} 块网格（凸包碰撞需要）" if collision else "，没有碰撞") +
+                        "；右栏“地图”里切换外观、碰撞，或者两者叠在一起核对对齐")
+        shape = ({"type": "gaussians", "centers": display["points"], "covariances": display["covariances"],
+                  "colors": display.get("colors", np.tile(np.array([.7, .7, .7], np.float32),
+                                                          (len(display["points"]), 1))),
+                  "opacities": display["opacities"]} if gaussian else
+                 {"type": "points", "points": display["points"], "colors": display.get("colors"),
+                  "point_size": MAP_POINT_SIZE})
+        node = self._node(f"{item['path']}@appearance", None, info["node"], owner=("entity", item["path"]), shape=shape)
+        node.mode = "appearance"
+        info["meshes"].append(node)
+        for index, piece in enumerate(collision):
+            node = self._node(f"{item['path']}@collision{index}", None, info["node"],
+                              owner=("entity", item["path"]),
+                              shape={"type": "mesh", "vertices": piece["vertices"], "faces": piece["faces"],
+                                     "color": COLORS["collision"]})
+            node.mode = "collision"
+            info["meshes"].append(node)
+
     def _proxy(self, item, node):
         factory, info = item.get('factory'), self.info[item['path']]
         if item['category'] == 'abstract':
             info['note'] = '抽象体：无模型、无物理；含义由 task.py / 模型决定'
             self._abstract_shape(item['path'])
+            return
+        if map_parts(item)[0] is not None:  # a scanned map: the scan itself, or the meshes that collide
+            self._attach_map(item, info)
             return
         info['note'] = info['note'] or '示意代理：尺寸和连杆坐标不代表物理模型'
 
@@ -1276,8 +1368,18 @@ class Editor:
             color = parameters.get('color')
             box(tuple(parameters.get('size') or (1., 1., 1.)),
                 color=tuple(round(255 * c) for c in color) if color else COLORS['proxy'])
+        elif factory == 'ball':  # a native sphere: radius and colour are its exact geometry
+            defaults = {name: field.get('default') for name, field in self.asset_entry('ball').get('parameters', {}).items()}
+            parameters = {**defaults, **item.get('parameters', {})}
+            info['note'] = ''
+            color = parameters.get('color')
+            info['meshes'].append(self._node(f'{item["path"]}@0', F.transform((0, 0, 0)), node, owner=('entity', item['path']),
+                                             shape={'type': 'sphere', 'radius': float(parameters.get('radius') or .12),
+                                                    'color': tuple(round(255 * c) for c in color) if color else COLORS['proxy']}))
         elif factory == 'terrain':
             node.shape = {'type': 'grid', 'size': 4.0}
+        elif map_parts(item)[0] is not None:  # a scanned map: the scan itself, or the meshes that collide
+            self._attach_map(item)
         elif usd_placeholder(item) is not None:  # an imported USD: a box of its authored extent
             low, high = usd_placeholder(item)
             box(tuple(np.maximum(high - low, .005)), tuple((low + high) / 2))
@@ -1431,11 +1533,19 @@ class Editor:
                 frame.position, frame.wxyz = _xyz(node.local), _wxyz(node.local)
             else:
                 frame = scene.add_frame(node.name, show_axes=False, position=_xyz(node.local), wxyz=_wxyz(node.local))
-            if frame.visible == (id(node) in hidden):
-                frame.visible = id(node) not in hidden
+            # A scanned map's two displays are both in the tree; only the chosen one is drawn.
+            shown = id(node) not in hidden and self._node_shown(node)
+            if frame.visible != shown:
+                frame.visible = shown
             self.handles[id(node)] = frame
-            signature = self._shape_signature(node)
+            signature = self._shape_signature(node) if shown else None
             self.emitted[node.name] = {'frame': frame, 'shape': None, 'signature': signature}
+            if not shown:  # drop the drawn shape: switching the map's display back redraws it
+                if old is not None and old['shape'] is not None:
+                    with contextlib.suppress(Exception):
+                        old['shape'].remove()
+                node.handle = None
+                continue
             if old is not None and old['shape'] is not None and old['signature'] == signature:
                 node.handle = old['shape']
                 self.emitted[node.name]['shape'] = node.handle
@@ -1461,6 +1571,23 @@ class Editor:
             with contextlib.suppress(Exception), warnings.catch_warnings():
                 warnings.simplefilter('ignore')
                 previous[name]['frame'].remove()
+
+    def _is_map(self, path):
+        """Whether this entity is a scanned map: static terrain in the view, not an object to move or reset."""
+        item = self.items.get(path)
+        return bool(item) and map_parts(item)[0] is not None
+
+    def _node_shown(self, node):
+        """Whether this node's shape is drawn: a scanned map shows its appearance, its colliders, or both."""
+        if getattr(node, 'mode', None) is None:
+            return True
+        path = node.owner[1] if node.owner else None
+        chosen = self.map_display.get(path, 'appearance')
+        return chosen == 'both' or chosen == getattr(node, 'mode', None)
+
+    def _map_display_of(self, node):
+        """What a scanned map's node is drawn for; a node of any other entity has no display."""
+        return self.map_display.get(node.owner[1] if node.owner else None) if getattr(node, 'mode', None) else None
 
     def _sync_floor_grid(self):
         """The faint reference grid at z = 0 shows only while no ground plane is shown: it is not a surface,
@@ -1539,8 +1666,9 @@ class Editor:
             return None
         faint = bool(node.owner and node.owner[0] == 'entity' and node.owner[1] in self.items
                      and not self.render_visible(node.owner[1]))
-        return faint, bool(shape.get('surface') and self.show_textures), tuple(sorted((key, id(value) if isinstance(value, np.ndarray) else repr(value))
-                                   for key, value in shape.items()))
+        return faint, bool(shape.get('surface') and self.show_textures), self._map_display_of(node), \
+            tuple(sorted((key, id(value) if isinstance(value, np.ndarray) else repr(value))
+                         for key, value in shape.items()))
 
     def _draw_shape(self, node, highlight=False):
         shape, scene = node.shape, self.server.scene
@@ -1565,7 +1693,16 @@ class Editor:
             if highlight:
                 handle.color = color
         elif kind == 'mesh':
-            handle = scene.add_mesh_simple(name, shape['vertices'], shape['faces'], color=color, side='double', **faint)
+            overlay = getattr(node, 'mode', None) == 'collision' and self._map_display_of(node) == 'both'
+            handle = scene.add_mesh_simple(name, shape['vertices'], shape['faces'], color=color, side='double',
+                                           **({'opacity': .35} if overlay else {}), **faint)
+        elif kind == 'gaussians':  # a scanned map's appearance, as the splats the simulator renders
+            handle = scene.add_gaussian_splats(name, shape['centers'], shape['covariances'], shape['colors'],
+                                               shape['opacities'][:, None])
+        elif kind == 'points':  # a point-cloud map: its points, thinned for the browser
+            handle = scene.add_point_cloud(name, shape['points'], colors=shape['colors'],
+                                           point_size=shape['point_size'], precision='float32',
+                                           point_shading='flat', **faint)
         elif kind == 'box' and shape.get('region'):
             # Abstract rectangle/box: a translucent body plus screen-width edges, so it
             # stays visible inside robots or on the ground. A flat rectangle is lifted
@@ -1703,7 +1840,8 @@ class Editor:
             if getattr(node, 'object', None) and not self.object_shown(name, node.object):
                 continue
             category = self.items[name]['category'] if kind == 'entity' else None
-            rank = 2 if category == 'terrain' else 1 if category in ('sensor', 'light', 'abstract') else 0
+            terrain = category == 'terrain' or (kind == 'entity' and self._is_map(name))
+            rank = 2 if terrain else 1 if category in ('sensor', 'light', 'abstract') else 0
             if node.owner not in best or (rank, distance) < best[node.owner][:2]:
                 best[node.owner] = (rank, distance, node)
         self.hit_nodes = {owner: value[2] for owner, value in best.items()}
@@ -2372,9 +2510,25 @@ class Editor:
     def outliner_post(self, name, request):
         with self.lock:
             try:
-                if name in ('lens', 'observe', 'train', 'component', 'history'):  # about the policy, not one row
+                if name in ('lens', 'observe', 'train', 'component', 'history',  # about the policy, not one row
+                            'policy_preset', 'policy_preset_drop', 'policy_model_new', 'train_setting',
+                            'task', 'task_entity'):
                     if name == 'history':
                         self.set_history.__wrapped__(self, request.get('role'), request.get('key'), request.get('frames'))
+                    elif name == 'task':
+                        return self.edit_task.__wrapped__(self, request)
+                    elif name == 'task_entity':
+                        return self.add_task_entity.__wrapped__(self, request.get('index', 0), request.get('slot'))
+                    elif name == 'policy_preset':
+                        self.apply_policy_preset.__wrapped__(self, request.get('name'), request.get('force'),
+                                                             request.get('parameters'))
+                    elif name == 'policy_preset_drop':
+                        self.drop_policy_preset.__wrapped__(self)
+                    elif name == 'policy_model_new':
+                        self.add_policy_model.__wrapped__(self, request.get('role'), request.get('name'),
+                                                          request.get('template'))
+                    elif name == 'train_setting':
+                        self.set_training.__wrapped__(self, request.get('name'), request.get('value'))
                     elif name == 'lens':
                         self.set_lens(request.get('lens'), request.get('role'))
                     elif name == 'observe':
@@ -2648,8 +2802,21 @@ class Editor:
 
     @action
     def set_component(self, role, field, value):
-        if role not in self.observation_order or field not in ('period', 'dimension'):
-            raise ValueError('只能修改组件的 period 与 dimension')
+        if role not in self.observation_order or field not in ('period', 'dimension', 'model'):
+            raise ValueError('只能修改组件的 period、dimension 与 model')
+        if field == 'model':
+            known = {item['value']: item for item in self.policy_models()}
+            if value not in known:
+                raise ValueError(f'policy.py 里没有 {value}（可选 {sorted(known)}）；先在 policy.py 里写这个类')
+            problem = self.model_problem(role, known[value])
+            if problem:
+                raise ValueError(f'{role} 不能用 {known[value]["label"]}：{problem}')
+            self.checkpoint()
+            self.pending['components'].setdefault(role, {})['model'] = value
+            self.panel_revision += 1
+            self.report(f'{role} 改用 policy.py 的 {value.partition(":")[2]}；保存后写入 scene.yaml')
+            self._warn_layer_names()
+            return
         self.checkpoint(('component', role, field))
         self.pending['components'].setdefault(role, {})[field] = str(value)
         self.panel_revision += 1
@@ -2687,19 +2854,654 @@ class Editor:
         self.report(f'{role} 读 {key} ' + (f'最近 {frames} 帧（obs 多一维时间，旧到新）' if frames > 1 else '只读当前一帧')
                     + '；保存后写入 scene.yaml')
 
+    # ------------------------------------------------------- the network: policy.py preset and train.yaml settings
+    def policy_file(self):
+        return Path(self.target).parent / 'policy.py'
+
+    def policy_models(self):
+        """The model classes (and factories) policy.py defines, for choosing a layer's model:
+        ``[{'value': '.policy:Policy', 'label': 'Policy', 'hint': first line of its docstring}]``."""
+        import ast
+        path = self.policy_file()
+        if not path.is_file():
+            return []
+        try:
+            tree = ast.parse(path.read_text())
+        except SyntaxError:
+            return []
+        from shared.assembly.layers import _model_output
+        found = []
+        for node in tree.body:
+            if not isinstance(node, (ast.ClassDef, ast.FunctionDef)) or node.name.startswith('_'):
+                continue
+            if isinstance(node, ast.FunctionDef) and node.name in ('decode_action', 'initial_action'):
+                continue  # the policy's entry points, not models
+            doc = ast.get_docstring(node) or ''
+            output = _model_output(f'.policy:{node.name}', path.parent) or {}
+            # What its constructor needs that a fixed layer does not pass (it is built with only its parameters).
+            init = next((item for item in node.body if isinstance(item, ast.FunctionDef) and item.name == '__init__'),
+                        None) if isinstance(node, ast.ClassDef) else None
+            required = [] if init is None else [arg.arg for arg in init.args.args[1:len(init.args.args) - len(init.args.defaults)]]
+            found.append({'value': f'.policy:{node.name}', 'label': node.name,
+                          'hint': doc.strip().splitlines()[0][:120] if doc.strip() else '',
+                          'returns': 'dict' if output.get('parts') else 'tensor' if output.get('tensor') else None,
+                          'required': required})
+        return found
+
+    def model_problem(self, role, model):
+        """Why ``model`` (an entry of policy_models) cannot run as layer ``role``, else None. The trained layer
+        returns one action tensor (its own previous action is an input too); a fixed one is built with only the
+        layer's ``parameters`` and hands a dict on, so it cannot need ``config``/``actions``."""
+        name = model['label']
+        if role == self.train_role:
+            if model['returns'] == 'dict':
+                return f'{name} 返回字典（给下一层读的结果）；被训练的层要输出一个动作张量'
+            return None
+        parameters = (((self.snapshot.get('control') or {}).get('components', {}).get(role) or {}).get('parameters') or {})
+        missing = [arg for arg in model['required'] if arg not in parameters]
+        if missing:
+            return f'{name} 构造时需要 {", ".join(missing)}，固定层不会传这些（那是被训练的层用的）'
+        return None
+
+    def network_state(self):
+        """What the policy card says about the network: the layer's model class, the preset that wrote policy.py (if
+        one did), the presets to choose from, and the train.yaml values they share."""
+        from shared.assembly.editing import training_settings
+        described = presets.describe(self.policy_file())
+        try:
+            training = training_settings(self.scene)
+        except Exception:  # noqa: BLE001 - a project without a readable recipe still shows the network
+            training = {'hidden_dims': [], 'action_std': None}
+        training = {**training, **{name: value for name, value in (self.pending.get('training') or {}).items()
+                                   if name in training}}
+        single = len((self.snapshot.get('control') or {}).get('components', {})) == 1
+        return {'preset': described, 'presets': presets.catalog('policy') if single else [],
+                'state': (described or {}).get('state') or ('handwritten' if self.policy_file().is_file() else 'missing'),
+                'training': training, 'layered': not single}
+
+    def _reload_policy(self):
+        """Read the scene again after policy.py changed (its classes and what each layer returns) without losing any
+        unsaved edit: scene edits move into the working copy (scene.yaml on disk is only written by 保存), and the
+        edits that live only in the editor (train.yaml values, pending layer fields) are put back."""
+        kept = copy.deepcopy(self.pending)  # before: moving the scene edits reloads, which clears what is pending
+        self._save_first()
+        self.load()
+        with self.lock:
+            # Scene fields (components among them) are in the working copy now; these exist only in the editor.
+            self.pending = {**self.pending, **{key: kept[key] for key in ('training', 'simulation') if kept.get(key)}}
+        self.panel_revision += 1
+
+    def preset_context(self):
+        """What the scene decides for a preset: every robot the policy drives, its control mode and nominal pose (its
+        joints' default positions in joint_position order; zeros for velocity or effort control)."""
+        robots = []
+        for key, mode in self.robot_modes().items():
+            path = self.native_path(key)
+            if mode == 'none' or not path:
+                continue
+            rows = sorted(self.driven_joint_rows(path), key=lambda row: (row.get('index') is None, row.get('index') or 0))
+            positions = self.initial_display(path).get('joint_positions', {})
+            robots.append((key, mode, [float(positions.get(row['name'], 0.)) if mode == 'joint_position' else 0.
+                                       for row in rows]))
+        from shared.assembly.layers import type_name
+        return {'robots': robots, 'obs_type': f'{type_name(self.train_role)}Obs'}
+
+    @action
+    def apply_policy_preset(self, name=None, force=False, parameters=None):
+        """Write a network preset into the project's policy.py (the trained layer's model).
+
+        Choosing a preset again keeps the parameters the file already has; a hand-edited file is only overwritten when
+        ``force``. The scene is reloaded, so the policy card reads the new classes."""
+        project = Path(self.target).parent
+        described = presets.describe(self.policy_file())
+        chosen = dict((described or {}).get('parameters') or {})
+        chosen.update({key: float(value) for key, value in (parameters or {}).items()})
+        slots = dict((described or {}).get('slots') or {})
+        result = presets.apply(project, 'policy', name, slots=slots, parameters=chosen, force=bool(force),
+                               context=self.preset_context())
+        if not result['written']:
+            self.report(f'⚠️ {result["reason"]}', error=True)
+            self.panel_revision += 1
+            return result
+        self._reload_policy()  # policy.py changed: its classes and outputs are read again, unsaved edits kept
+        # A layer that ran a class this preset does not write (it replaced the file) points at the preset's own.
+        model = getattr(presets.preset('policy', name), 'MODEL', None)
+        current = (self.snapshot.get('control') or {}).get('components', {}).get(self.train_role, {}).get('model')
+        if model and current and current.partition(':')[2] != model:
+            self.pending['components'].setdefault(self.train_role, {})['model'] = f'.policy:{model}'
+            self.report(f'{self.train_role} 的模型改回 preset 写出的 {model}（原 {current.partition(":")[2]} 已随文件替换）；'
+                        '保存后写入 scene.yaml')
+        written = presets.describe(self.policy_file()) or {}
+        shown = '，'.join(f'{key}={value:g}' for key, value in (written.get('parameters') or {}).items())
+        self.report(f'policy.py 已按预设「{result["label"]}」生成' + (f'（{shown}）' if shown else '')
+                    + '；运行 run.py check 核对')
+        return result
+
+    @action
+    def add_policy_model(self, role=None, name=None, template=None):
+        """A layer's network, made in the editor: choose a name and one of ``MODEL_TEMPLATES``.
+
+        * ``mlp``: every input flattened into a fully connected network whose width is train.yaml
+          ``actor.model.hidden_dims``; its forward returns a tensor.
+        * ``through``: hands on what the layer reads, as a dict (a fixed planner's starting point).
+
+        A name policy.py already has is *not* written again: the layer just uses that class. Returns
+        ``{'name', 'model', 'created'}``."""
+        import ast
+        from shared.assembly.layers import type_name
+        role = role or self.train_role
+        components = (self.snapshot.get('control') or {}).get('components', {})
+        if role not in components:
+            raise ValueError(f'没有这一层：{role}（可选 {list(components)}）')
+        # The layer decides the template: the trained one returns an action tensor and is built with (config, actions);
+        # a fixed one is built without them and hands its result on as a dict.
+        expected = 'mlp' if role == self.train_role else 'through'
+        template = template or expected
+        if template not in MODEL_TEMPLATES:
+            raise ValueError(f'模板须为 {list(MODEL_TEMPLATES)}，收到 {template!r}')
+        if template != expected:
+            raise ValueError(f'{role} 是{"被训练的层，要输出动作张量" if expected == "mlp" else "固定层，不接收 config/actions"}'
+                             f'：只能用“{MODEL_TEMPLATES[expected][0]}”模板')
+        path = self.policy_file()
+        if not path.is_file():
+            raise ValueError(f'{path} 不存在；先用预设生成，或自己写一个 policy.py')
+        text = path.read_text()
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as error:
+            raise ValueError(f'policy.py 有语法错误，先修好：{error}') from None
+        taken = {node.name for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
+        name = (name or '').strip() or f'{type_name(role)}Net'
+        if not name.isidentifier() or name.startswith('_'):
+            raise ValueError(f'{name!r} 不是可用的类名（字母、数字、下划线，不以数字开头）')
+        if name in taken:  # already there: use it, do not write a second copy
+            self.checkpoint()
+            self.pending['components'].setdefault(role, {})['model'] = f'.policy:{name}'
+            self.panel_revision += 1
+            self.report(f'policy.py 里已有 class {name}，{role} 直接用它；保存后写入 scene.yaml')
+            return {'name': name, 'model': f'.policy:{name}', 'created': False}
+        stub, types = self._model_stub(role, name, template)
+        # Only what the module imports at its top level exists at run time (not what an `if TYPE_CHECKING:` names).
+        imported = {alias.asname or alias.name for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+                    for alias in node.names}
+        needed = [] if 'nn' in imported else ['from torch import nn']
+        if template == 'mlp' and 'ObsNet' not in imported:
+            needed.append('from shared.policy import ObsNet')
+        if [kind for kind in types if kind not in imported]:  # the layer's generated type, at run time (not TYPE_CHECKING)
+            needed.append(f'from .observation import {", ".join(kind for kind in types if kind not in imported)}')
+        path.write_text(text.rstrip('\n') + '\n' + ('\n'.join(needed) + '\n' if needed else '') + stub)
+        self.checkpoint()
+        self._reload_policy()
+        self.pending['components'].setdefault(role, {})['model'] = f'.policy:{name}'
+        self.report(f'policy.py 末尾加了 class {name}（{MODEL_TEMPLATES[template][0]}），{role} 用它；'
+                    '改成你的计算，然后点“保存”写进 scene.yaml')
+        self._warn_layer_names()
+        return {'name': name, 'model': f'.policy:{name}', 'created': True}
+
+    def _warn_layer_names(self):
+        """After a layer changes its model: what a later layer reads of it that it no longer returns (the first
+        training step would fail there; check reports the same)."""
+        from shared.assembly.layers import layer_name_errors
+        policy = copy.deepcopy(self.snapshot.get('policy') or {})
+        for role, fields in self.pending['components'].items():
+            if 'model' in fields and role in (policy.get('layers') or {}):
+                policy['layers'][role]['model'] = fields['model']
+        for error in layer_name_errors(policy, self.policy_file().parent):
+            self.report(f'⚠️ {error}', error=True)
+
+    def _model_stub(self, role, name, template):
+        """The class text and imports a template writes; a fixed layer's ``through`` names what it reads."""
+        if template == 'mlp':
+            from shared.assembly.layers import type_name
+            obs = f'{type_name(role)}Obs'
+            return (f'\n\n# ---- {role}：编辑器新建的网络，改成你的 ----\n'
+                    f'class {name}(nn.Module):\n    """{role} 的策略：数值输入拼接、相机图像先卷积编码，再接隐藏层'
+                    '（train.yaml actor.model.hidden_dims）"""\n\n'
+                    '    def __init__(self, config, actions):\n        super().__init__()\n'
+                    f'        self.net = ObsNet({obs}, config.hidden_dims, actions)\n'
+                    f'        self.value_head = ObsNet({obs}, config.hidden_dims, 1)  # PPO 的价值网络，读同样的输入\n\n'
+                    '    def forward(self, obs):\n        return self.net(obs)\n\n'
+                    '    def value(self, obs):\n        return self.value_head(obs)\n'), [obs]
+        inputs = [key for key in getattr(self, 'observation_order', {}).get(role, ())
+                  if self.observation_enabled.get((role, key))]
+        if not inputs:
+            raise ValueError(f'{role} 还没有输入：“原样转交”没有东西可交给下一层；先给它选输入，或改用全连接模板')
+        reads = ', '.join(f'obs.{key.partition(".")[0]}.{key.partition(".")[2]}' for key in inputs)
+        entries = ', '.join(f"'{key.partition('.')[2] or key}': obs.{key.partition('.')[0]}.{key.partition('.')[2]}"
+                            for key in inputs)
+        return (f'\n\n# ---- {role}：编辑器新建的网络，改成你的 ----\n'
+                f'class {name}(nn.Module):\n    """{role} 交给下一层的结果（现在原样转交 {reads}）"""\n\n'
+                '    def forward(self, obs):\n'
+                f'        return {{{entries}}}  # 每项后面写 # [B, ...] 说明，下一层按名字读\n'), []
+
+    @action
+    def drop_policy_preset(self):
+        """Remove the preset's marker from policy.py: the file stays as it is, but no preset claims it any more."""
+        if not presets.strip(self.policy_file()):
+            raise ValueError('policy.py 不是预设生成的，没有要移除的标记')
+        self._reload_policy()
+        self.report('policy.py 的预设标记已移除：文件内容不变，之后按自己写的文件处理，预设不会再覆盖它')
+
+    @action
+    def set_training(self, name, value):
+        """A train.yaml setting of the network (``hidden_dims``, ``action_std``): pending until 保存."""
+        from shared.assembly.editing import training_settings
+        if name not in ('hidden_dims', 'action_std'):
+            raise ValueError(f'未知的网络设置 {name}')
+        if name == 'hidden_dims':
+            if isinstance(value, str):
+                value = [part for part in re.split(r'[,\s]+', value.strip()) if part]
+            try:
+                value = [int(part) for part in value]
+            except (TypeError, ValueError):
+                raise ValueError('隐藏层须为整数，例如 256, 128') from None
+        else:
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                raise ValueError('动作噪声须为数值') from None
+        saved = training_settings(self.scene).get(name)
+        self.checkpoint(('training', name))
+        if value == saved:
+            self.pending['training'].pop(name, None)
+        else:
+            self.pending['training'][name] = value
+        self.panel_revision += 1
+        shown = '、'.join(str(size) for size in value) if name == 'hidden_dims' else f'{value:g}'
+        self.report(f'{"隐藏层" if name == "hidden_dims" else "动作噪声"}：{shown}；保存后写入 train.yaml（actor.model.{name}）')
+
+    # ------------------------------------------------------------------ the task (task.py)
+    def task_file(self):
+        return Path(self.target).parent / 'task.py'
+
+    def task_entities(self, kind):
+        """What fills a condition's slot of ``kind``: ``[[key, label]]``. A condition reads one abstract entity
+        (``point``, ``region`` or ``direction``) besides its subject; a direction can also be the vertical."""
+        chosen = [['up', '竖直向上']] if kind == 'direction' else []
+        for path, item in self.items.items():
+            key = item.get('native_key')
+            shape = self.abstract_geometry(path)[0] if item.get('category') == 'abstract' else None
+            ok = {'point': shape == 'point', 'region': shape in ('rectangle', 'box'),
+                  'direction': shape == 'direction'}.get(kind, False)
+            if ok and key:
+                chosen.append([key, (self.labels.get(path) or item['label'] or key).strip() or key])
+        return chosen
+
+    def _task_readings(self):
+        """native key -> the readings its entity has (``position``, ``orientation``, ``frame_positions``,
+        ``joint_position``), from the scene's observation catalog."""
+        readings = {}
+        for key in self.observation_meta:
+            native, _, field = key.partition('.')
+            readings.setdefault(native, set()).add(field)
+        return readings
+
+    def task_subjects(self):
+        """What a task can be about, as the scene tree shows it: one group per entity (its own reading, and its joints
+        when it has them). ``[{'key', 'label', 'readings', 'joints': [{'key', 'label'}]}]``; keys are
+        ``entity:<name>`` (or ``frame:<name>`` for a coordinate-measuring frame, a point rather than a body) and
+        ``joint:<robot>:<column>``."""
+        readings = self._task_readings()
+        groups = []
+        for path, item in self.items.items():
+            key = item.get('native_key')
+            fields = readings.get(key or '', set())
+            if not key:
+                continue
+            label = (self.labels.get(path) or item['label'] or key).strip() or key
+            can = [name for name in ('position', 'orientation') if name in fields]
+            entry, icon = None, self._row_icon(('entity', path))
+            if can:
+                entry = {'key': f'entity:{key}', 'label': label, 'readings': can, 'joints': [], 'icon': icon}
+            elif 'frame_positions' in fields:  # a coordinate-measuring frame: a point, not a body
+                entry = {'key': f'frame:{key}', 'label': label, 'readings': ['position'], 'joints': [], 'icon': icon}
+            if entry is None:
+                continue
+            if 'joint_position' in fields:
+                entry['joints'] = [{'key': f'joint:{key}:{row["name"]}', 'label': row['name'],
+                                    'prismatic': row.get('type') == 'prismatic'}
+                                   for row in self.driven_joint_rows(path) if row.get('index') is not None]
+            groups.append(entry)
+        return groups
+
+    def _task_described(self):
+        """What task.py says, when the card can read it (``Task = compose(...)``, or an old generated file)."""
+        described = presets.describe(self.task_file())
+        return described if (described or {}).get('state') in ('card', 'legacy') else None
+
+    def _task_current(self):
+        """The task as the card edits it: unsaved choices (``task_draft``), else what task.py's marker says, else one
+        empty condition to start from."""
+        if self.task_draft is not None:
+            return self.task_draft
+        described = self._task_described()
+        if described:
+            return {'conditions': [{'name': item['name'], 'subject': item['slots'].get('subject', ''),
+                                    'slots': {key: value for key, value in item['slots'].items() if key != 'subject'},
+                                    'parameters': dict(item['parameters'])} for item in described['conditions']],
+                    'parameters': dict(described['parameters']),
+                    'reward': {key: copy.deepcopy(value) for key, value in (described.get('reward') or {}).items()
+                               if key in ('terms', 'failure')}}
+        return {'conditions': [{'name': '', 'subject': '', 'slots': {}, 'parameters': {}}], 'parameters': {},
+                'reward': {}}
+
+    def _subject_readings(self):
+        groups = self.task_subjects()
+        readings = {group['key']: group['readings'] for group in groups}
+        readings.update({joint['key']: ['joint'] for group in groups for joint in group['joints']})
+        labels = {group['key']: group['label'] for group in groups}
+        labels.update({joint['key']: f"{group['label']} · {joint['label']}" for group in groups
+                       for joint in group['joints']})
+        return groups, readings, labels
+
+    def task_state(self):
+        """What the task card shows: its conditions (each a subject, the state it should reach -- only the states that
+        subject can be in --, the entity that state reads and its thresholds), and the task's own values."""
+        found = presets.describe(self.task_file())
+        if found['state'] == 'readonly' and self.task_draft is None:  # not the card's form: shown, not edited
+            return {'state': 'readonly', 'file': str(self.task_file()), 'reason': found.get('reason', ''),
+                    'summary': found.get('summary') or {}, 'ready': False}
+        current = self._task_current()
+        groups, readings, labels = self._subject_readings()
+        catalog = {item['name']: item for item in presets.catalog('task')}
+        state = found['state']
+        conditions = []
+        for index, condition in enumerate(current['conditions']):
+            subject = condition['subject'] if condition['subject'] in readings else ''
+            fits = [item for item in catalog.values() if not subject or item['subject'] in readings[subject]]
+            entry = catalog.get(condition['name']) if any(item['name'] == condition['name'] for item in fits) else None
+            row = {'index': index, 'subject': {'value': subject, 'label': labels.get(subject, '')},
+                   'name': entry['name'] if entry else '',
+                   'states': [[item['name'], item['label'], item['description']] for item in fits],
+                   'slots': [], 'parameters': [], 'ready': False}
+            if entry:
+                for slot in entry['slots']:
+                    if slot['name'] == 'subject':
+                        continue
+                    options = self.task_entities(slot.get('kind'))
+                    keys = [option[0] for option in options]
+                    value = condition['slots'].get(slot['name']) or ''
+                    if value not in keys:  # the default when the scene has it, else the only candidate
+                        value = slot.get('default') if slot.get('default') in keys else ''
+                        value = value or (keys[0] if len(keys) == 1 else '')
+                    row['slots'].append({'name': slot['name'], 'label': slot['label'], 'value': value,
+                                         'options': options, 'missing': not value,
+                                         'path': self.native_path(value) if value else None,
+                                         'default': slot.get('default') or '', 'create': slot.get('create') or ''})
+                row['parameters'] = [{**item, 'value': condition['parameters'].get(item['name'], item.get('default'))}
+                                     for item in entry['parameters']]
+                row['ready'] = bool(subject) and not any(slot['missing'] for slot in row['slots'])
+            conditions.append(row)
+        values = current.get('parameters') or {}
+        ready = bool(conditions) and all(row['ready'] for row in conditions)
+        reward = None
+        if ready:  # the reward: its terms (the conditions' by default), what else the catalog offers here, the failures
+            try:
+                reward = presets.task_reward(*self._task_chosen(conditions, values, current))
+                reward.update(self.reward_catalog())
+            except ValueError as error:
+                reward = {'terms': [], 'failure': None, 'error': str(error)}
+        links = list(values.get('links') or [])[:len(conditions) - 1]
+        links += ['and'] * (len(conditions) - 1 - len(links))
+        return {'state': state, 'file': str(self.task_file()), 'groups': groups, 'conditions': conditions,
+                'reward': reward, 'links': links,
+                'link_options': [[key, label] for key, label in presets.LINKS.items() if key != 'then'],
+                'mode': values.get('mode') or 'reach', 'modes': [[key, label] for key, label in presets.MODES.items()],
+                'parameters': [{**item, 'value': values.get(item['name'], item.get('default'))}
+                               for item in presets.TASK_PARAMETERS],
+                'ready': ready}
+
+    def _task_chosen(self, rows, values, current):
+        """The arguments of presets.task_reward / apply_task for complete condition ``rows`` (task_state's)."""
+        chosen = [{'name': row['name'], 'slots': {'subject': row['subject']['value'],
+                                                  **{slot['name']: slot['value'] for slot in row['slots']}},
+                   'parameters': {item['name']: item['value'] for item in row['parameters']}} for row in rows]
+        parameters = {'mode': values.get('mode') or 'reach', 'links': list(values.get('links') or []),
+                      **{item['name']: values.get(item['name'], item.get('default')) for item in presets.TASK_PARAMETERS}}
+        contexts = [self.task_context(row['subject']['value']) for row in rows]
+        reward = {**copy.deepcopy(current.get('reward') or {}), 'role': self.train_role or 'policy',
+                  'names': {key: label for kind in self.reward_choices().values() for key, label in kind}}
+        return chosen, parameters, contexts, reward
+
+    def reward_choices(self):
+        """What fills a reward term's argument, per argument kind (presets.rewards): ``{kind: [[key, label]]}``."""
+        readings, groups = self._task_readings(), self.task_subjects()
+        native = {group['key']: group['key'].partition(':')[2] for group in groups}
+        category = {item.get('native_key'): item.get('category') for item in self.items.values()}
+        points = self.task_entities('point')
+
+        def having(field):
+            return [[group['key'], group['label']] for group in groups if field in readings.get(native[group['key']], ())]
+        # A target is named as task.py names it: ``destination``, ``robot`` (or ``frame:tcp``).
+        return {'thing': [[group['key'], group['label']] for group in groups],
+                'target': points + [[native[group['key']] if group['key'].startswith('entity:') else group['key'],
+                                     group['label']] for group in groups
+                                    if native[group['key']] not in {key for key, _ in points}],
+                'region': self.task_entities('region'), 'direction': self.task_entities('direction'),
+                'oriented': having('orientation'), 'moving': having('linear_velocity'),
+                'robot': [[group['key'], group['label']] for group in groups
+                          if group['joints'] and category.get(native[group['key']]) == 'robot'],
+                'joint': [[joint['key'], f"{group['label']} · {joint['label']}"] for group in groups
+                          for joint in group['joints']]}
+
+    def reward_catalog(self):
+        """The reward card's choices: per argument kind its candidates, and the catalog by category (only the terms
+        this scene can measure: every argument has a candidate and the robots have the readings it needs)."""
+        from shared.presets import rewards
+        choices, readings = self.reward_choices(), self._task_readings()
+        needs = {'joint_speed': 'joint_velocity', 'posture': 'default_joint_position', 'effort': 'joint_effort'}
+        robots = [key.partition(':')[2] for key, _ in choices['robot']]
+        offered = []
+        for kind, spec in rewards.KINDS.items():
+            if any(what != 'number' and not choices[what] for _, _, what in spec['args']):
+                continue
+            if kind in needs and not any(needs[kind] in readings.get(robot, ()) for robot in robots):
+                continue
+            offered.append({'kind': kind, 'label': spec['label'], 'category': spec['category'], 'unit': spec['unit']})
+        kinds = {kind: [{'name': name, 'label': label, 'kind': what} for name, label, what in spec['args']]
+                 for kind, spec in rewards.KINDS.items()}
+        return {'choices': choices, 'kinds': kinds, 'offered': offered, 'categories': list(rewards.CATEGORIES)}
+
+    def task_subject_key(self, subject):
+        """The subject key for what the card sends: a key from the picker (``entity:robot``, ``frame:tcp``,
+        ``joint:robot:3``) or a row dragged in from the scene tree (its path, ``world/robot``)."""
+        value = str(subject or '')
+        if '#' in value:  # a joint row dragged from the tree: <entity path>#<joint name>
+            path, _, joint = value.partition('#')
+            item = self.items.get(path)
+            row = next((row for row in self.driven_joint_rows(path) if row['name'] == joint), None) if item else None
+            if row is None or row.get('index') is None:
+                raise ValueError(f'{joint} 不是受控关节，不能作为任务的主体')
+            return f"joint:{item['native_key']}:{row['name']}"
+        if value and not value.startswith(('entity:', 'frame:', 'joint:')):
+            item = self.items.get(value)
+            readings = self._task_readings().get((item or {}).get('native_key') or '', set())
+            if item is None:
+                raise ValueError(f'场景里没有 {value}')
+            if readings & {'position', 'orientation'}:
+                return f"entity:{item['native_key']}"
+            if 'frame_positions' in readings:
+                return f"frame:{item['native_key']}"
+            raise ValueError(f"{item['label']} 没有位置或朝向，不能作为任务的主体")
+        return value
+
+    def task_context(self, subject):
+        """What the scene says about a task's subject for the preset: its category (a robot fails by tipping over, an
+        object by dropping off its support) and, for a joint, its name."""
+        kind, _, rest = str(subject).partition(':')
+        native, _, index = rest.partition(':')
+        path = self.native_path(native)
+        context = {'category': (self.items.get(path) or {}).get('category', '')}
+        if kind == 'joint' and path:
+            context['joint'] = index
+        return context
+
+    @action
+    def edit_task(self, request):
+        """One edit of the task card: ``op`` ``edit`` (condition ``index``: its ``subject``, ``name``, ``slots`` or
+        ``parameters``), ``add`` (another condition), ``remove`` (condition ``index``) or ``task`` (the task's own
+        ``parameters``). task.py is written once every condition is complete; a hand-edited file only with ``force``."""
+        current = copy.deepcopy(self._task_current())
+        op, conditions = request.get('op', 'edit'), current['conditions']
+        values = current.setdefault('parameters', {})
+        links = list(values.get('links') or [])
+        links += ['and'] * (len(conditions) - 1 - len(links))
+        if op == 'start':  # the card takes over a task.py it cannot read: an empty task until written
+            pass
+        elif op == 'add':
+            conditions.append({'name': '', 'subject': '', 'slots': {}, 'parameters': {}})
+            links.append('and')
+        elif op == 'remove':
+            index = int(request.get('index', -1))
+            if not 0 <= index < len(conditions):
+                raise ValueError(f'没有第 {index + 1} 个条件')
+            conditions.pop(index)
+            if links:
+                links.pop(max(index - 1, 0))  # the link into it (the first: the one after it)
+            if not conditions:
+                conditions.append({'name': '', 'subject': '', 'slots': {}, 'parameters': {}})
+        elif op == 'task':
+            given = dict(request.get('parameters') or {})
+            mode = given.pop('mode', None)
+            if mode is not None and mode not in presets.MODES:
+                raise ValueError(f'任务方式须为 {"、".join(presets.MODES)}')
+            current['parameters'] = {**current.get('parameters', {}), **({'mode': mode} if mode else {}), **{
+                key: float(value) for key, value in given.items() if value not in (None, '')}}
+            if mode == 'keep':  # no order in 全程: a sequence becomes 且
+                links = ['and' if link == 'then' else link for link in links]
+        elif op == 'link':  # how condition ``index`` joins the next one: 且, 或 or 然后
+            index, link = int(request.get('index', -1)), request.get('value')
+            if not 0 <= index < len(links) or link not in presets.LINKS:
+                raise ValueError('没有这个连接')
+            if link == 'then' and (values.get('mode') or 'reach') == 'keep':
+                raise ValueError('全程方式下条件没有先后：“然后”只用于达成')
+            links[index] = link
+        elif op == 'reward':  # the reward card: ``add`` a kind, ``remove`` term ``index``, ``set`` its ``weight`` or
+            # an argument (``arg``, ``value``), or the ``failure`` penalty. The first edit makes the defaults its own list.
+            from shared.presets import rewards
+            reward = current.setdefault('reward', {})
+            if request.get('failure') is not None:
+                reward['failure'] = max(0.0, float(request['failure']))
+            elif any(request.get(key) is not None for key in ('add', 'remove', 'index')):
+                if reward.get('terms') is None:
+                    shown = self.task_state()['reward'] or {}
+                    reward['terms'] = [{key: term[key] for key in ('kind', 'args', 'weight')}
+                                       for term in shown.get('terms') or []]
+                terms = reward['terms']
+                if request.get('add'):
+                    kind = request['add']
+                    if kind not in rewards.KINDS:
+                        raise ValueError(f'未知的奖励项 {kind}')
+                    choices = self.reward_choices()
+                    spec = rewards.KINDS[kind]
+                    args = {name: (choices[what][0][0] if what != 'number' else 0.0) for name, _, what in spec['args']}
+                    terms.append({'kind': kind, 'args': args, 'weight': spec['weight']})
+                elif request.get('remove') is not None:
+                    index = int(request['remove'])
+                    if not 0 <= index < len(terms):
+                        raise ValueError('没有这个奖励项')
+                    terms.pop(index)
+                elif request.get('index') is not None:
+                    index = int(request['index'])
+                    if not 0 <= index < len(terms):
+                        raise ValueError('没有这个奖励项')
+                    if request.get('weight') is not None:
+                        terms[index]['weight'] = max(0.0, float(request['weight']))
+                    if request.get('arg'):
+                        terms[index]['args'][request['arg']] = request.get('value')
+                    terms[index] = rewards.check(terms[index])
+        elif op == 'edit':
+            index = int(request.get('index', 0))
+            if not 0 <= index < len(conditions):
+                raise ValueError(f'没有第 {index + 1} 个条件')
+            condition = conditions[index]
+            _, readings, _ = self._subject_readings()
+            if request.get('subject') is not None:
+                condition['subject'] = self.task_subject_key(request['subject'])
+            if request.get('name') is not None:
+                condition['name'], condition['parameters'] = request['name'], {}
+            fits = {item['name'] for item in presets.catalog('task')
+                    if condition['subject'] in readings and item['subject'] in readings[condition['subject']]}
+            if condition['name'] and condition['subject'] and condition['name'] not in fits:
+                condition['name'], condition['slots'], condition['parameters'] = '', {}, {}  # cannot be in that state
+            condition['slots'].update({key: value for key, value in (request.get('slots') or {}).items() if value})
+            condition['parameters'].update({key: float(value) for key, value in (request.get('parameters') or {}).items()
+                                            if value not in (None, '')})
+        else:
+            raise ValueError(f'未知的任务操作 {op}')
+        current['parameters']['links'] = links[:max(len(conditions) - 1, 0)]
+        self.task_draft = current
+        self.panel_revision += 1
+        state = self.task_state()
+        if not state['ready']:
+            return {'written': False}
+        chosen, parameters, contexts, reward = self._task_chosen(state['conditions'], current.get('parameters') or {},
+                                                                 current)
+        result = presets.apply_task(Path(self.target).parent, chosen, parameters, contexts,
+                                    force=bool(request.get('force')), reward=reward)
+        if result['written']:
+            self.task_draft = None  # task.py says it now
+            self.report(f'task.py 已生成：{len(chosen)} 个条件')
+        else:
+            self.report(result['reason'], error=True)
+        return result
+
+    @action
+    def add_task_entity(self, index=0, slot=None):
+        """Create the abstract entity condition ``index`` reads in ``slot`` (a target point, an area, a direction), in
+        front of the robot, and put it in that slot."""
+        state = self.task_state()
+        rows = state['conditions']
+        if not 0 <= int(index) < len(rows):
+            raise ValueError(f'没有第 {int(index) + 1} 个条件')
+        chosen = next((item for item in rows[int(index)]['slots'] if item['name'] == slot), None)
+        if chosen is None or not chosen['create']:
+            raise ValueError('这个位置没有可以自动创建的实体')
+        shape = chosen['create']
+        size = {'rectangle': [0.4, 0.4], 'box': [0.4, 0.4, 0.2]}.get(shape, [])
+        base = {'up': 'facing'}.get(chosen.get('default'), chosen.get('default')) or chosen['name'] or shape
+        taken = {item['name'] for item in self.snapshot['entities']}
+        name, number = base, 0
+        while name in taken:
+            number += 1
+            name = f'{base}{number}'
+        position = self._task_default_position(lift=0.15 if shape in ('point', 'direction') else 0.4)
+        draft = copy.deepcopy(self._task_current())  # kept across the reload adding the entity causes
+        self._save_first()
+        root = self.snapshot['name']
+        entity = {'name': name, 'kind': 'abstract', 'shape': shape, 'size': size,
+                  'pose': {'position': position, 'orientation': [1, 0, 0, 0]}}
+        self._apply({'revision': self.snapshot['revision'], 'add_entities': [entity]})
+        self.task_draft = draft
+        self.report(f'已添加{chosen["label"]} {name}')
+        return self.edit_task.__wrapped__(self, {'op': 'edit', 'index': int(index), 'slots': {slot: name}})
+
+    def _task_default_position(self, lift=0.15, distance=1.5):
+        """Where a new target point or area goes: in front of the robot that the policy drives, else the origin."""
+        robot = next((path for key in self.robot_modes() if (path := self.native_path(key))), None)
+        pose = (self.items.get(robot) or {}).get('display_pose') or {}
+        position = [float(value) for value in pose.get('position', (0., 0., 0.))]
+        x, y, z, w = [float(value) for value in pose.get('orientation', (1., 0., 0., 0.))]
+        forward = [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)]  # R(q) applied to +X
+        return [position[i] + distance * forward[i] + (lift if i == 2 else 0.) for i in range(3)]
+
     def panel_context(self):
         """What the tree and the properties read about the policy (ui_inspector, app.js): its components, the selected
         entity's observations and control, the selected joint."""
         control = self.snapshot.get('control') or {}
         components = control.get('components', {})
         context = {'lens': self.lens, 'role': self.lens_role, 'train': self.train_role, 'has_control': bool(control),
-                   'automatic': bool(control) and 'output' not in control, 'task': (Path(self.scene).parent / 'task.py').is_file()}
+                   'automatic': bool(control) and 'output' not in control, 'task': self.task_state()}
         modes = self.robot_modes()
         labels = self.role_labels()
         structure = control.get('structure') or {}
         context['layered'] = control.get('layers') is True
+        context['network'] = self.network_state()
+        context['models'] = self.policy_models()
         context['components'] = [{
             'role': role, 'trained': role == self.train_role,
+            'model': self.pending['components'].get(role, {}).get('model', saved.get('model')),
+            'models': [item for item in context['models'] if self.model_problem(role, item) is None],
             'returns': {key: structure.get(role, {}).get(key) for key in ('parts', 'notes')},
             'period': str(self.pending['components'].get(role, {}).get('period', saved.get('period', ''))),
             'inputs': [{'key': key, 'path': self.native_path(key.partition('.')[0])}
@@ -2816,11 +3618,16 @@ class Editor:
             return frame[1] if frame and self._camera_selected() and frame[0] == self.selected[1] else None
 
     def ui_inspector(self):
-        """The selection as the right-hand panel shows it; empty when nothing is selected."""
+        """The right-hand panel: the selection's properties, and the task and policy (its other tab, shown whether or
+        not anything is selected, so picking an object does not take the policy away)."""
+        return {**self._selection_inspector(), 'scene': self.ui_scene()}
+
+    def _selection_inspector(self):
+        """The selection as the right-hand panel shows it; ``owner`` None when nothing is selected."""
         owner = self.selected
         node = self._node_of(owner)
         if owner is None or node is None:
-            return {'owner': None, 'scene': self.ui_scene()}
+            return {'owner': None}
         kind, path = owner
         data = {'owner': f'{kind}:{path}', 'kind': kind, 'locked': self._locked(owner), 'hidden': owner in self.hidden,
                 'position': [round(v, 5) for v in _xyz(node.local)],
@@ -2962,8 +3769,8 @@ class Editor:
             return sorted(out, key=lambda g: g['path'] is None)  # scene entities, then outside the scene
         return {'components': [{**component, 'inputs': inputs(component['role'])} for component in context['components']],
                 'robots': context['robots'], 'automatic': context['automatic'], 'lens': self.lens, 'role': self.lens_role,
-                'layered': context['layered'],
-                'entities': len(self.items)}
+                'layered': context['layered'], 'network': context['network'], 'models': context['models'],
+                'task': context['task'], 'entities': len(self.items)}
 
     def _entity_switch(self, changes, message, control_modes=None):
         """One field of the selected entity from a switch in its properties: one undo step."""
@@ -3697,10 +4504,17 @@ class Editor:
                 return
             if self.dragging and self.gizmo_drag_z is None:
                 self.gizmo_drag_z = float(node.world()[2, 3])  # where this drag started, to tell a level move
+                self.gizmo_drag_moved = False
             planar = self.gizmo_drag_z is not None and abs(world[2, 3] - self.gizmo_drag_z) < 1e-6
+            still = np.allclose(world, node.world(), atol=1e-7)
+            # Released after a real move: set it down (snapping). A press and release in place (a click on a handle,
+            # a second click on the selection) moved nothing and must not move it now.
+            settle = self.snap and planar and not self.dragging and getattr(self, 'gizmo_drag_moved', False)
+            if not still:
+                self.gizmo_drag_moved = True
             if not self.dragging:
-                self.gizmo_drag_z = None
-            if np.allclose(world, node.world(), atol=1e-7) and not (self.snap and planar and not self.dragging):
+                self.gizmo_drag_z, self.gizmo_drag_moved = None, False
+            if still and not settle:
                 return
             self.checkpoint(('move', self.selected))
             self.gizmo_moved = self.dragging
@@ -3720,7 +4534,9 @@ class Editor:
                 other.local = np.linalg.inv(other.parent.world()) @ moved if other.parent else moved
                 self._update_frame(other)
             path = self.selected[1] if self.selected[0] == 'entity' else None
-            if self.snap and planar and not others and path and self.items[path]['category'] in ('robot', 'object'):
+            held = path and ((self.info.get(path) or {}).get('fixed') or self.items[path].get('mount'))
+            if self.snap and planar and not others and path and not held \
+                    and self.items[path]['category'] in ('robot', 'object'):
                 # Snapping: moved level (an X or Y arrow, the XY square), it slides over the table or terrain under
                 # it, coarsely while dragged; released, it is set down and the gizmo comes to it.
                 if self.dragging:
@@ -3748,9 +4564,23 @@ class Editor:
         self.gizmo.disable_axes = mode == 'rotate' or handles
         self.gizmo.disable_sliders = mode != 'move'
 
-    def scale_value(self, path):
-        """The ``scale`` parameter of an entity's factory as three factors, or None when it has none."""
+    def _abstract_area(self, path):
+        """Whether ``path`` is an abstract rectangle or box: the scale handles change its size."""
         item = self.items.get(path) or {}
+        return item.get('category') == 'abstract' and self.abstract_geometry(path)[0] in ('rectangle', 'box')
+
+    def _per_axis(self, path):
+        """Whether the scale handles act on each axis separately (a non-uniform scale, or an area's size)."""
+        return self._abstract_area(path) or isinstance(self.parameter_values(self.items[path]).get('scale', 1.0),
+                                                       (list, tuple))
+
+    def scale_value(self, path):
+        """The ``scale`` parameter of an entity's factory as three factors, or None when it has none. An abstract
+        rectangle or box answers with its size (a rectangle's z is 1, it has no height)."""
+        item = self.items.get(path) or {}
+        if self._abstract_area(path):
+            size = list(self.abstract_geometry(path)[1])
+            return [float(v) for v in size] + [1.] * (3 - len(size))
         if not item.get('factory') or 'scale' not in self.asset_entry(item['factory']).get('parameters', {}):
             return None
         value = self.parameter_values(item).get('scale', 1.0)
@@ -3759,7 +4589,7 @@ class Editor:
     def _show_scale(self, path):
         """Draw the entity at its unsaved scale: the editor mesh was exported at the saved one."""
         current = self.scale_value(path)
-        if current is None:
+        if current is None or self._abstract_area(path):  # an area is drawn from its size (set_scale)
             return
         saved = self.items[path].get('parameters', {}).get('scale', self.asset_entry(self.items[path]['factory'])['parameters']['scale'].get('default', 1.0))
         saved = [float(v) for v in saved] if isinstance(saved, (list, tuple)) else [float(saved or 1.0)] * 3
@@ -3777,6 +4607,14 @@ class Editor:
         current = self.scale_value(path)
         if current is None:
             raise ValueError(f'{path} 没有缩放参数')
+        if self._abstract_area(path):
+            shape, size = self.abstract_geometry(path)
+            size = [round(max(float(v), 1e-3), 4) for v in value][:len(size)]
+            self.pending['shapes'][path] = (shape, size)
+            self._abstract_shape(path)
+            self._draw_shape(self.info[path]['node'], highlight=True)
+            self.panel_revision += 1  # its size fields follow the handles
+            return
         uniform = not isinstance(self.parameter_values(self.items[path]).get('scale', 1.0), (list, tuple))
         value = [round(max(float(v), 1e-4), 5) for v in value]
         self._set_parameter(path, 'scale', value[0] if uniform and len(set(value)) == 1 else value)
@@ -3794,7 +4632,7 @@ class Editor:
         factors = request.get('factors')
         if factors:
             factors = np.clip(np.asarray(factors, float), 1e-3, 1e3)
-            if not isinstance(self.parameter_values(self.items[path]).get('scale', 1.0), (list, tuple)):
+            if not self._per_axis(path):
                 factors = np.full(3, factors[np.argmax(np.abs(np.log(factors)))])  # one factor: the dragged axis
             self.set_scale(path, [b * f for b, f in zip(self.scale_drag[1], factors)])
         if request.get('phase') == 'end':
@@ -3812,8 +4650,7 @@ class Editor:
         _, start, anchor = self.scale_drag
         offset = anchor[:3, :3].T @ (np.asarray(self.gizmo.position) - anchor[:3, 3])
         factors = np.exp(offset / .25)
-        uniform = not isinstance(self.parameter_values(self.items[path]).get('scale', 1.0), (list, tuple))
-        if uniform:
+        if not self._per_axis(path):
             factors = np.full(3, float(np.exp(offset.sum() / .25)))
         self.set_scale(path, [b * f for b, f in zip(start, factors)])
         self.panel_revision += 1
@@ -3851,6 +4688,8 @@ class Editor:
         item = self.items.get(path, {})
         if not BODY_DRAG or item.get('category') not in DRAGGABLE or item.get('scope') == 'global':
             return False
+        if (self.info.get(path) or {}).get('fixed') or item.get('mount'):
+            return False  # held by its parent (a bat in the gripper, a marker following a body): it moves with that
         state = self.physics_state(path) if item.get('category') == 'object' else None
         return not (state and state[0] == 'static')
 
@@ -3864,10 +4703,9 @@ class Editor:
                 if self.gizmo.visible and self._near_gizmo(camera, grab - camera):
                     return  # a press on a transform handle: the gizmo moves the selection, not what lies behind
                 # Set first: selecting shows the gizmo, which turns drags off once this one ends.
-                self.body_drag = {'owner': owner, 'grab': grab, 'world': node.world().copy()}
+                self.body_drag = {'owner': owner, 'grab': grab, 'world': node.world().copy(), 'moved': False}
                 if owner != self.selected:
                     self.select(owner)
-                self.checkpoint(('drag', owner, time.monotonic()))  # each drag is one undo step
                 return
             drag = self.body_drag
             if drag is None or drag['owner'] != owner:
@@ -3875,12 +4713,22 @@ class Editor:
             if phase == 'end':
                 self.body_drag, self.undo_tag = None, None
                 self._sync_body_drags()
+                if not drag['moved']:  # a click, not a drag: the press must not move it (nor set it down)
+                    return
             # `pointer` lies on the pointer ray (viser's camera-facing drag plane); meet the grab height.
             ray = pointer - camera
             if abs(ray[2]) > 1e-6:
                 t = (drag['grab'][2] - camera[2]) / ray[2]
                 hit = camera + t * ray
                 if t > 0 and np.linalg.norm(hit - camera) < 100:
+                    offset = (hit - drag['grab'])[:2]
+                    if not drag['moved']:
+                        # Only a real drag moves it: a press and release in place (a second click on the selection)
+                        # would otherwise jitter it by the drag plane's rounding and set it down on the surface.
+                        if np.linalg.norm(offset) < DRAG_START * np.linalg.norm(hit - camera):
+                            return
+                        drag['moved'] = True
+                        self.checkpoint(('drag', owner, time.monotonic()))  # each drag is one undo step
                     node = self._node_of(owner)
                     world = drag['world'].copy()
                     world[:2, 3] += (hit - drag['grab'])[:2]
@@ -4215,6 +5063,8 @@ class Editor:
             saved, changed = control['components'][role], {}
             if 'period' in fields and (period := component_period(fields['period'])) != saved.get('period'):
                 changed['period'] = period
+            if 'model' in fields and fields['model'] != saved.get('model'):
+                changed['model'] = fields['model']
             if 'dimension' in fields and (dimension := component_dimension(fields['dimension'])) != saved.get('dimension', 'auto'):
                 changed['dimension'] = dimension
             if 'history' in fields:
@@ -4241,7 +5091,8 @@ class Editor:
 
     def unsaved(self):
         """Edits not yet in scene.yaml (pending fields, structural edits held in the working copy) or train.yaml."""
-        return self.dirty() or self.disk_text != self.saved_text or bool(self.pending.get('simulation'))
+        return self.dirty() or self.disk_text != self.saved_text or bool(self.pending.get('simulation')) \
+            or bool(self.pending.get('training'))
 
     def dirty(self):
         try:
@@ -4273,6 +5124,7 @@ class Editor:
     def save(self, *, quiet=False):
         # Saving is not an undo step: undo still returns to the edit before it.
         simulation = dict(self.pending.get('simulation') or {})  # applying reloads, which clears pending
+        training = dict(self.pending.get('training') or {})
         result = self._apply(self.collect(), record=False)
         if self.target.read_text() != self.saved_text:
             raise ValueError('scene.yaml 已在编辑器外被修改，未覆盖；点击“放弃修改并重新加载”读取新内容')
@@ -4284,6 +5136,11 @@ class Editor:
             self.pending['simulation'] = {}
             result['changed'] = True
             self._show_simulation()
+        if training:
+            from shared.assembly.editing import write_training_settings
+            write_training_settings(self.target, training)
+            self.pending['training'] = {}
+            result['changed'] = True
         if result['changed']:
             temporary = self.target.with_name(f'.{self.target.name}.save')
             temporary.write_text(text)
@@ -4710,6 +5567,8 @@ class Editor:
             self.shelf_revision, self.shelf_items_revision, self.entity_name = 0, 0, 'new_object'
             self.mount_targets, self.mount_groups = {}, {}
             self.simready_entries, self.simready_problems, self.simready_loaded = {}, {}, False
+            # NeoWorld-10K: the catalogue from its manifest; an object downloads when it is added.
+            self.neoworld_entries, self.neoworld_problem = {}, None
             self.environment_entries = {}
             self.jobs, self.library, self.library_url, self.shelf_pictures = [], None, None, {}
             with gui.add_folder('选项 · 按坐标添加', expand_by_default=False):
@@ -5040,16 +5899,43 @@ class Editor:
                 parameters.on_update(lambda _: (self.checkpoint(('parameters', path)),
                                                 self.parameters.__setitem__(path, parameters.value)))
         self._attach_section(path)
+        self._map_display_section(path)
         if item.get('factory') and item['category'] in ('robot', 'object'):
             self._initial_section(path)
-        if item['category'] not in ('sensor', 'terrain', 'light') and not info['fixed'] \
+        # A scanned map is terrain: it is neither reset at random nor moved along a path.
+        if item['category'] not in ('sensor', 'terrain', 'light') and not info['fixed'] and not self._is_map(path) \
                 and (self.current_motion(path) or {}).get('type') != 'path':  # a path decides the reset pose
             self._reset_section(path)
-        if item['category'] == 'object' and item.get('scope') != 'global' and not info['fixed'] and not item.get('mount'):
+        if item['category'] == 'object' and item.get('scope') != 'global' and not info['fixed'] \
+                and not item.get('mount') and not self._is_map(path):
             self._motion_section(path)
         if item.get('meshes') or 'height_scan' in self.asset_entry(item['factory']).get('capabilities', []):
             self._meshes_section(path)
         self._add(gui.add_button('删除实体', color='red', icon='trash')).on_click(lambda _: self._delete(path))
+
+    def _map_display_section(self, path):
+        """A scanned map's display: the scan itself (what the room looks like) or the meshes that collide."""
+        display, collision = map_parts(self.items[path])
+        if display is None:
+            return
+        gui = self.server.gui
+        names = {'appearance': '外观（扫描点云）'}
+        display_kind = map_parts(self.items[path])[0].get('kind')
+        if display_kind == 'gaussian':
+            names['appearance'] = '外观（高斯）'
+        if collision:
+            names.update(collision='碰撞网格', both='外观 + 碰撞（核对对齐）')
+        current = self.map_display.get(path, 'appearance')
+        with self._section('地图'):
+            pick = gui.add_dropdown('显示', list(names.values()), initial_value=names.get(current, names['appearance']))
+            pick.on_update(self.guarded(lambda event, names=names: self._set_map_display(
+                path, next(key for key, label in names.items() if label == event.value))))
+            gui.add_markdown('<small>只影响编辑器；仿真里外观是高斯、碰撞是这里画出的网格。</small>')
+
+    def _set_map_display(self, path, mode):
+        if self.map_display.get(path) != mode:
+            self.map_display[path] = mode
+            self._emit()
 
     def _parameter_fields(self, path, schema):
         """One field per factory parameter, typed by the catalog; edits the same pending parameters as the JSON form."""
@@ -5506,6 +6392,25 @@ class Editor:
                           'image': f"thumb/{urllib.parse.quote(entry['key'])}.png" if picture.is_file() else None,
                           'search': f"{entry['label']} {choice} {entry['category']} {label}".lower()})
         families = {}
+        neoworld_families = {}
+        for object_id, row in sorted(getattr(self, 'neoworld_entries', {}).items()):
+            neoworld_families.setdefault(row.get('category_name') or row['category'], []).append((object_id, row))
+        for label, rows in neoworld_families.items():
+            first = rows[0][1]
+            # The dataset's own taxonomy: domain > family > category; the shelf lists a category per domain.
+            items.append({'id': 'neoworld:' + first['category'], 'label': label,
+                          'category': 'neoworld:' + neoworld.domain_label(first.get('domain')),
+                          'members': [{'key': 'neoworld:' + object_id, 'name': object_id,
+                                                               'label': row.get('category_name') or object_id,
+                                                               'local': False, 'image': neoworld_picture(object_id)}
+                                                              for object_id, row in rows],
+                          'first': 'neoworld:' + rows[0][0], 'local': False,
+                          'meta': f"{first.get('family') or 'NeoWorld-10K'} · 添加时下载",
+                          'image': neoworld_picture(rows[0][0]),
+                          'badge': f'×{len(rows)}' if len(rows) > 1 else None, 'shape': None,
+                          'search': ' '.join(['neoworld', label, first['category'], first.get('domain') or '',
+                                              neoworld.domain_label(first.get('domain')), first.get('family') or '',
+                                              first.get('subfamily') or '']).lower()})
         for key, entry in sorted(self.simready_entries.items()):
             base = re.sub(r'_[a-z]{0,2}\d{1,3}$', '', entry['name'])  # e.g. the 20 apple variants
             families.setdefault(f"{entry['publisher']}/{base}", []).append(entry)
@@ -5538,13 +6443,19 @@ class Editor:
         for item in items:
             counts[item['category']] = counts.get(item['category'], 0) + 1
         own = [c for c in CATEGORY_LABELS if c in counts] + sorted(c for c in counts if c not in CATEGORY_LABELS
-                                                                   and not c.startswith('simready:'))
+                                                                   and not c.startswith(('simready:', 'neoworld:')))
         categories = [{'value': c, 'label': CATEGORY_LABELS.get(c, c), 'count': counts[c], 'group': '本项目可用'} for c in own]
         simready_count = sum(n for c, n in counts.items() if c.startswith('simready:'))
         if simready_count:
             categories.append({'value': 'simready:', 'label': 'SimReady 全部', 'count': simready_count, 'group': 'SimReady'})
             categories += [{'value': c, 'label': c[9:], 'count': counts[c], 'group': 'SimReady'}
                            for c in sorted((c for c in counts if c.startswith('simready:')), key=lambda c: (-counts[c], c))]
+        neoworld_count = sum(n for c, n in counts.items() if c.startswith('neoworld:'))
+        if neoworld_count:
+            group = 'NeoWorld-10K（添加时下载）'
+            categories.append({'value': 'neoworld:', 'label': 'NeoWorld 全部', 'count': neoworld_count, 'group': group})
+            categories += [{'value': c, 'label': c[9:], 'count': counts[c], 'group': group}
+                           for c in sorted((c for c in counts if c.startswith('neoworld:')), key=lambda c: (-counts[c], c))]
         self.shelf_items, self.shelf_categories = items, categories
         self.shelf_items_revision += 1
         if self._shelf_item() is None:
@@ -5689,7 +6600,18 @@ class Editor:
         self._add_choice([round(float(value), 4) for value in point])
 
     def shelf_picture(self, key):
-        """A catalog sketch for the shelf page, brightened to its white cards."""
+        """A catalog sketch for the shelf page, brightened to its white cards.
+
+        A NeoWorld card has no sketch until its object is added: the picture is the dataset's own render, fetched
+        once the browser draws the card (a few hundred kB, cached) — the object itself is still only downloaded when
+        it is added."""
+        if key.startswith('neoworld:') and '..' not in key:
+            data = None
+            with contextlib.suppress(Exception):  # offline: the card keeps its icon
+                data = neoworld.picture(key.split(':', 1)[1])
+            if data is None:
+                raise KeyError(f'没有示意图 {key}')
+            return data  # a small JPEG of the dataset's render, on white already
         path = THUMBNAILS / f'{key}.png'
         if '/' in key or '..' in key or not path.is_file():
             raise KeyError(f'没有示意图 {key}')
@@ -5702,7 +6624,9 @@ class Editor:
         """Fit the option fields to the chosen asset, suggest a name and publish the shelf's detail."""
         self.shelf_detail = None
         key = self._simready_choice()
-        if key:
+        if key and str(key).startswith('neoworld:'):
+            self._describe_neoworld(str(key).split(':', 1)[1])
+        elif key:
             self._describe_simready(key)
         elif (self.asset_choice or '').startswith('environment:'):
             self._describe_environment(self.asset_choice.split(':', 1)[1])
@@ -5760,6 +6684,21 @@ class Editor:
             f'场景中已有：{", ".join(usage)}' if usage else ''], simready_preview_url(entry))
         base = re.sub(r'_[a-z]{0,2}\d{1,3}$', '', entry['name']).split('_')
         self._suggest_name(base[-1] if len(base) > 1 else base[0], {})
+
+    def _describe_neoworld(self, object_id):
+        """A NeoWorld-10K object: its catalogue row is here, the object itself downloads when it is added."""
+        row, item = self.neoworld_entries[object_id], self._shelf_item()
+        self.asset_parameters.visible = self.asset_size.visible = False
+        self.asset_mount.visible = self.asset_mount_body.visible = False
+        self.asset_placement.visible = self.asset_position.visible = True
+        self._detail(row.get('category_name') or object_id,
+                     f"NeoWorld-10K · {row.get('domain') or row.get('category')} · 在线，添加时下载", [
+                         f"{row.get('joint_count') or 0} 个关节 · {row.get('part_count') or 0} 个部件 · "
+                         f"{', '.join(row.get('material_categories') or [])}",
+                         f'作为 usd_object 加入：刚体与关节按 USDZ 原样 · {neoworld.LICENSE}',
+                         '尺寸是数据集由图片估计的、未经核实（有的物件偏大一倍以上），添加后核对，不符时改缩放',
+                         f'物件 id：{object_id}'], neoworld_picture(object_id))  # the chosen variant's picture
+        self._suggest_name(re.sub(r'\W', '_', row['category'].split('_', 1)[-1]), {})
 
     def _describe_environment(self, key):
         entry, item = self.environment_entries[key], self._shelf_item()
@@ -5880,6 +6819,43 @@ class Editor:
                 f'<br>⚠️ {source} 未能在线列出（只显示本地）：{text[:160]}' for source, text in problems.items()) + '</small>'
             self._refresh_assets()
 
+    def _load_neoworld(self):
+        """List NeoWorld-10K objects from its 2 MB manifest (no object is downloaded until one is added), and wrap
+        again the objects here that an older import wrapped (an entity added before a fix heals in place)."""
+        try:
+            rows = neoworld.entries()
+            entries = {row['object_id']: row for row in rows}
+            problem = None
+        except Exception as error:  # noqa: BLE001 - offline: the shelf just has no NeoWorld cards
+            traceback.print_exc()
+            entries, problem = {}, str(error)
+        redone = []
+        if entries:
+            try:
+                redone = neoworld.refresh()
+            except Exception:  # noqa: BLE001 - the object keeps its old wrapper; adding it again re-imports it
+                traceback.print_exc()
+        if redone:
+            self.report(f'NeoWorld：{len(redone)} 个已导入的物件按新的导入规则重新包装（{", ".join(redone)}）')
+            used = {str(item.get('parameters', {}).get('usd_path', '')) for item in self.snapshot['entities']}
+            if self.native_preview and any(f'neoworld/{name}/' in path for name in redone for path in used):
+                self.start_export(force=True)  # their native meshes failed with the old wrapper
+        with self.lock:
+            self.neoworld_entries, self.neoworld_problem = entries, problem
+            self._refresh_assets()  # cards only: the catalogue loads quietly, as the SimReady shelf does
+
+    @staticmethod
+    def prefetch_neoworld_pictures():
+        """Keep every NeoWorld card picture locally (~10 MB), so browsing the shelf never waits on the network.
+        Started by the editor command, not with the catalogue (embedding editors and tests download nothing)."""
+        try:
+            fetched, missing = neoworld.prefetch_pictures()
+        except Exception:  # noqa: BLE001 - offline: the shelf still fetches pictures as they are shown
+            traceback.print_exc()
+            return
+        if missing:
+            print(f'NeoWorld：{missing} 张卡片图片没下载到（离线？），浏览时再取', flush=True)
+
     def _simready_usage(self):
         """{publisher/asset: names of scene entities whose usd_object loads its wrapper}."""
         sources = {item['parameters']['usd_path']: '/'.join(item['simready'])
@@ -5979,7 +6955,20 @@ class Editor:
         return {**shown, 'message': shown['message'] + (f'（另有 {others} 项在后台准备）' if others else '')}
 
     def library_add(self, key, name, position):
-        """Download/wrap ``key`` in the background, then add it to the scene as a usd_object at ``position``."""
+        """Download/wrap ``key`` in the background, then add it to the scene as a usd_object at ``position``.
+
+        ``neoworld:<object id>`` is a NeoWorld-10K object: its catalogue row is already here, and the object itself is
+        fetched when it is added (like a SimReady asset, whose files are mirrored or fetched on demand)."""
+        if str(key).startswith('neoworld:'):
+            object_id = str(key).split(':', 1)[1]
+            entry = getattr(self, 'neoworld_entries', {}).get(object_id)
+            if entry is None:
+                raise KeyError(f'NeoWorld-10K 目录里没有 {object_id!r}')
+            position = [float(value) for value in position]
+            with self.lock:
+                job = self._start_job(key, name, f'下载 NeoWorld 物件 {object_id}（{entry.get("joint_count") or 0} 个关节）…')
+            threading.Thread(target=self._prepare_neoworld, args=(job, entry, position), daemon=True).start()
+            return job
         entry = self.simready_entries.get(key)
         if entry is None:
             raise KeyError(f'未知的 SimReady 资产 {key!r}')
@@ -6016,6 +7005,38 @@ class Editor:
         except Exception as error:  # noqa: BLE001 - surfaced in both pages
             traceback.print_exc()
             job.update(running=False, error=True, message=f'{job["key"]} 未添加：{error}')
+            self.report(f'⚠️ {job["message"]}', error=True)
+
+    def _prepare_neoworld(self, job, entry, position):
+        def progress(message):
+            job['message'] = message
+            self.report(message, toast=False)
+
+        try:
+            record = neoworld.prepare(entry['object_id'], progress)
+            with self.lock:
+                factory = next((item for item in self.snapshot['catalog']['assets'] if item['id'] == 'usd_object'), None)
+                if factory is None:
+                    raise ValueError(f'已下载 {record["usd"]}，但当前后端的资产目录没有 usd_object')
+                self._save_first()
+                from shared.asset_import import driven
+                robot = driven(ROOT / record['usd'])  # a driven joint makes it a robot-like object, as for SimReady
+                self._add_entity({'name': job['name'], 'factory': 'usd_object', 'kind': 'robot' if robot else 'entity',
+                                  'parameters': {'usd_path': record['usd']},
+                                  'pose': {'position': position, 'orientation': [1, 0, 0, 0]}}, factory, rest=True)
+                self._refresh_assets()
+                try:
+                    extent = neoworld.size(record)
+                except Exception:  # noqa: BLE001 - the object is added; only the size note is missing
+                    extent = None
+                note = (f'，外形 {" × ".join(f"{v:.2f}" for v in extent)} m（NeoWorld 的尺寸由图片估计、未经核实，'
+                        f'与实物不符时在变换里改缩放）') if extent else ''
+                job.update(running=False, message=f'已添加 {job["name"]}（NeoWorld-10K {entry["object_id"]}）{note}')
+            if note:
+                self.report(job['message'])
+        except Exception as error:  # noqa: BLE001 - surfaced in both pages
+            traceback.print_exc()
+            job.update(running=False, error=True, message=f'{entry["object_id"]} 未添加：{error}')
             self.report(f'⚠️ {job["message"]}', error=True)
 
     def _environment_add(self, key, name):
@@ -6353,13 +7374,15 @@ class Editor:
                 if factory is None:
                     raise ValueError('当前后端的资产目录没有 usd_object')
                 self._save_first()
+                # A scanned map is the floor of every environment (one map per environment, aligned to its own
+                # origin, not a shared global scene: Newton collides a global static mesh in no world once a scene
+                # has several); the imported kind may be 'object' there, since a scan is recognised by its content.
+                kind = 'scene' if record.get('kind') == 'map' else kind
                 position = list(job.get('position') or [0.0, 0.0, 0.0])
                 if kind != 'scene' and record.get('bounds'):  # standing on the ground (its lowest point at z = 0)
                     position[2] = round(-record['bounds'][0][2], 4)
                 entity = {'name': job['name'], 'factory': 'usd_object', 'kind': 'robot' if kind == 'robot' else 'entity',
                           'parameters': parameters, 'pose': {'position': position, 'orientation': [1, 0, 0, 0]}}
-                if kind == 'scene':
-                    entity['scope'] = 'global'
                 self._add_entity(entity, factory, rest=kind != 'scene')
                 self.outliner_revision += 1
                 job.update(running=False, message=f'已导入 {label}（资产架里也能再次添加）：{note}')
@@ -7291,6 +8314,7 @@ def main(argv=None):
     print(f'RLinf scene editor: {page}{behind}', flush=True)
     if page.endswith(f':{editor.server.get_port()}') and editor.patched:
         print('  (the patched page did not start; this is viser\'s own page)', flush=True)
+    threading.Thread(target=editor.prefetch_neoworld_pictures, daemon=True).start()
     try:
         while True:
             time.sleep(3600)

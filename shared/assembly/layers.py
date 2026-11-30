@@ -206,3 +206,55 @@ def _name(node):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
+
+
+def layer_name_errors(policy, directory):
+    """What a layer's model reads of an earlier layer that the earlier layer does not return: ``obs.plan.goal`` while
+    plan's forward returns ``{'position': ...}``. Read from policy.py's source (no import), so ``check`` reports it
+    instead of the first step failing; only direct ``obs.<layer>.<name>`` reads are seen (no false alarms)."""
+    if not isinstance(policy, dict) or directory is None:
+        return []
+    layers = policy.get('layers') or {}
+    structure = output_structure(policy, directory)
+    errors = []
+    for reader, layer in layers.items():
+        path, symbol = _source((layer or {}).get('model'), Path(directory))
+        if path is None:
+            continue
+        try:
+            tree = ast.parse(path.read_text())
+        except SyntaxError:
+            continue
+        node = next((item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == symbol), None)
+        if node is None:
+            continue
+        # A layer's result is read as obs.plan.goal, or through a name it is given first (plan = obs.plan, also in
+        # ``robot, plan = obs.robot, obs.plan``) and then plan.goal.
+        aliases = {}
+        for item in ast.walk(node):
+            if isinstance(item, ast.Assign):
+                for target in item.targets:
+                    pairs = (zip(target.elts, item.value.elts) if isinstance(target, ast.Tuple)
+                             and isinstance(item.value, ast.Tuple) and len(target.elts) == len(item.value.elts)
+                             else [(target, item.value)])
+                    for name, value in pairs:
+                        if (isinstance(name, ast.Name) and isinstance(value, ast.Attribute)
+                                and isinstance(value.value, ast.Name) and value.value.id == 'obs' and value.attr in layers):
+                            aliases[name.id] = value.attr
+        for item in ast.walk(node):
+            if not isinstance(item, ast.Attribute):
+                continue
+            if (isinstance(item.value, ast.Attribute) and isinstance(item.value.value, ast.Name)
+                    and item.value.value.id == 'obs'):
+                source = item.value.attr
+            elif isinstance(item.value, ast.Name) and item.value.id in aliases:
+                source = aliases[item.value.id]
+            else:
+                continue
+            name = item.attr
+            parts = (structure.get(source) or {}).get('parts')
+            if source in layers and source != reader and parts and name not in parts:
+                errors.append(f'{reader}（{symbol}）读 obs.{source}.{name}，但 {source} 的 '
+                              f'{(layers[source] or {}).get("model")} 返回的是 {", ".join(parts)}：'
+                              f'把 {reader} 的代码改成读这些名字，或让 {source} 返回 {name}')
+    return list(dict.fromkeys(errors))

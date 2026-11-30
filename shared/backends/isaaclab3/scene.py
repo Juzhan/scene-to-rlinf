@@ -99,12 +99,15 @@ def ray_targets(description, path, node):
               and metadata.scopes[other] == 'global' and not isinstance(entity, Sensor)
               and entity.factory not in NO_SHAPES}
     if not shapes:
-        raise NotImplementedError(f'{path}: isaaclab3 height_scanner needs a global entity with shapes to hit '
-                                  '(a ground or terrain with scope: global); there is none')
+        raise NotImplementedError(
+            f'{path}: isaaclab3 height_scanner needs a global entity with shapes to hit and there is none. Newton casts '
+            f'rays by world, so only global static geometry can be a scan target: give the scene a ground or terrain '
+            f'with scope: global (a scanned map is one entity per environment and cannot be one), or remove {path}')
     if not targets or targets != shapes:
         raise NotImplementedError(
             f'{path}: isaaclab3 height_scanner meshes must list exactly the global entities with shapes '
-            f'{sorted(shapes)}; Newton ray casts select shapes by world, not by mesh')
+            f'{sorted(shapes)}; Newton ray casts select shapes by world, not by mesh, so a per-environment entity '
+            f'(a scanned map is one per environment) cannot be a target')
     return [metadata.prim_paths[target] for target in sorted(targets)]
 
 

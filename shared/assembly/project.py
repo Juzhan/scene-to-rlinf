@@ -6,6 +6,7 @@ launch/registration; project asset and term factories must defer SDK imports too
 
 from dataclasses import asdict, dataclass
 from importlib import import_module, util
+import json
 import os
 from pathlib import Path
 import sys
@@ -259,12 +260,42 @@ def prepare_scene(parameters, *, scene_config, project_package=None, factories=N
         raise ValueError(f"{path}: {error}") from error
 
 
+def _warnings(index):
+    """What runs but not as authored: a global scanned map (Newton gives a global static mesh no collision masks once
+    a scene has several environments, so the robot walks through it) is the one known here."""
+    warnings = []
+    for path, (node, _) in index.items():
+        if node.scope != 'global' or node.factory != 'usd_object':
+            continue
+        usd = str((node.parameters or {}).get('usd_path') or '')
+        if not usd:
+            continue
+        target = Path(usd) if Path(usd).is_absolute() else Path.cwd() / usd
+        for parent in target.parents:
+            record = parent / 'IMPORT.json'
+            if record.is_file():
+                try:
+                    if json.loads(record.read_text()).get('kind') == 'map':
+                        warnings.append(f'{path}: a scanned map as a global entity has no collision once a scene has '
+                                        'several environments (Newton); drop scope: global so each environment has '
+                                        'its own copy')
+                except ValueError:
+                    pass
+                break
+    return warnings
+
+
 def check_project(cfg, *, scene_config, project_package=None, **registries):
     """Static CLI report. Physical behavior and tensor sizes require a smoke run."""
     environment = cfg.env.eval if cfg.runner.only_eval else cfg.env.train
     prepared = prepare_scene(environment.init_params, scene_config=scene_config,
                              project_package=project_package, **registries)
     from .layout import load_scene_config
+    from .layers import layer_name_errors
+    raw = load_scene_config(scene_config)
+    mismatched = layer_name_errors(raw.get("policy"), Path(scene_config).parent)
+    if mismatched:  # the first step would fail with an AttributeError on the typed view
+        raise ValueError("策略层之间读的名字对不上：\n  " + "\n  ".join(mismatched))
     authored = load_scene_config(scene_config).get("control", {}).get("output")
     if authored:  # automatic targets (no control.output) drive all joints of each robot
         from .control import require_listed_joints
@@ -286,7 +317,7 @@ def check_project(cfg, *, scene_config, project_package=None, **registries):
         from .legacy.sources import validate_sources
         task_evaluation = validate_sources(evaluation_config(prepared.settings),
                                            prepared.terms.get("signals"), prepared.settings)
-    return {"scene_config": str(prepared.path), "entities": list(index),
+    return {"scene_config": str(prepared.path), "entities": list(index), "warnings": _warnings(index),
             "task_evaluation": task_evaluation,
             "control": prepared.settings.get("control"),
             "connections": len(joints), "observations": prepared.settings["observations"],

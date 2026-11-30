@@ -44,6 +44,7 @@
     trash: svg('<path d="M4 7h16M10 11v6M14 11v6M5 7l1 13h12l1-13M9 7V4h6v3"/>'), x: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
     chev: svg('<path d="M6 9l6 6 6-6"/>'), scene: svg('<path d="M3 20h18M6 20V10l6-5 6 5v10"/>'),
     target: svg('<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>'),
+    network: svg('<circle cx="5" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="12" r="2"/><path d="M7 6.8l10 4.4M7 17.2l10-4.4"/>'),
     plus: svg('<path d="M12 5v14M5 12h14"/>'), upload: svg('<path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>'),
     search: svg('<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>'), check: svg('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
     image: svg('<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 18l5-5 4 4 3-3 4 4"/>'),
@@ -208,7 +209,7 @@
     const draw = words => {
       const list = entry.options.filter(o => !words || (o[1] + ' ' + o[0]).toLowerCase().includes(words));
       active = Math.min(active, Math.max(0, list.length - 1));
-      pop.querySelector('.list').innerHTML = list.map((o, i) => `<button data-v="${esc(o[0])}" class="${o[0] === entry.value ? 'on' : ''}${i === active ? ' hot' : ''}"
+      pop.querySelector('.list').innerHTML = list.map((o, i) => `${o[3] && o[3] !== (list[i - 1] || [])[3] ? `<div class="grp">${esc(o[3])}</div>` : ''}<button data-v="${esc(o[0])}" class="${o[0] === entry.value ? 'on' : ''}${i === active ? ' hot' : ''}"
         title="${esc(o[2] || '')}"><span>${esc(o[1])}</span>${o[0] === entry.value ? I.check : ''}</button>`).join('') || '<div class="none">没有匹配项</div>';
       return list;
     };
@@ -491,14 +492,25 @@
   }, true);
   $('rl-dialog').addEventListener('mousedown', e => { if (e.target.id === 'rl-dialog') closeDialog(); });
 
+  // A project name not taken yet: my_scene, my_scene_2, ...
+  function freeName(data) {
+    const taken = new Set((data.projects || []).map(item => item.name));
+    let name = 'my_scene';
+    for (let n = 2; taken.has(name); n++) name = `my_scene_${n}`;
+    return name;
+  }
   async function newProject() {
     const data = await api('ui/projects');
     let template = data.templates[0][0];
-    dialog('新建项目', `<div class="rl-field"><span class="rl-lbl">名称</span><input id="rl-np-name" value="my_scene" spellcheck="false"></div>
-      <div class="rl-field"><span class="rl-lbl">模板</span><span id="rl-np-template"></span></div>`,
+    const name = freeName(data);
+    dialog('新建项目', `<div class="rl-field"><span class="rl-lbl">名称</span><input id="rl-np-name" value="${name}" spellcheck="false"></div>
+      <div class="rl-field"><span class="rl-lbl">模板</span><span id="rl-np-template"></span></div>
+      <p class="rl-dialog-error" id="rl-np-error" hidden></p>`,
       [['取消', '', closeDialog], ['新建', 'primary', async () => {
-        const name = $('rl-np-name').value.trim();
-        if (await act('ui/new_project', {name, template})) closeDialog();
+        // Said in the dialog itself: a toast would sit behind it.
+        const error = $('rl-np-error');
+        try { await api('ui/new_project', {name: $('rl-np-name').value.trim(), template}); kick(); closeDialog(); }
+        catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
       }]], box => {
         const slot = () => { $('rl-np-template').innerHTML = dd(data.templates, template, v => { template = v; slot(); }, {scope: 'g'}); };
         slot(); box.querySelector('input').select();
@@ -516,7 +528,7 @@
     };
     dialog('开始', `<div class="rl-start">
         <section><h4>新建项目</h4>
-          <div class="rl-field"><span class="rl-lbl">名称</span><input id="rl-st-name" value="my_scene" spellcheck="false"></div>
+          <div class="rl-field"><span class="rl-lbl">名称</span><input id="rl-st-name" value="${freeName(data)}" spellcheck="false"></div>
           <div class="rl-tpls" id="rl-st-tpl">${data.templates.map(([id, label]) =>
             `<button data-t="${esc(id)}" class="${id === template ? 'on' : ''}"><b>${esc(id === 'blank' ? '空白' : id)}</b><span>${esc(label.replace(/^空白：/, ''))}</span></button>`).join('')}</div>
         </section>
@@ -538,14 +550,28 @@
   }
   async function openProject() {
     const data = await api('ui/projects');
-    dialog('打开项目', `<label class="find">${I.search}<input id="rl-op-find" placeholder="搜索项目"></label><div class="rl-list" id="rl-op-list"></div>`,
-      [['取消', '', closeDialog]], box => {
+    let chosen = null;
+    // Pick one, then 打开 (or double-click it); what goes wrong is said in the dialog, where a toast would be hidden.
+    const open = async () => {
+      if (!chosen) return;
+      const error = $('rl-op-error');
+      try { await api('ui/open_project', {path: chosen}); kick(); closeDialog(); }
+      catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
+    };
+    dialog('打开项目', `<label class="find">${I.search}<input id="rl-op-find" placeholder="搜索项目"></label><div class="rl-list" id="rl-op-list"></div>
+      <p class="rl-dialog-error" id="rl-op-error" hidden></p>`,
+      [['取消', '', closeDialog], ['打开', 'primary', open]], box => {
+        const button = [...box.querySelectorAll('.actions button')].pop();
+        const sync = () => { button.disabled = !chosen; };
         const draw = words => { $('rl-op-list').innerHTML = data.projects.filter(p => !words || p.name.toLowerCase().includes(words))
-          .map(p => `<button data-path="${esc(p.path)}" class="${p.current ? 'on' : ''}">${svg(ICON.folder)}<span>${esc(p.name)}</span>${p.current ? '<i>当前</i>' : ''}</button>`).join(''); };
-        draw('');
+          .map(p => `<button data-path="${esc(p.path)}" class="${p.current ? 'current' : ''}${p.path === chosen ? ' on' : ''}"${p.current ? ' disabled' : ''}>
+            ${svg(ICON.folder)}<span>${esc(p.name)}</span>${p.current ? '<i>当前</i>' : ''}</button>`).join(''); };
+        draw(''); sync();
         $('rl-op-find').oninput = e => draw(e.target.value.trim().toLowerCase());
         $('rl-op-find').focus();
-        $('rl-op-list').onclick = async e => { const b = e.target.closest('button[data-path]'); if (b && !b.classList.contains('on') && await act('ui/open_project', {path: b.dataset.path})) closeDialog(); };
+        $('rl-op-list').onclick = e => { const b = e.target.closest('button[data-path]'); if (!b || b.disabled) return;
+          chosen = b.dataset.path; $('rl-op-error').hidden = true; draw($('rl-op-find').value.trim().toLowerCase()); sync(); };
+        $('rl-op-list').ondblclick = e => { const b = e.target.closest('button[data-path]'); if (b && !b.disabled) { chosen = b.dataset.path; open(); } };
       });
   }
 
@@ -829,8 +855,8 @@
       <span class="marks">${marks(r)}</span>${switches(r)}</div>`;
   }
   function jointRows(r, depth) {
-    return r.joints.map(j => `<div class="rl-row sub${r.selected_joint === j.name ? ' sel' : ''}" data-joint="${esc(j.name)}" data-link="${esc(j.link)}" data-of="${esc(r.id)}"
-        title="${esc(j.name)} → ${esc(j.link)}（可把物体拖到这里，装在这个连杆上）" style="padding-left:${2 + (depth + j.depth) * 14}px"><span class="caret none"></span>
+    return r.joints.map(j => `<div class="rl-row sub${r.selected_joint === j.name ? ' sel' : ''}" draggable="true" data-joint="${esc(j.name)}" data-link="${esc(j.link)}" data-of="${esc(r.id)}"
+        title="${esc(j.name)} → ${esc(j.link)}" style="padding-left:${2 + (depth + j.depth) * 14}px"><span class="caret none"></span>
         <span class="ico">${svg(j.type === 'prismatic' ? ICON.slide : ICON.joint)}</span><span class="name">${esc(j.link)}</span></div>`);
   }
   // A folder opens with `entity|id`; a scene's single top folder starts open and closes with `entity|!id`.
@@ -980,7 +1006,14 @@
   // hovering a robot opens its links. Dropped on empty space: no parent.
   let dragged = null, hoverOpen = null;
   const clearDrop = () => document.querySelectorAll('.rl-row.drop').forEach(e => e.classList.remove('drop'));
-  $('rl-tree').addEventListener('dragstart', event => { const row = event.target.closest('.rl-row[data-id]'); if (row && row.dataset.id.startsWith('entity:')) {
+  $('rl-tree').addEventListener('dragstart', event => {
+    const joint = event.target.closest('.rl-row[data-joint]');
+    if (joint) {  // a joint: only somewhere that takes one (the task's subject), not onto another row
+      event.dataTransfer.effectAllowed = 'link';
+      event.dataTransfer.setData('text/plain', `joint:${joint.dataset.of.slice(7)}#${joint.dataset.joint}`);
+      return;
+    }
+    const row = event.target.closest('.rl-row[data-id]'); if (row && row.dataset.id.startsWith('entity:')) {
     dragged = row.dataset.id; event.dataTransfer.effectAllowed = 'link'; event.dataTransfer.setData('text/plain', dragged); row.classList.add('dragging'); } });
   $('rl-tree').addEventListener('dragover', event => {
     if (!dragged) return; event.preventDefault();
@@ -1068,6 +1101,16 @@
     if (!final) return;
     if (kind === 'period') return act('outliner/component', {role: a, field: kind, value});
     if (kind === 'hist') return act('outliner/history', {role: a, key: key.split(':').slice(2).join(':'), frames: Math.max(1, Math.round(value))});
+    if (kind === 'preset') {  // a generated policy's own parameter: write policy.py again
+      const preset = ((d.scene || {}).network || {}).preset || {};
+      if (!preset.name) return;
+      return act('outliner/policy_preset', {name: preset.name, parameters: {[a]: value}});
+    }
+    if (kind === 'taskp') return editTask({index: +a, parameters: {[b]: value}});  // a condition's threshold
+    if (kind === 'taskt') return editTask({op: 'task', parameters: {[a]: value}});  // the task's own value
+    if (kind === 'rw') return editTask(a === 'failure' ? {op: 'reward', failure: value} : {op: 'reward', index: +a, weight: value});
+    if (kind === 'rwa') return editTask({op: 'reward', index: +a, arg: b, value});  // a reward term's number
+    if (kind === 'std') return act('outliner/train_setting', {name: 'action_std', value});
     if (kind === 'param') {
       const field = (d.parameters || []).find(f => f.name === a);
       if (field && field.type === 'vector') { const v = [...field.value]; v[+b] = value; field.value = v; return act('ui/parameter', {name: a, value: v}); }
@@ -1128,12 +1171,85 @@
     const data = await api('ui/inspector');
     if (data.owner !== undefined) { inspector = data; renderInspector(); }
   }
-  const SECTIONS = ['policy', 'robots', 'transform', 'view', 'params', 'observe', 'control', 'shape', 'reset', 'motion', 'advanced'];
+  const SECTIONS = ['task', 'policy', 'robots', 'transform', 'view', 'params', 'observe', 'control', 'shape', 'reset', 'motion', 'advanced'];
   const order = JSON.parse((store && store.getItem('rl.order')) || '[]');
   const folded = new Set(JSON.parse((store && store.getItem('rl.folded')) || '["advanced"]'));
   const saveSections = () => { if (store) { store.setItem('rl.order', JSON.stringify(order)); store.setItem('rl.folded', JSON.stringify([...folded])); } };
   const vec3 = (label, kind, values, opts) => `<div class="rl-row3"><span>${label}</span>${values.map((v, i) => nf(`${kind}:${i}`, v, {...opts, axis: 'xyz'[i]})).join('')}</div>`;
 
+  // The task: one or more conditions (each a subject -- an entity or a joint -- and the state it should reach), which
+  // must all hold together for the hold time. A condition may read one more entity (a point, a region, a direction).
+  function conditionCard(c, many) {
+    const subject = c.subject || {};
+    const remove = many ? `<button class="rl-icon sm" data-task-remove="${c.index}" title="去掉这个条件">${I.x}</button>` : '';
+    let rows = `<div class="rl-field rl-subject" data-subject-drop="${c.index}"><span class="rl-lbl">主体</span>
+      <button class="rl-pick${subject.value ? '' : ' empty'}" data-subject="${c.index}" title="也可以从左边列表拖实体或关节到这里">
+      <span>${esc(subject.label || '选择…')}</span>${I.chev}</button>${remove}</div>
+      <div class="rl-field"><span class="rl-lbl">状态</span>${dd(c.states || [], c.name,
+      value => editTask({index: c.index, name: value}), {placeholder: '选择…', disabled: !subject.value})}</div>`;
+    for (const slot of c.slots || []) {
+      const choices = (slot.options || []).map(item => [item[0], item[1], item[1]]);
+      const open = slot.path ? `<button class="rl-icon sm" data-path="${esc(slot.path)}" title="选中它">${I.open}</button>` : '';
+      const add = slot.create ? `<button class="rl-icon sm" data-task-new="${c.index}:${esc(slot.name)}" title="新建一个${esc(slot.label)}">${I.plus}</button>` : '';
+      rows += `<div class="rl-field"><span class="rl-lbl">${esc(slot.label)}</span>
+        ${dd(choices, slot.value, value => editTask({index: c.index, slots: {[slot.name]: value}}),
+        {placeholder: choices.length ? '选择…' : `还没有${slot.label}`, disabled: !choices.length})}${open}${add}</div>`;
+    }
+    for (const f of c.parameters || [])
+      rows += `<div class="rl-field"><span class="rl-lbl">${esc(f.label)}</span>${nf(`taskp:${c.index}:${f.name}`, f.value,
+        {step: f.unit === 'm' ? .01 : .05, digits: 3, unit: f.unit || ''})}</div>`;
+    return `<div class="rl-comp rl-task">${rows}</div>`;
+  }
+  function taskCard(s) {
+    const k = s.task || {}, conditions = k.conditions || [], many = conditions.length > 1;
+    if (k.state === 'readonly' && !k.conditions) {  // task.py is not Task = compose(...): what it reads, read-only
+      const m = k.summary || {}, row = (label, items) => items && items.length
+        ? `<div class="rl-field"><span class="rl-lbl">${label}</span><span class="rl-ro" title="${esc(items.join(' · '))}">${items.map(esc).join(' · ')}</span></div>` : '';
+      return `<div class="rl-comp rl-task"><div class="top"><strong>task.py</strong><span class="tag">只读</span></div>
+        ${row('读取', m.reads)}${row('用到', m.uses)}<div class="rl-why" title="${esc(k.reason || '')}">${esc(k.reason || '')}</div>
+        <button class="rl-btn wide subtle" data-task-replace>${I.plus}<span>用任务卡重写…</span></button></div>`;
+    }
+    const add = `<button class="rl-btn wide subtle above" data-task-add>${I.plus}<span>添加条件</span></button>`;
+    // 达成: true together for the time (leaving restarts the count); 全程: true from the start (leaving fails).
+    const tips = {reach: '条件同时成立满这个时长算成功；中途不成立就重新计时', keep: '条件从开始就要一直成立；一旦不成立算失败，成立满这个时长算成功'};
+    let whole = `<div class="rl-field"><span class="rl-lbl">方式</span><div class="rl-seg">${(k.modes || []).map(([key, label]) =>
+      `<button data-task-mode="${key}" class="${k.mode === key ? 'on' : ''}" title="${esc(tips[key] || '')}">${esc(label)}</button>`).join('')}</div></div>`;
+    whole += (k.parameters || []).filter(f => !f.internal).map(f => `<div class="rl-field"><span class="rl-lbl">${esc(f.label)}</span>
+      ${nf(`taskt:${f.name}`, f.value, {step: .1, digits: 2, unit: f.unit || ''})}</div>`).join('');
+    // Between two conditions a bridge floats on the line joining them: how the one joins the next. A click switches
+    // 且 / 或 (然后, a sequence, is supported by task.py but not offered here yet).
+    const links = k.links || [], names = {and: '且', or: '或', then: '然后'};
+    const bridge = i => `<div class="rl-bridge"><button class="rl-bridge-pill" data-tlink="${i}:${links[i] === 'or' ? 'and' : 'or'}"
+      title="点击切换 且 / 或">${names[links[i]] || '且'}</button></div>`;
+    return add + conditions.map((c, i) => conditionCard(c, many) + (i < conditions.length - 1 ? bridge(i) : '')).join('')
+      + `<div class="rl-comp rl-task">${whole}</div>` + rewardCard(k.reward);
+  }
+  // What the task pays, below it (as the policy's arrow leads to what it drives): each condition's guidance terms, the
+  // terms added here, and the penalty for failing. Weights only; how each term is measured is in task.py.
+  function rewardCard(r) {
+    if (!r) return '';
+    const arrow = `<div class="rl-flow" style="--c:var(--mod)"><svg viewBox="0 0 12 30" width="12" height="30"><path d="M6 2v24"
+      stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M1.5 21.5 6 27l4.5-5.5" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`;
+    // Each term: what it measures (a catalog kind) on what (its arguments, picked like any slot), and its weight.
+    let rows = (r.terms || []).map((term, i) => {
+      const args = (r.kinds[term.kind] || []).map(a => a.kind === 'number'
+        ? nf(`rwa:${i}:${a.name}`, +term.args[a.name], {step: .05, digits: 3})
+        : dd(r.choices[a.kind] || [], term.args[a.name], value => editTask({op: 'reward', index: i, arg: a.name, value}),
+             {placeholder: a.label})).join(term.kind === 'distance' ? '<span class="to">→</span>' : '');
+      const kind = (r.offered || []).find(o => o.kind === term.kind) || {};
+      return `<div class="rl-term"><div class="rl-field"><span class="rl-lbl">${esc(kind.label || term.label.split(' ')[0])}</span>
+        ${nf(`rw:${i}`, term.weight, {step: term.weight >= 1 ? 1 : .01, digits: 4})}
+        <button class="rl-icon sm" data-reward-remove="${i}" title="去掉">${I.x}</button></div>${args ? `<div class="args">${args}</div>` : ''}</div>`;
+    }).join('');
+    if (r.failure)
+      rows += `<div class="rl-field"><span class="rl-lbl" title="${esc(r.failure.reasons.join('、'))}">失败扣分</span>
+        ${nf('rw:failure', r.failure.value, {step: 1, digits: 2})}<span class="rl-icon sm"></span></div>`;
+    const menu = (r.categories || []).flatMap(c => (r.offered || []).filter(o => o.category === c).map(o => [o.kind, o.label, '', c]));
+    if (menu.length)
+      rows += `<div class="rl-iadd">${dd(menu, null, kind => editTask({op: 'reward', add: kind}), {placeholder: '添加奖励项…', search: false})}</div>`;
+    return arrow + `<div class="rl-comp rl-task rl-reward"><div class="top"><strong>奖励</strong></div>${rows}</div>`;
+  }
   function sceneSections(s) {
     // The policy as one card: what it reads, then (an arrow) the robots it drives. With two layers the card
     // holds both in order, an arrow between them (its tooltip: what the first hands the second, from policy.py).
@@ -1161,7 +1277,8 @@
       const head = two
         ? `<div class="top"><i style="background:${roleVar(c.role)}"></i><strong>${esc(roleName(c.role))}</strong>${tag}<span class="grow"></span>${period}${eye}</div>`
         : `<div class="top">${tag}<span class="grow"></span>${period}${eye}</div>`;
-      return `<div class="rl-comp">${head}${inputList(c)}</div>`;
+      // The inputs first, then the network they feed, then the arrow to the robots it drives.
+      return `<div class="rl-comp">${head}${inputList(c)}</div>` + modelCard(c, s);
     };
     const last = layers[layers.length - 1];
     const driven = s.robots.filter(r => r.mode !== 'none');
@@ -1174,9 +1291,10 @@
     const train = two ? `<div class="rl-field"><span class="rl-lbl">训练</span><div class="rl-seg">${layers.map(c =>
       `<button data-train="${c.role}" class="${c.trained ? 'on' : ''}">${c.trained ? '🔥 ' : ''}${esc(roleName(c.role))}</button>`).join('')}</div></div>` : '';
     const shape = !s.layered ? '' : two
-      ? `<button class="rl-btn wide subtle" data-act="merge_policy" title="去掉 ${esc(layers[0].role)}，只留 ${esc(last.role)}">${I.x}<span>去掉 ${esc(layers[0].role)}</span></button>`
-      : `<button class="rl-btn wide subtle" data-act="split_policy" title="加一层上层规划：不直接控制机器人，把目标、路径或指令交给下一层">${I.plus}<span>增加一层…</span></button>`;
-    out.push(['policy', '策略', train + layers.map((c, i) => card(c) + (layers[i + 1] ? between(c, layers[i + 1]) : '')).join('') + targets + shape]);
+      ? `<button class="rl-btn wide subtle above" data-act="merge_policy" title="去掉 ${esc(layers[0].role)}，只留 ${esc(last.role)}">${I.x}<span>去掉 ${esc(layers[0].role)}</span></button>`
+      : `<button class="rl-btn wide subtle above" data-act="split_policy" title="加一层上层规划：不直接控制机器人，把目标、路径或指令交给下一层">${I.plus}<span>增加一层…</span></button>`;
+    out.push(['policy', `<span class="mod">${I.network}</span>策略`, shape + train + layers.map((c, i) => card(c) + (layers[i + 1] ? between(c, layers[i + 1]) : '')).join('') + targets]);
+    out.push(['task', `<span class="mod">${I.target}</span>任务`, taskCard(s)]);
     return out;
   }
   // A component's inputs as one list: the entities it reads, then what it reads from outside the scene (the
@@ -1198,7 +1316,7 @@
         <span class="caret${open ? ' open' : ''}">${I.caret}</span><span class="ico">${g.path ? svg(ICON[g.icon] || ICON.box) : g.key === 'simulation' ? svg(ICON.sim)
           : `<i style="background:${roleVar(g.key)}"></i>`}</span>
         <span class="nm">${esc(groupName(g))}</span><b>${g.read}/${g.rows.length}</b>
-        ${g.path ? `<button class="rl-icon sm" data-path="${esc(g.path)}" title="打开它的属性">${I.open}</button>` : '<span class="rl-icon sm"></span>'}
+        ${g.path ? `<button class="rl-icon sm" data-path="${esc(g.path)}" data-show title="打开它的属性">${I.open}</button>` : '<span class="rl-icon sm"></span>'}
         <button class="rl-icon sm" data-drop="${esc(id)}" title="不再读取它（取消它的全部量）">${I.x}</button></div>`;
       // A read quantity also says how many of its latest frames the layer keeps (history): obs gains a time axis.
       const rows = open ? g.rows.map(q => { const shape = q.enabled && q.frames > 1 ? withFrames(q.shape, q.frames) : q.shape;
@@ -1210,6 +1328,141 @@
         ? '<div class="rl-ihint">之前的输入：在各输入行把“帧”调大</div>' : '';
       return head + rows + hint;
     }).join('') || `<span class="rl-none">${add ? '还没有输入' : '场景里还没有可读的东西：先添加机器人或物体'}</span>`}${add ? `<div class="rl-iadd">${add}</div>` : ''}</div>`;
+  }
+  // The network of the trained layer, under the inputs it reads: which model class policy.py provides, the preset that
+  // wrote it, and the train.yaml values that policy and the value network PPO adds share (hidden_dims, action_std).
+  function modelCard(c, s) {
+    const n = s.network || {}, p = n.preset || {}, t = n.training || {};
+    const head = '<div class="top"><strong>模型</strong></div>';
+    // One list of networks: the classes policy.py has (the one a preset wrote goes by the preset's name), then the presets
+    // not written yet -- choosing one writes policy.py. Only what this layer can run is listed (a fixed layer gets none
+    // of the presets: they write the trained layer's network).
+    const generated = p.name && n.state === 'generated' ? (n.presets || []).find(item => item.name === p.name) : null;
+    const models = (c.models || []).map(item => generated && item.label === generated.model
+      ? [item.value, generated.label, item.label] : [item.value, item.label, item.hint || item.value]);
+    const current = c.model || '';
+    if (current && !models.some(item => item[0] === current)) models.unshift([current, current.split(':').pop(), 'policy.py 里没有这个类']);
+    if (c.trained)
+      for (const item of n.presets || [])
+        if (!generated || item.name !== generated.name) models.push([`preset:${item.name}`, item.label, item.description]);
+    let rows = `<div class="rl-field"><span class="rl-lbl">网络</span>${dd(models, current,
+      value => value.startsWith('preset:') ? applyPreset(value.slice(7)) : act('outliner/component', {role: c.role, field: 'model', value}),
+      {placeholder: '选择…', disabled: !models.length})}
+      <button class="rl-icon sm" data-model-new="${esc(c.role)}" title="新建网络类">${I.plus}</button></div>`;
+    if (!c.trained)
+      return `<div class="rl-comp rl-model">${head}${rows}</div>`;
+    const hidden = (t.hidden_dims || []).join(', ');
+    rows += `<div class="rl-field"><span class="rl-lbl">隐藏层</span>
+      <input data-network="hidden_dims" value="${esc(hidden)}" placeholder="256, 128" spellcheck="false"></div>`;
+    // 高级: the generated network's own constants and the exploration noise; their defaults work.
+    let advanced = '';
+    for (const field of (generated || {}).parameters || []) {
+      const value = p.parameters && p.parameters[field.name] !== undefined ? p.parameters[field.name] : field.default;
+      advanced += `<div class="rl-field"><span class="rl-lbl">${esc(field.label)}</span>${nf(`preset:${field.name}`, value,
+        {step: .01, digits: 3, unit: field.unit || ''})}</div>`;
+    }
+    if (t.action_std !== null && t.action_std !== undefined)
+      advanced += `<div class="rl-field"><span class="rl-lbl">动作噪声</span>${nf('std', t.action_std, {step: .05, digits: 3})}</div>`;
+    if (advanced)
+      rows += `<div class="rl-field"><span class="rl-lbl"></span><button class="rl-link" data-advanced>${advancedOpen ? '收起高级' : '高级…'}</button></div>` + (advancedOpen ? advanced : '');
+    return `<div class="rl-comp rl-model">${head}${rows}</div>`;
+  }
+  let advancedOpen = false;
+  // + in the network row: a name and one of the templates policy.py can take, then the layer uses it. A name the
+  // file already has is reused (nothing is appended twice), and the same class serves any number of layers.
+  function newModelDialog(role) {
+    const scene = inspector.scene || {}, layers = scene.components || [];
+    const index = layers.findIndex(layer => layer.role === role), layer = layers[index] || {};
+    const next = layers[index + 1];
+    const known = new Set((scene.models || []).map(item => item.value.split(':').pop()));
+    let name = `${role.charAt(0).toUpperCase()}${role.slice(1).replace(/[^A-Za-z0-9]/g, '')}Net`;
+    while (known.has(name)) name += '_';
+    // What gets written follows from the layer: the trained one outputs actions, a fixed one hands on a dict.
+    const what = layer.trained
+      ? '全连接网络：全部输入展平后接多层感知机，输出动作；层宽取下面的“隐藏层”。'
+      : '把这一层读到的量原样交给下一层（返回字典），之后改成你的计算。';
+    const parts = next ? ((layer.returns || {}).parts || []) : [];
+    const keep = parts.length ? `<p class="rl-hint">${esc(roleName(next.role))} 现在读 ${esc(role)} 的
+      <b>${parts.map(esc).join('、')}</b>：新类要返回同样的名字，否则也要改 ${esc(roleName(next.role))}（编辑器和 check 会指出）。</p>` : '';
+    dialog('新建网络', `<p>在 policy.py 末尾加一个类，并让 <b>${esc(roleName(role))}</b> 用它：${what}</p>
+      <div class="rl-field"><span class="rl-lbl">类名</span><input id="rl-model-name" value="${esc(name)}" spellcheck="false"></div>
+      <p class="rl-hint">和已有的类同名时直接用那个类，不会重复写。</p>${keep}`,
+    [['取消', '', closeDialog], ['新建', '', box => {
+      const input = box.querySelector('#rl-model-name');
+      act('outliner/policy_model_new', {role, name: input ? input.value.trim() : name}).then(() => closeDialog());
+    }]]);
+  }
+  // Choosing a preset writes policy.py; a hand-edited or hand-written file is only replaced after confirming.
+  async function applyPreset(name) {
+    const n = (inspector.scene || {}).network || {}, state = n.state;
+    if (state !== 'edited' && state !== 'handwritten') return act('outliner/policy_preset', {name});
+    dialog('覆盖 policy.py', `<p>policy.py ${state === 'edited' ? '是由预设生成后手改的' : '是自己写的'}，用预设重新生成会<b>替换现有内容</b>。</p>
+      <p class="rl-hint">可以先复制一份再覆盖；覆盖后仍可用 Ctrl-Z 撤回场景的改动，但 policy.py 需要自己备份。</p>`, [
+      ['取消', '', closeDialog], ['覆盖', 'danger', () => { closeDialog(); act('outliner/policy_preset', {name, force: true}); }]]);
+  }
+  // The subject picker: the scene's things as the tree lists them, a robot's joints folded under it.
+  function openSubject(button) {
+    const k = (inspector.scene || {}).task || {}, index = +button.dataset.subject, groups = k.groups || [];
+    const subject = ((k.conditions || [])[index] || {}).subject || {};
+    const pop = $('rl-pop'), rect = button.getBoundingClientRect(), widened = new Set();
+    for (const group of groups)
+      if ((group.joints || []).some(joint => joint.key === subject.value)) widened.add(group.key);
+    const search = groups.length > 8;
+    const draw = words => {
+      const hit = (text, key) => !words || `${text} ${key}`.toLowerCase().includes(words);
+      const html = [];
+      for (const group of groups) {
+        const joints = group.joints || [], open = widened.has(group.key) || (words && joints.some(j => hit(j.label, j.key)));
+        const shown = joints.filter(joint => hit(joint.label, joint.key));
+        if (!hit(group.label, group.key) && !shown.length) continue;
+        html.push(`<div class="rl-srow${group.key === subject.value ? ' on' : ''}" data-key="${esc(group.key)}">
+          ${joints.length ? `<span class="caret${open ? ' open' : ''}" data-fold="${esc(group.key)}">${I.caret}</span>` : '<span class="caret none"></span>'}
+          <span class="ico">${svg(ICON[group.icon] || ICON.box)}</span><span class="nm">${esc(group.label)}</span></div>`);
+        if (open)
+          html.push(...shown.map(joint => `<div class="rl-srow sub${joint.key === subject.value ? ' on' : ''}" data-key="${esc(joint.key)}">
+            <span class="caret none"></span><span class="ico">${svg(joint.prismatic ? ICON.slide : ICON.joint)}</span>
+            <span class="nm">${esc(joint.label)}</span></div>`));
+      }
+      return html.join('') || '<div class="none">没有匹配项</div>';
+    };
+    const list = () => pop.querySelector('.rl-stree');
+    pop.innerHTML = (search ? `<label class="find">${I.search}<input placeholder="搜索"></label>` : '') + `<div class="rl-stree">${draw('')}</div>`;
+    pop.hidden = false;
+    pop.style.minWidth = rect.width + 'px';
+    const below = innerHeight - rect.bottom - 8, height = Math.min(pop.scrollHeight, 340);
+    pop.style.left = Math.min(rect.left, innerWidth - pop.offsetWidth - 8) + 'px';
+    pop.style.top = (below >= height || below > rect.top ? rect.bottom + 4 : rect.top - height - 4) + 'px';
+    const input = pop.querySelector('input'), words = () => (input ? input.value.trim().toLowerCase() : '');
+    pop.onclick = event => {
+      const fold = event.target.closest('[data-fold]');
+      if (fold) {  // a caret: show or hide this entity's joints, without choosing anything
+        widened.has(fold.dataset.fold) ? widened.delete(fold.dataset.fold) : widened.add(fold.dataset.fold);
+        list().innerHTML = draw(words());
+        return;
+      }
+      const row = event.target.closest('[data-key]');
+      if (!row) return;
+      pop.hidden = true; button.focus();
+      if (row.dataset.key !== subject.value) editTask({index, subject: row.dataset.key});
+    };
+    pop.onkeydown = event => {
+      if (event.key === 'Escape') { event.preventDefault(); pop.hidden = true; button.focus(); }
+      if (event.key === 'Enter' && words()) {  // the first thing matching what was typed
+        const first = pop.querySelector('.rl-srow.sub[data-key]') || pop.querySelector('.rl-srow[data-key]');
+        if (first) { pop.hidden = true; editTask({index, subject: first.dataset.key}); }
+      }
+    };
+    if (input) { input.oninput = () => { list().innerHTML = draw(words()); }; input.focus(); }
+  }
+  // An edit of the task card: task.py is written once every condition is complete; one written or changed by hand is
+  // only replaced after confirming.
+  async function editTask(request) {
+    const body = {op: 'edit', ...request};
+    const r = await act('outliner/task', body);
+    if (!r || r.written !== false || r.state !== 'readonly') return r;
+    dialog('覆盖 task.py', '<p>task.py 会被<b>替换</b>，原文件留作 task.py.bak。</p>', [
+      ['取消', '', closeDialog], ['覆盖', 'danger', () => { closeDialog(); act('outliner/task', {...body, force: true}); }]]);
+    return r;
   }
   const saveInputs = () => store && store.setItem('rl.inputs', JSON.stringify([...inputsOpen]));
   const withFrames = (shape, frames) => shape ? shape.replace(/^B×/, `B×${frames}×`) : `B×${frames}×…`;
@@ -1427,6 +1680,8 @@
       return `<div class="rl-field">${label}<input data-param-json="${esc(f.name)}" placeholder="资产默认"></div>`;
     return `<div class="rl-field col">${label}<textarea class="rl-text" data-param-json="${esc(f.name)}" rows="2">${esc(JSON.stringify(v))}</textarea></div>`;
   }
+  let rightTab = (store && store.getItem('rl.tab')) || 'object';
+  const showTab = tab => { rightTab = tab; if (store) store.setItem('rl.tab', tab); renderInspector(); };
   function renderInspector() {
     const box = $('rl-right'), d = inspector;
     if (interacting || !$('rl-pop').hidden || (box.contains(document.activeElement) && document.activeElement.matches('input, textarea'))) {
@@ -1436,12 +1691,17 @@
     renderInspector.pending = false;
     dropScope('i');
     let head, list;
-    if (!d.owner) {
-      if (!d.scene) { box.innerHTML = ''; return; }
-      head = `<div id="rl-head"><span class="ico">${I.scene}</span><span class="title">场景</span></div>`;
+    if (!d.scene) { box.innerHTML = ''; return; }
+    // Two tabs: the task and policy, and the selection. The one picked stays when the selection changes, so the policy
+    // can be edited while objects are clicked in the view; with nothing selected only the policy is there to show.
+    const scene = !d.owner || rightTab === 'scene';
+    const tabs = `<div id="rl-tabs"><button data-tab="scene" class="${scene ? 'on' : ''}">${I.scene}<span>任务 · 策略</span></button>
+      <button data-tab="object" class="${scene ? '' : 'on'}"${d.owner ? '' : ' disabled'}>${svg(ICON[d.icon] || ICON.box)}<span>${esc(d.owner ? d.label : '对象')}</span></button></div>`;
+    if (scene) {
+      head = tabs;
       list = sceneSections(d.scene);
     } else {
-      head = `<div id="rl-head"><span class="ico">${svg(ICON[d.icon] || ICON.box)}</span><input id="rl-name" value="${esc(d.label)}"${d.kind === 'entity' ? '' : ' disabled'}>
+      head = tabs + `<div id="rl-head"><span class="ico">${svg(ICON[d.icon] || ICON.box)}</span><input id="rl-name" value="${esc(d.label)}"${d.kind === 'entity' ? '' : ' disabled'}>
         <button class="rl-icon" data-act="focus" title="聚焦 F">${I.focus}</button>
         ${d.kind === 'entity' ? `<button class="rl-icon" data-act="delete" title="删除">${I.trash}</button>` : ''}</div>`;
       list = entitySections(d);
@@ -1462,6 +1722,8 @@
     const t = event.target, d = inspector;
     const head = t.closest('.rl-sec > h4');
     if (head) { const key = head.parentElement.dataset.sec; folded.has(key) ? folded.delete(key) : folded.add(key); saveSections(); renderInspector(); return; }
+    const tab = t.closest('[data-tab]');
+    if (tab) return tab.disabled ? undefined : showTab(tab.dataset.tab);
     const a = t.closest('[data-act]')?.dataset.act;
     if (a === 'focus') return act('ui/focus', {});
     if (a === 'delete') return confirmDelete();
@@ -1472,9 +1734,32 @@
     if (a === 'camera') return act('ui/camera', {});
     if (a === 'camera_view') return act('ui/camera_view', {});
     if (a === 'split_policy') return splitDialog();
+    if (t.closest('[data-advanced]')) { advancedOpen = !advancedOpen; return renderInspector(); }
+    const pickSubject = t.closest('[data-subject]');
+    if (pickSubject && $('rl-pop').hidden) return openSubject(pickSubject);
+    const taskNew = t.closest('[data-task-new]');
+    if (taskNew) { const [index, slot] = taskNew.dataset.taskNew.split(':'); return act('outliner/task_entity', {index: +index, slot}); }
+    if (t.closest('[data-task-add]')) return editTask({op: 'add'});
+    if (t.closest('[data-task-replace]')) return editTask({op: 'start'});
+    const taskLink = t.closest('[data-tlink]');
+    if (taskLink) {
+      const [index, value] = taskLink.dataset.tlink.split(':');
+      return editTask({op: 'link', index: +index, value});
+    }
+    const rewardRemove = t.closest('[data-reward-remove]');
+    if (rewardRemove) return editTask({op: 'reward', remove: +rewardRemove.dataset.rewardRemove});
+    const taskMode = t.closest('[data-task-mode]');
+    if (taskMode && !taskMode.classList.contains('on')) return editTask({op: 'task', parameters: {mode: taskMode.dataset.taskMode}});
+    const taskRemove = t.closest('[data-task-remove]');
+    if (taskRemove) return editTask({op: 'remove', index: +taskRemove.dataset.taskRemove});
+    const newModel = t.closest('[data-model-new]');
+    if (newModel) return newModelDialog(newModel.dataset.modelNew);
     if (a === 'merge_policy') return mergeDialog();
     const couple = t.closest('[data-couple]'); if (couple) return couplingDialog(couple.dataset.couple);
-    const path = t.closest('[data-path]'); if (path && path.dataset.path) return act('outliner/select', {id: 'entity:' + path.dataset.path});
+    const path = t.closest('[data-path]'); if (path && path.dataset.path) {
+      if (path.dataset.show !== undefined) showTab('object');  // its properties, not only the selection
+      return act('outliner/select', {id: 'entity:' + path.dataset.path});
+    }
     const drop = t.closest('[data-drop]'); if (drop) {
       const [role, key] = drop.dataset.drop.split('|');
       const g = ((d.scene || {}).components || []).find(c => c.role === role)?.inputs.find(x => x.key === key);
@@ -1521,6 +1806,7 @@
     if (t.dataset.paramJson) { try { return act('ui/parameter', {name: t.dataset.paramJson, value: JSON.parse(t.value)}); }
       catch (error) { return toast(`${t.dataset.paramJson}：${error.message}`, true); } }
     if (t.dataset.json !== undefined) return act('ui/parameters_json', {text: t.value});
+    if (t.dataset.network) return act('outliner/train_setting', {name: t.dataset.network, value: t.value});
   });
   right.addEventListener('keydown', event => { if (event.key === 'Enter' && event.target.matches('input:not(.rl-nf input)')) event.target.blur(); });
   // A joint's track: press and drag; the pose follows while dragging, the release is one undo step.
@@ -1538,6 +1824,24 @@
     track.addEventListener('pointermove', move); track.addEventListener('pointerup', up);
   });
   let dragSec = null;
+  // A row dragged out of the scene tree onto the task's subject row: that thing becomes what the task is about.
+  const subjectRow = event => event.target.closest?.('[data-subject-drop]');
+  right.addEventListener('dragover', event => {
+    const row = subjectRow(event), types = [...(event.dataTransfer?.types || [])];
+    if (!row || !types.includes('text/plain')) return;
+    event.preventDefault(); event.dataTransfer.dropEffect = 'link'; row.classList.add('drop');
+  });
+  right.addEventListener('dragleave', event => { const row = subjectRow(event); if (row) row.classList.remove('drop'); });
+  right.addEventListener('drop', event => {
+    const row = subjectRow(event);
+    if (!row) return;
+    row.classList.remove('drop');
+    const data = event.dataTransfer.getData('text/plain') || '';
+    if (!data.startsWith('entity:') && !data.startsWith('joint:')) return;
+    event.preventDefault();
+    // A scene path (world/robot) or a joint of it (world/robot#FL_hip_joint): the editor reads what it offers.
+    editTask({index: +row.dataset.subjectDrop, subject: data.slice(data.indexOf(':') + 1)});
+  });
   right.addEventListener('dragstart', event => { const h = event.target.closest('.rl-sec > h4'); if (h) dragSec = h.parentElement.dataset.sec; });
   right.addEventListener('dragover', event => { const s = event.target.closest('.rl-sec'); if (!dragSec || !s) return; event.preventDefault();
     right.querySelectorAll('.drag-over').forEach(e => e.classList.remove('drag-over')); s.classList.add('drag-over'); });
@@ -1571,12 +1875,16 @@
   // a new scene, keeps the editor's server busy for a while (ui.exporting) and the view legitimately stays empty, so
   // judge only once it settles: then reload once per tab, and if the scene still does not come, say whether the
   // editor saw any viewer at all — 0 means the socket never arrived (VS Code's browser blocks the other port).
+  // A socket the editor never saw (ui.viewers 0: VS Code's browser can drop the first connection to the other port)
+  // gets no scene however long the export runs, so that case does not wait for the editor to settle.
   (async () => {
     let quiet = 0;  // consecutive seconds the editor settled without a scene in the view
+    let unseen = 0;  // consecutive seconds the editor answered but had no viewer connected at all
     for (let waited = 0; waited < 180; waited += 1) {
       if (window.__rlinfReplayDone === true) { sessionStorage.removeItem('rl-view-retry'); return; }
       quiet = (ui && ui.exporting) ? 0 : quiet + 1;
-      if (quiet > (sessionStorage.getItem('rl-view-retry') ? 40 : 20)) break;
+      unseen = (ui && ui.viewers === 0) ? unseen + 1 : 0;
+      if (quiet > (sessionStorage.getItem('rl-view-retry') ? 40 : 20) || unseen > 8) break;
       await sleep(1000);
     }
     if (window.__rlinfReplayDone === true) { sessionStorage.removeItem('rl-view-retry'); return; }

@@ -53,6 +53,28 @@ mjlab 已接入：
 - `view` / `record`：用 `env.train.init_params.backend=mjlab` 运行项目 policy（或零/随机动作）；`view` 在 MuJoCo 自带的被动窗口（`mujoco.viewer.launch_passive`）显示 env 0，`record` 离屏录 env 0 的视频。两者都由共享 preview 循环推进策略，窗口只同步显示、不推进物理；默认取景由 `shared/assembly/framing.py` 计算，两后端分别用 Isaac `ViewerCfg(origin_type=asset_root)` 与 MuJoCo 自由相机跟随同一机器人（窗口中手动旋转缩放保留，只随机器人平移）；不使用 mjlab 自带 viewer 的策略循环。关闭窗口即结束，需要桌面 DISPLAY。
 - 抽象体显示（`visualization.abstract`）：两后端用同一份规格（`shared/assembly/abstract.py` 的 `MARKER_COLOR`、`POINT_RADIUS`、`EDGE_WIDTH`、`ARROW_*` 与 `marker_edges`）：点为半径 4 cm 的球，矩形/长方体为直径 8 mm 的圆柱棱线框，方向为沿本地 +X、长 0.3 m 的绿色箭头（圆柱杆 + 末端 1/3 圆锥头）。都走原生的命令项 debug_vis：Isaac 为 `VisualizationMarkers`（箭头由 Cylinder/Cone 生成，不再联网加载 Nucleus 的 arrow_x.usd），mjlab 为 `CommandTerm._debug_vis_impl`，由预览窗口/视频调用 `ManagerBasedRlEnv.update_visualizers` 绘入 MuJoCo 场景（`shared/backends/mjlab/abstract_terms.py`）。MuJoCo 3.5 的箭头连接件只画出起止距离的一半，绘制时传入两倍长度，由离屏渲染测试对照圆柱核验。标记只在项目预览 `run.py view/record <project>`（含评估视频）中创建，训练、smoke 和无画面评估不创建；mjlab 的场景相机（mujoco_warp）本就看不到它们，Isaac 的场景相机是否会拍到标记尚未实测（标记只对次级光线隐藏），因此 view/record 中的 Isaac 相机观察可能包含标记。mjlab 只画 env 0，Isaac 画全部克隆环境。同一入口下 mjlab 传感器自身的 debug_vis（如 `height_scanner` 的射线与命中点）也在预览中画出，颜色是各后端原生样式，不统一。绘制超出 MuJoCo 场景几何容量（录像 10000）时报错，而不是越界写入。显式 `view <project> --backend mjlab` 是另一条只编译物理场景的查看路径（CPU MuJoCo 原生查看器，不建命令项、不跑策略和 Task），不画标记；Isaac 的显式 `--backend` 只支持 check。
 
+扫描地图（`shared/scan_map.py`，见 docs/DEMO_PLAN.md）：一次导入写出的 USD 里，高斯是 `UsdVol.ParticleField3DGaussianSplat` prim，
+碰撞是不可见的分块网格（`guide` purpose + `MeshCollisionAPI` + 近似 `none`），实体按 `usd_object` 静态几何加入。
+- **地图是每个环境一份的普通实体，不要写 `scope: global`**：Newton 在多于一个环境时不会给全局静态网格（world = -1）分配碰撞掩码，
+  机器人会直接穿过地图（一个环境时正常，容易漏掉）。写成环境实体后每个环境在各自原点各有一份地图，四环境实测各环境都站在第 0 层。
+  全局的 `ground_plane` 之类仍正常，问题只出在全局静态**网格**。
+- 碰撞按 `--tile`（默认 2 m 见方）切成多个 prim：Newton 的 MuJoCo 导出用网格的凸包做碰撞，整间房一个凸包会把机器人包在里面（同样表现为穿透）。
+  切块后每块接近自身形状，墙仍是墙。块数上限 400，超出时自动放大分块。
+- 房间的天花板（覆盖大部分足迹的水平面）在生成碰撞时被丢弃并记为 `collision.ceiling_dropped`，否则每个格子都会顶到天花板。
+- 碰撞 prim 写在显示 prim 之前：Newton 的 MuJoCo 导出在遇到高斯 prim 时会丢掉它前面那个形状的碰撞掩码，顺序反了地图就没有碰撞。
+- isaaclab3：Newton 的 USD 导入把高斯加成高斯形状（只渲染、不碰撞）；场景相机（Warp 光线追踪）能画出高斯。
+  `view` 的窗口原本不画高斯、碰撞网格又是 `guide`（不画），所以只看到机器人；现在预览窗口把 env 0 的高斯按 SH 0 阶颜色画成点云
+  （`shared/backends/isaaclab3/gaussians.py`，Newton 的 `log_gaussian`，超过 10 万点时抽样）。
+  Newton 在场景里没有任何刚体时无法建模，所以只有地图、没有机器人时不能单独运行。
+- mjlab：没有高斯渲染，只加载碰撞网格；用到相机看地图时读到的只有碰撞网格（或提示）。
+- `height_scanner` 的目标只能是全局实体（Newton 的射线按 world 过滤），地图现在是环境实体，**不能再列进 `meshes`**：扫描器只能看
+  `world/ground` 这类全局地面。地图做地板时项目里可以不要地面，但扫描器要一起去掉；要地形高度输入就加一块全局地面/地形给它打，
+  地图自己的起伏只能靠相机（`check` 在两者冲突时给出这条说明）。
+- `record`/`view` 的画面来自后端的渲染器。`view` 窗口里地图是点云（Newton 窗口不画高斯 prim），要看真高斯用
+  `view --camera-render` 或 `view --camera <相机名>`（都走仿真渲染器），`record --camera <相机名>` 录出来也是真高斯。
+  `record` 在有 `DISPLAY` 的机器上开一个 GL 窗口录制：Isaac Lab 3 的离屏（EGL）选项在有显示时会让 pyglet 按无头画布
+  匹配一个 X11 窗口并报 `Canvas must be an instance of HeadlessCanvas`；无显示的服务器上仍走 EGL。
+
 与 Isaac 的已知差异：近平面不裁剪；相机原点落在所挂本体的几何内部（如转换后的 D435 外壳盒）时，光线追踪会从内部击中它，因此构建场景时把这类几何移到相机传感器不渲染的 geom group 4（碰撞不变；录像与查看窗口打开 group 4，仍会显示）；未命中处 rgb 为黑色而非天空。物理连接尚未接入。
 
 物理上的对齐处理：MuJoCo 关节限位是软约束，PhysX 是硬限位。位置目标超出关节范围时，执行器会一直顶着限位推（25 g 的夹爪手指在 10 N 下会越界 1–2 cm），因此 mjlab 控制项把 joint_position 目标裁剪到关节范围内（无限位关节不裁剪）。代价是顶在限位时 joint_effort 读数约为 0，而 Isaac 读到的是驱动力上限。每个世界预分配 600 行约束（mujoco_warp 默认估计值在双指夹物时会溢出，并静默丢弃约束行）。mjlab 复位时会把执行器目标清零，所以复位后第一帧的 joint_effort 是按零目标算出的值；Isaac 这一帧读到的则是上一回合残留的值。两边这一帧都没有物理意义。

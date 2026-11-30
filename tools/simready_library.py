@@ -110,13 +110,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(self, status, body, kind='application/json; charset=utf-8', cache=None):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header('Content-Type', kind)
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', cache or 'no-store')
-        self._allow_origin()
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', cache or 'no-store')
+            self._allow_origin()
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The page stopped waiting (a card scrolled away, a reload): nobody is left to answer.
+            self.close_connection = True
 
     def _allow_origin(self):
         """The shelf runs on the editor's origin (same host name, the viser port)."""
@@ -169,8 +173,13 @@ class _Handler(BaseHTTPRequestHandler):
                     page = page.replace('__LIBRARY_PORT__', str(self.server.server_address[1]))
                     return self._send(200, page.encode(), 'text/html; charset=utf-8', cache='no-cache')
             if url.path.startswith('/thumb/') and url.path.endswith('.png'):
-                return self._send(200, self.editor.shelf_picture(urllib.parse.unquote(url.path[7:-4])), 'image/png',
-                                  cache='no-cache')
+                key = urllib.parse.unquote(url.path[7:-4])
+                data = self.editor.shelf_picture(key)
+                if key.startswith('neoworld:'):
+                    # A small JPEG of the dataset's render (pinned revision): it never changes, so the browser may
+                    # keep it and the second look at a category costs nothing.
+                    return self._send(200, data, 'image/jpeg', cache='max-age=604800, immutable')
+                return self._send(200, data, 'image/png', cache='no-cache')
         except (KeyError, ValueError) as error:
             return self._send(404, {'error': str(error)})
         except Exception as error:  # noqa: BLE001 - reported to the page

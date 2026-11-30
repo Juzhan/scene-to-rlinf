@@ -261,6 +261,75 @@ assert thumbnail_key('box', {{}}) == 'box' != thumbnail_key('box', {{'size': [1,
 
 
 @pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_a_scanned_map_is_drawn_as_its_scan_or_its_collision(tmp_path):
+    """The map in the editor is the room itself, not a placeholder box; the inspector switches to the colliders."""
+    import yaml
+    project = tmp_path / 'goal'
+    shutil.copytree(ROOT / 'projects/go2_goal', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    scene = project / 'scene.yaml'
+    document = yaml.safe_load(scene.read_text())
+    document['entities'].append({'name': 'map', 'factory': 'usd_object', 'prim_name': 'Map',
+                                 'parameters': {'usd_path': str(tmp_path / 'assets/tiny/usd/tiny.usda')}})
+    scene.write_text(yaml.safe_dump(document, sort_keys=False, allow_unicode=True))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+import numpy as np
+from shared.scan_map import write_usd
+import tools.web_editor as W
+
+asset = Path({str(tmp_path / 'assets/tiny')!r})
+grid = np.stack(np.meshgrid(np.linspace(-2, 2, 41), np.linspace(-1.5, 1.5, 31)), -1).reshape(-1, 2)
+points = np.c_[grid, np.zeros(len(grid))].astype(np.float32)
+rows, columns = 31, 41
+index = np.arange(rows * columns).reshape(rows, columns)
+quads = np.stack([index[:-1, :-1].ravel(), index[:-1, 1:].ravel(), index[1:, 1:].ravel(), index[1:, :-1].ravel()], 1)
+faces = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+mesh = {{'vertices': points, 'faces': faces}}
+colours = np.tile(np.array([.62, .6, .58], np.float32), (len(points), 1))
+write_usd(asset / 'usd' / 'tiny.usda', {{'gaussians': {{
+    'positions': points, 'rotations': np.tile(np.array([0, 0, 0, 1], np.float32), (len(points), 1)),
+    'scales': np.full((len(points), 3), .01, np.float32), 'opacities': np.full(len(points), .9, np.float32),
+    'sh': np.tile(np.array([1., 1., 1.], np.float32), (len(points), 1)), 'degree': 0}}}}, mesh,
+    name='tiny', tile=2.0)
+(asset / 'preview').mkdir(parents=True, exist_ok=True)
+np.savez_compressed(asset / 'preview' / 'tiny.npz', points=points, colors=colours,
+                    scales=np.full((len(points), 3), .02, np.float32),
+                    rotations=np.tile(np.array([0, 0, 0, 1], np.float32), (len(points), 1)),
+                    opacities=np.full(len(points), .9, np.float32))
+
+editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+info = editor.info['world/map']
+appearance = [node for node in info['meshes'] if node.mode == 'appearance']
+collision = [node for node in info['meshes'] if node.mode == 'collision']
+assert len(appearance) == 1 and len(collision) > 1, (len(appearance), len(collision), [n.mode for n in info['meshes']], info['note'])
+# The appearance is the splats themselves: centres, second moments, colours and opacities, as viser draws them.
+shape = appearance[0].shape
+assert shape['type'] == 'gaussians' and shape['centers'].shape == points.shape
+assert shape['covariances'].shape == (len(points), 3, 3) and shape['opacities'].shape == (len(points),)
+assert np.allclose(shape['covariances'], np.transpose(shape['covariances'], (0, 2, 1)), atol=1e-6)  # symmetric
+assert all(node.shape['type'] == 'mesh' for node in collision)
+# One display at a time: the scan is drawn, the colliders are in the tree but not in the view.
+assert editor._node_shown(appearance[0]) and not any(editor._node_shown(node) for node in collision)
+editor._set_map_display('world/map', 'collision')
+assert not editor._node_shown(appearance[0]) and all(editor._node_shown(node) for node in collision)
+assert appearance[0].handle is None and collision[0].handle is not None  # switching redraws (emit)
+# 外观 + 碰撞: both drawn, the colliders see-through, to check that they line up with the scan.
+editor._set_map_display('world/map', 'both')
+assert editor._node_shown(appearance[0]) and all(editor._node_shown(node) for node in collision)
+assert type(appearance[0].handle).__name__ == 'GaussianSplatHandle' and collision[0].handle is not None
+# Clicking the room selects the map in the terrain tier (behind robots, objects and sensors), in either display.
+hits = dict(editor.hits((0.0, 0.0, 3.0), (0.0, 0.0, -1.0)))
+assert hits.get(('entity', 'world/map')) == 2, hits
+assert editor._is_map('world/map') and not editor._is_map('world/robot')
+editor.server.stop()
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
 def test_headless_picking_parent_and_axes(tmp_path):
     project = tmp_path / 'lift'
     shutil.copytree(ROOT / 'projects/assembly_lift', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
@@ -974,3 +1043,454 @@ editor.server.stop()
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
 
 pytestmark = pytest.mark.group_editor  # runs in the [editor] dependency group
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_the_policy_card_writes_the_network_preset_and_train_settings(tmp_path):
+    """The policy card's network row: policy.py from a preset (kept when hand edited), and train.yaml's layers."""
+    project = tmp_path / 'goal'
+    shutil.copytree(ROOT / 'projects/go2_goal', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    scene = project / 'scene.yaml'
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+import numpy as np
+import shared.presets as presets
+from shared.assembly import frames as F
+from shared.assembly.editing import training_settings
+import tools.web_editor as W
+
+project = Path({str(project)!r})
+editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+try:
+    context = editor.panel_context()
+    network = context['network']
+    assert network['state'] == 'handwritten', network
+    assert context['components'][0]['model'] == '.policy:Policy'  # the layer's own class, chosen in its card
+    assert [item['label'] for item in context['models']] == ['Policy']  # what policy.py offers (decode_action is not one)
+    assert [item['name'] for item in network['presets']] == ['mlp'] and not network['layered']
+    assert network['training']['hidden_dims'] == [128, 128], network['training']
+    # The project's own policy.py is not replaced without confirming.
+    editor.outliner_post('policy_preset', {{'name': 'mlp'}})
+    assert presets.state(project / 'policy.py') == 'handwritten'
+    editor.outliner_post('policy_preset', {{'name': 'mlp', 'force': True}})
+    assert presets.state(project / 'policy.py') == 'generated'
+    described = presets.describe(project / 'policy.py')
+    assert described['parameters'] == {{'scale': 0.25}} and described['slots'] == {{}}, described
+    # The decode holds Go2's standing pose (the controllers take absolute targets), taken from the asset's defaults.
+    assert "'robot': (0.1, -0.1, 0.1, -0.1, 0.8, 0.8, 1, 1, -1.5, -1.5, -1.5, -1.5)" in (project / 'policy.py').read_text()
+    network = editor.panel_context()['network']
+    assert network['preset']['name'] == 'mlp' and network['preset']['label'] == '标准网络'
+    # Its declared parameter writes policy.py again (still as generated).
+    editor.outliner_post('policy_preset', {{'name': 'mlp', 'parameters': {{'scale': 0.5}}}})
+    assert 'SCALE = 0.5' in (project / 'policy.py').read_text()
+    # Regenerating policy.py re-reads the scene; a pending train.yaml value survives that reload.
+    editor.outliner_post('train_setting', {{'name': 'hidden_dims', 'value': '256, 64'}})
+    editor.outliner_post('policy_preset', {{'name': 'mlp', 'parameters': {{'scale': 0.4}}}})
+    assert 'SCALE = 0.4' in (project / 'policy.py').read_text()
+    assert editor.pending['training'] == {{'hidden_dims': [256, 64]}}, editor.pending['training']
+    # A hand edit afterwards is kept: the preset does not write over it.
+    policy = project / 'policy.py'
+    policy.write_text(policy.read_text().replace('SCALE = 0.4', 'SCALE = 0.6'))
+    editor.outliner_post('policy_preset', {{'name': 'mlp', 'parameters': {{'scale': 0.5}}}})
+    assert presets.state(policy) == 'edited' and 'SCALE = 0.6' in policy.read_text()
+    # train.yaml actor.model: pending until 保存, then written where the model reads it.
+    editor.outliner_post('train_setting', {{'name': 'action_std', 'value': 0.5}})
+    assert editor.ui_state()['dirty'] is True and (project / 'train.yaml').read_text().count('hidden_dims: [128, 128]') == 1
+    editor.save()
+    recipe = (project / 'train.yaml').read_text()
+    assert 'hidden_dims: [256, 64]' in recipe and 'action_std: 0.5' in recipe
+    assert 'obs_dim: null' in recipe and 'training algorithm: state_ppo' in recipe  # other lines untouched
+    assert training_settings({str(scene)!r}) == {{'hidden_dims': [256, 64], 'action_std': 0.5}}
+    # Unsaved edits do not hold the preset back, and survive it: the robot moved, a train.yaml value pending.
+    node = editor.info['world/robot']['node']
+    node.local = F.transform((1.5, 0.5, 0.05), np.eye(3))
+    editor.outliner_post('train_setting', {{'name': 'hidden_dims', 'value': '64, 64'}})
+    on_disk = Path({str(scene)!r}).read_text()
+    assert editor.apply_policy_preset('mlp', True)['written'] is True
+    assert Path({str(scene)!r}).read_text() == on_disk  # nothing saved behind the user's back
+    assert editor.ui_state()['dirty'] is True and editor.pending['training'] == {{'hidden_dims': [64, 64]}}
+    assert np.allclose(editor.info['world/robot']['node'].local[:3, 3], (1.5, 0.5, 0.05))
+    editor.save()
+    assert '1.5' in Path({str(scene)!r}).read_text() and 'hidden_dims: [64, 64]' in (project / 'train.yaml').read_text()
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_every_layer_picks_its_model_from_policy_py(tmp_path):
+    """A fixed layer is a model too: each layer card lists policy.py's classes and writes the chosen one."""
+    project = tmp_path / 'layered'
+    shutil.copytree(ROOT / 'projects/planner_executor', project,
+                    ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    scene = project / 'scene.yaml'
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+import yaml
+import tools.web_editor as W
+
+project = Path({str(project)!r})
+editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+try:
+    # What policy.py defines, as the layer cards offer it (the policy's own entry points are not models).
+    models = editor.policy_models()
+    assert [item['label'] for item in models] == ['Planner', 'Executor'], models
+    context = editor.panel_context()
+    assert context['models'] == models
+    roles = {{item['role']: item['model'] for item in context['components']}}
+    assert roles == {{'planner': '.policy:Planner', 'executor': '.policy:Executor'}}, roles
+    # Each card lists only what its layer can run: the trained executor not the planner (it returns a dict), the
+    # fixed planner not the executor (built without config/actions); choosing one anyway is refused, with why.
+    cards = {{item['role']: [model['label'] for model in item['models']] for item in context['components']}}
+    assert cards == {{'planner': ['Planner'], 'executor': ['Executor']}}, cards
+    for role, value, why in (('executor', '.policy:Planner', '返回字典'), ('planner', '.policy:Executor', 'config')):
+        try:
+            editor.set_component.__wrapped__(editor, role, 'model', value)
+        except ValueError as error:
+            assert why in str(error), error
+        else:
+            raise AssertionError(f'{{role}} accepted {{value}}')
+    # A fixed layer switches its own model to another it can run; the change is pending until 保存.
+    editor.add_policy_model.__wrapped__(editor, 'planner', 'PlanB')
+    editor.outliner_post('component', {{'role': 'planner', 'field': 'model', 'value': '.policy:Planner'}})
+    editor.outliner_post('component', {{'role': 'planner', 'field': 'model', 'value': '.policy:PlanB'}})
+    roles = {{item['role']: item['model'] for item in editor.panel_context()['components']}}
+    assert roles['planner'] == '.policy:PlanB', roles
+    assert editor.ui_state()['dirty'] is True
+    editor.save()
+    data = yaml.safe_load(Path({str(scene)!r}).read_text())
+    assert data['policy']['layers']['planner']['model'] == '.policy:PlanB'
+    assert data['policy']['layers']['executor']['model'] == '.policy:Executor'  # the other layer kept its own
+    # A class policy.py does not have is refused, not written.
+    try:
+        editor.set_component.__wrapped__(editor, 'planner', 'model', '.policy:Missing')
+    except ValueError as error:
+        assert '没有' in str(error)
+    else:
+        raise AssertionError('a missing class was accepted')
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_a_layer_gets_a_new_model_class_and_a_preset_marker_can_be_dropped(tmp_path):
+    """The + in the network row writes a starting class into policy.py; a generated file's marker can be removed."""
+    project = tmp_path / 'goal'
+    shutil.copytree(ROOT / 'projects/go2_goal', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    scene = project / 'scene.yaml'
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+import yaml
+import shared.presets as presets
+import tools.web_editor as W
+
+project = Path({str(project)!r})
+editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+try:
+    added = editor.outliner_post('policy_model_new', {{'role': 'policy', 'name': 'PolicyNet', 'template': 'mlp'}})
+    text = (project / 'policy.py').read_text()
+    assert 'class PolicyNet(' in text, text[-600:]
+    assert text.count('from torch import nn') == 1, text[:600]
+    assert text.count('from shared.policy import ObsNet') == 1, text[-900:]
+    assert 'self.net = ObsNet(PolicyObs, config.hidden_dims, actions)' in text and 'def value(self, obs)' in text
+    assert text.count('PolicyObs, Targets') == 1 and 'from .observation import PolicyObs' not in text  # imported once
+    models = [item['label'] for item in editor.policy_models()]
+    assert models == ['Policy', 'PolicyNet'], models
+    assert editor.panel_context()['components'][0]['model'] == '.policy:PolicyNet'  # the layer now uses it
+    editor.save()
+    data = yaml.safe_load(Path({str(scene)!r}).read_text())
+    assert data['policy']['layers']['policy']['model'] == '.policy:PolicyNet'
+    # The same name again does not write a second class: the layer just uses the one already there.
+    again = editor.add_policy_model.__wrapped__(editor, 'policy', 'PolicyNet', 'mlp')
+    assert again['created'] is False
+    text = (project / 'policy.py').read_text()
+    assert text.count('class PolicyNet(') == 1, text[-600:]
+    # A different name is a second class; what policy.py already imports is not imported twice.
+    editor.outliner_post('policy_model_new', {{'role': 'policy', 'name': 'PolicyNet2', 'template': 'mlp'}})
+    text = (project / 'policy.py').read_text()
+    assert 'class PolicyNet2(' in text and text.count('from shared.policy import ObsNet') == 1, text[-600:]
+    # A name that is not a class name is refused before anything is written.
+    try:
+        editor.add_policy_model.__wrapped__(editor, 'policy', '2bad name', 'mlp')
+    except ValueError as error:
+        assert '类名' in str(error)
+    else:
+        raise AssertionError('a bad class name was accepted')
+    # A preset replaces the whole file: a layer that ran a class it no longer writes is pointed back at its own.
+    editor.save()  # (the preset waits until nothing is unsaved)
+    editor.outliner_post('policy_preset', {{'name': 'mlp', 'force': True}})
+    assert editor.pending['components']['policy']['model'] == '.policy:Policy', editor.pending['components']  # reset
+    editor.save()
+    data = yaml.safe_load(Path({str(scene)!r}).read_text())
+    assert data['policy']['layers']['policy']['model'] == '.policy:Policy'
+    assert presets.state(project / 'policy.py') == 'generated'
+    editor.load()
+    body = (project / 'policy.py').read_text()
+    editor.outliner_post('policy_preset_drop', {{}})
+    after = (project / 'policy.py').read_text()
+    assert presets.state(project / 'policy.py') == 'handwritten' and 'SCALE' in after
+    assert after == body.split('\\n', 3)[3]  # only the three marker lines went
+    assert 'def decode_action' in after
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_the_new_network_dialog_templates(tmp_path):
+    """The + asks for a name and a template; 'through' writes a dict of what the layer reads, and bad input writes nothing."""
+    project = tmp_path / 'layered'
+    shutil.copytree(ROOT / 'projects/planner_executor', project,
+                    ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    scene = project / 'scene.yaml'
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+import tools.web_editor as W
+
+project = Path({str(project)!r})
+editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+try:
+    assert list(W.MODEL_TEMPLATES) == ['mlp', 'through']
+    assert all(len(item) == 2 for item in W.MODEL_TEMPLATES.values())  # (label, what it writes)
+    # A fixed layer passed through as a dict of what it reads.
+    made = editor.add_policy_model.__wrapped__(editor, 'planner', 'PlanPass')  # the layer decides: a fixed one hands on
+    assert made['created'] is True
+    body = (project / 'policy.py').read_text().split('class PlanPass', 1)[1]
+    assert 'return {{' in body and "'position': obs.destination.position" in body, body[:400]
+    assert editor.panel_context()['components'][0]['model'] == '.policy:PlanPass'
+    # The executor reads obs.planner.goal / heading, which PlanPass does not return: said now, not at the first step.
+    said = ' '.join(message['text'] for message in list(editor.messages))
+    assert 'obs.planner.goal' in said and 'obs.planner.heading' in said, said[-600:]
+    from shared.assembly.layers import layer_name_errors
+    assert layer_name_errors({{'layers': {{'planner': {{'model': '.policy:Planner'}},
+                                           'executor': {{'model': '.policy:Executor'}}}}}}, project) == []
+    written = (project / 'policy.py').read_text()
+    # A bad name, or a template that is not one of the two, changes nothing.
+    for bad, template in (('2bad', None), ('ok name', None), ('Ok', 'nope'), ('Ok', 'mlp')):  # mlp: not on a fixed layer
+        try:
+            editor.add_policy_model.__wrapped__(editor, 'planner', bad, template)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'accepted {{bad!r}} / {{template!r}}')
+    assert (project / 'policy.py').read_text() == written
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_task_card_combines_conditions_and_writes_task_py(tmp_path):
+    """The task card: one or more conditions, each a subject (an entity or a joint, picked or dragged in) and the state
+    it should reach; task.py is written once every condition is complete, and not over a hand edit."""
+    project, arms = tmp_path / 'task', tmp_path / 'arms'
+    shutil.copytree(ROOT / 'projects/go2_goal', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    shutil.copytree(ROOT / 'projects/piper_pick', arms, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    scene = project / 'scene.yaml'
+    # A scene without task.py and without the target point: the card has to make one.
+    (project / 'task.py').unlink()
+    text = scene.read_text()
+    scene.write_text(text[:text.index('- name: destination\n')] + text[text.index('policy:\n'):])
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+import shared.presets as presets
+import tools.web_editor as W
+
+project = Path({str(project)!r})
+task_py = project / 'task.py'
+editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+try:
+    task = editor.ui_inspector()['scene']['task']
+    assert task['state'] == 'missing' and len(task['conditions']) == 1 and not task['ready']
+    assert task['conditions'][0]['subject']['value'] == '' and task['conditions'][0]['name'] == ''
+    # What a condition can be about, grouped as the scene tree shows it: each thing, a robot's joints under it.
+    groups = task['groups']
+    assert {{group['key']: group['readings'] for group in groups}}['entity:robot'] == ['position', 'orientation']
+    joints = {{joint['key'] for group in groups for joint in group['joints']}}
+    assert len(joints) == 12 and all(key.startswith('joint:robot:') for key in joints)
+    # A joint can only reach an angle; the robot itself can reach a point or a region, or be oriented.
+    joint = next(item for item in groups if item['key'] == 'entity:robot')['joints'][3]
+    assert joint['key'] == 'joint:robot:' + joint['label']  # by name, as task.py names it
+    editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': joint['key']}})
+    assert [item[0] for item in editor.ui_scene()['task']['conditions'][0]['states']] == ['joint_angle']
+    written = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'name': 'joint_angle'}})
+    assert written['written'] is True and f"JointAt(Joint('robot', '{{joint['label']}}'), angle=0.8" in task_py.read_text()
+    editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'entity:robot'}})  # the state no longer fits
+    row = editor.ui_scene()['task']['conditions'][0]
+    assert row['name'] == '' and [item[0] for item in row['states']] == ['inside_region', 'orientation', 'reach_point']
+    # A second condition: reach a point that does not exist yet -- nothing written until + makes it.
+    editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'name': 'orientation'}})
+    editor.outliner_post('task', {{'op': 'add'}})
+    said = editor.outliner_post('task', {{'op': 'edit', 'index': 1, 'subject': 'world/robot', 'name': 'reach_point'}})
+    assert said == {{'written': False}}, said
+    assert [item['name'] for item in presets.describe(task_py)['conditions']] == ['orientation']  # as before
+    editor.add_task_entity.__wrapped__(editor, 1, 'target')
+    described = presets.describe(task_py)
+    assert [item['name'] for item in described['conditions']] == ['orientation', 'reach_point']
+    assert described['conditions'][1]['slots'] == {{'subject': 'entity:robot', 'target': 'destination'}}
+    assert "Aligned('robot', 'up', within=0.3) & Near('robot', 'destination', within=0.25)," in task_py.read_text()
+    # The bridge between them: 或, then 然后 (a sequence), back to 且; 全程 has no order, so 然后 is not offered there.
+    editor.outliner_post('task', {{'op': 'link', 'index': 0, 'value': 'or'}})
+    assert "Aligned('robot', 'up', within=0.3) | Near('robot', 'destination', within=0.25)," in task_py.read_text()
+    editor.outliner_post('task', {{'op': 'link', 'index': 0, 'value': 'then'}})
+    assert 'Then(' in task_py.read_text() and editor.ui_scene()['task']['links'] == ['then']
+    editor.outliner_post('task', {{'op': 'task', 'parameters': {{'mode': 'keep'}}}})
+    task = editor.ui_scene()['task']
+    assert task['links'] == ['and'] and [key for key, _ in task['link_options']] == ['and', 'or']
+    editor.outliner_post('task', {{'op': 'task', 'parameters': {{'mode': 'reach'}}}})
+    # A threshold and the hold time write task.py again; removing a condition leaves the other.
+    editor.outliner_post('task', {{'op': 'edit', 'index': 1, 'parameters': {{'within': 0.4}}}})
+    editor.outliner_post('task', {{'op': 'task', 'parameters': {{'hold': 1.5, 'mode': 'keep'}}}})
+    assert "'destination', within=0.4)" in task_py.read_text() and 'hold=1.5,' in task_py.read_text()
+    assert "mode='keep'," in task_py.read_text() and editor.ui_scene()['task']['mode'] == 'keep'
+    editor.outliner_post('task', {{'op': 'remove', 'index': 0}})
+    assert [item['name'] for item in presets.describe(task_py)['conditions']] == ['reach_point']
+    assert "Near('robot', 'destination', within=0.4)," in task_py.read_text()
+    # The reward card: the condition's term (an ordinary catalog entry), an added one, a weight, an argument.
+    card = editor.ui_scene()['task']['reward']
+    assert [term['kind'] for term in card['terms']] == ['distance'] and 'rewards=' not in task_py.read_text()
+    assert {{item['kind']: item['category'] for item in card['offered']}}['action'] == '机器人'
+    assert 'destination' in [key for key, _ in card['choices']['target']]
+    editor.outliner_post('task', {{'op': 'reward', 'add': 'action'}})
+    editor.outliner_post('task', {{'op': 'reward', 'index': 0, 'weight': 6}})
+    text = task_py.read_text()
+    assert "rewards=[6 * Distance('robot', 'destination'), 0.01 * ActionChange()]," in text, text
+    editor.outliner_post('task', {{'op': 'reward', 'remove': 0}})
+    assert 'rewards=[0.01 * ActionChange()],' in task_py.read_text()
+    assert [term['kind'] for term in editor.ui_scene()['task']['reward']['terms']] == ['action']
+    editor.outliner_post('task', {{'op': 'reward', 'failure': 3}})
+    assert 'penalty=3,' in task_py.read_text()
+    # A number changed in task.py is what the card shows; a form it cannot read is shown read-only, not written over.
+    task_py.write_text(task_py.read_text().replace('within=0.4', 'within=0.6'))
+    assert editor.ui_scene()['task']['conditions'][0]['parameters'][0]['value'] == 0.6
+    task_py.write_text(task_py.read_text().replace('0.01 * ActionChange()', 'my_term()'))
+    task = editor.ui_scene()['task']
+    assert task['state'] == 'readonly' and 'my_term()' in task['reason'] and not task['ready'], task
+    editor.outliner_post('task', {{'op': 'start'}})  # 用任务卡重写: an empty card, the file untouched until confirmed
+    assert editor.ui_scene()['task']['state'] == 'readonly' and 'my_term()' in task_py.read_text()
+    refused = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'entity:robot', 'name': 'reach_point'}})
+    assert refused['written'] is False and refused['state'] == 'readonly', refused
+    forced = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'force': True}})
+    assert forced['written'] and 'my_term()' in (project / 'task.py.bak').read_text()
+finally:
+    editor.server.stop()
+
+
+# A coordinate-measuring frame is a subject of its own (a point); a joint row dragged from the tree is one too.
+editor = W.Editor({str(arms / 'scene.yaml')!r}, port=0, native_preview=False)
+try:
+    assert editor.ui_scene()['task']['state'] == 'readonly'  # piper_pick's own task.py
+    editor.outliner_post('task', {{'op': 'start'}})
+    groups = editor.ui_scene()['task']['groups']
+    assert {{group['key']: group['readings'] for group in groups}}['frame:tcp_frame'] == ['position']
+    joint = editor.driven_joint_rows('world/piper')[1]
+    editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'world/piper#' + joint['name']}})
+    assert editor.ui_scene()['task']['conditions'][0]['subject']['value'] == f"joint:piper:{{joint['name']}}"
+    editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'world/tcp_frame'}})
+    row = editor.ui_scene()['task']['conditions'][0]
+    assert row['subject']['value'] == 'frame:tcp_frame' and [item[0] for item in row['states']] == ['inside_region',
+                                                                                                     'reach_point']
+    # The panel carries the task and policy with an object selected too (its own tab).
+    editor.select.__wrapped__(editor, ('entity', 'world/cube'))
+    panel = editor.ui_inspector()
+    assert panel['owner'] == 'entity:world/cube' and 'task' in panel['scene']
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_scale_handles_resize_an_abstract_area(tmp_path):
+    """An abstract rectangle or box has no scale parameter: the scale handles change its size instead."""
+    project = tmp_path / 'area'
+    shutil.copytree(ROOT / 'projects/go2_goal', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import tools.web_editor as W
+
+editor = W.Editor({str(project / 'scene.yaml')!r}, port=0, native_preview=False)
+try:
+    editor.select.__wrapped__(editor, ('entity', 'world/arena'))
+    assert editor.scale_value('world/arena') == [6.0, 6.0, 1.0]
+    editor._ui_gizmo_scale({{'phase': 'start', 'factors': [1, 1, 1]}})
+    editor._ui_gizmo_scale({{'factors': [0.5, 2, 3]}})  # each axis on its own; a rectangle has no height
+    editor._ui_gizmo_scale({{'phase': 'end'}})
+    assert editor.abstract_geometry('world/arena') == ('rectangle', [3.0, 12.0])
+    editor.save()
+    assert '- 3.0' in (editor.target.read_text().split('name: arena')[1].split('- name:')[0])
+    editor.select.__wrapped__(editor, ('entity', 'world/destination'))  # a point has no size
+    assert editor.scale_value('world/destination') is None
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_a_click_without_moving_moves_nothing(tmp_path):
+    """Pressing and releasing in place -- on the selected object or on a gizmo handle -- leaves it where it is, even
+    with snapping on (which sets a moved object down on the surface under it)."""
+    project = tmp_path / 'pick'
+    shutil.copytree(ROOT / 'projects/piper_pick', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from types import SimpleNamespace
+import numpy as np
+import tools.web_editor as W
+
+editor = W.Editor({str(project / 'scene.yaml')!r}, port=0, native_preview=False)
+try:
+    editor.snap = True
+    owner = ('entity', 'world/cube')
+    editor.select.__wrapped__(editor, owner)
+    node = editor._node_of(owner)
+    node.local = node.local.copy()
+    node.local[2, 3] += 0.3  # in the air: a settle would bring it down
+    before = node.world().copy()
+    editor._place_gizmo()
+    # A gizmo handle pressed and released where it is.
+    editor._gizmo_moved(SimpleNamespace(phase='start'))
+    editor._gizmo_moved(SimpleNamespace(phase='end'))
+    assert np.allclose(node.world(), before), (node.world()[:3, 3], before[:3, 3])
+    # A real level move with the gizmo still moves it, and on release it is set down under snapping.
+    editor._gizmo_moved(SimpleNamespace(phase='start'))
+    editor.gizmo.position = tuple(np.asarray(editor.gizmo.position) + np.array([0.0, 0.2, 0.0]))
+    editor._gizmo_moved(SimpleNamespace(phase='update'))
+    editor._gizmo_moved(SimpleNamespace(phase='end'))
+    assert abs(node.world()[1, 3] - before[1, 3] - 0.2) < 1e-6 and node.world()[2, 3] < before[2, 3] - 0.1
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]

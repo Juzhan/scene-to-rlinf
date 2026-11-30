@@ -142,8 +142,17 @@ body.rl-picking canvas { cursor: crosshair !important; }
 .rl-row.more .name { color: var(--rl-accent); }
 
 /* ---------------------------------------------------------------- right: the selection (or the scene) */
+#rl-tabs { display: flex; gap: 4px; padding: 8px 8px 4px; position: sticky; top: 0; background: #fff; z-index: 3; }
+#rl-tabs button { flex: 1 1 0; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px;
+                  border: 0; border-radius: 7px; background: var(--rl-soft); color: #4b5260; font-size: 12.5px; }
+#rl-tabs button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#rl-tabs button svg { flex: none; width: 15px; height: 15px; }
+#rl-tabs button:hover:not(:disabled) { background: #eceef1; }
+#rl-tabs button.on { background: var(--rl-sel); color: var(--rl-text); font-weight: 650; }
+#rl-tabs button:disabled { opacity: .45; cursor: default; }
 #rl-head { display: flex; align-items: center; gap: 6px; padding: 10px 8px 8px 12px; position: sticky; top: 0; background: #fff; z-index: 2;
            border-bottom: 1px solid var(--rl-line); }
+#rl-tabs + #rl-head { top: 42px; }
 #rl-head .ico { width: 20px; height: 20px; color: #4b5260; flex: none; }
 #rl-head .ico svg { width: 20px; height: 20px; }
 #rl-head input { flex: 1; min-width: 0; height: 30px; border: 1px solid transparent; border-radius: 6px; padding: 0 6px; font-size: 15px; font-weight: 650; background: none; }
@@ -159,6 +168,34 @@ body.rl-picking canvas { cursor: crosshair !important; }
 .rl-sec.folded > h4 .chev { transform: rotate(-90deg); }
 .rl-sec > .body { padding: 0 12px 12px; }
 .rl-sec.folded > .body { display: none; }
+/* the two modules of the task-and-policy tab: what is to be learnt, and what learns it. Each is its own tinted block
+   with a coloured title, so they read as two parts rather than two more property sections. */
+#rl-right .rl-sec[data-sec="task"], #rl-right .rl-sec[data-sec="policy"] {
+  --mod: #d9480f; --mod-bg: #fff6ef; margin: 10px 8px; border: 1px solid color-mix(in srgb, var(--mod) 22%, transparent);
+  border-radius: 12px; background: var(--mod-bg); overflow: hidden; flex: none; }  /* the panel is a flex column: never squeezed */
+#rl-right .rl-sec[data-sec="policy"] { --mod: var(--rl-executor); --mod-bg: #f6f3ff; }
+#rl-right .rl-sec[data-sec="task"] > h4, #rl-right .rl-sec[data-sec="policy"] > h4 {
+  padding: 10px 12px; font-size: 14px; font-weight: 750; color: var(--mod); border-bottom: 1px solid color-mix(in srgb, var(--mod) 14%, transparent); }
+#rl-right .rl-sec > h4 .mod { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px;
+  background: var(--mod); color: #fff; }
+#rl-right .rl-sec > h4 .mod svg { width: 14px; height: 14px; }
+#rl-right .rl-sec[data-sec="task"] > .body, #rl-right .rl-sec[data-sec="policy"] > .body { padding-top: 10px; }
+#rl-right .rl-sec[data-sec="task"] .rl-comp, #rl-right .rl-sec[data-sec="policy"] .rl-comp { background: #fff; }
+.rl-comp.rl-task .rl-field > .rl-lbl { width: 62px; }
+.rl-comp.rl-reward .rl-field > .rl-lbl { width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rl-term + .rl-term, .rl-term + .rl-field { border-top: 1px solid var(--rl-line); }
+.rl-task .rl-ro { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rl-task .rl-why { margin: 2px 0 8px; font-size: 11.5px; color: var(--rl-mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rl-term .args { display: flex; align-items: center; gap: 6px; margin: -2px 0 6px; }
+.rl-term .args > * { flex: 1; min-width: 0; }
+.rl-term .args .to { flex: none; color: var(--rl-mute); }
+/* the bridge between two condition cards: a short line joining them, the link (且 / 或) a small pill on it */
+.rl-bridge { position: relative; display: flex; justify-content: center; align-items: center; height: 26px; margin: -8px 0 0; }
+.rl-bridge::before { content: ''; position: absolute; top: 0; bottom: 0; left: 50%; width: 1.5px; margin-left: -.75px;
+  background: color-mix(in srgb, var(--mod, #8a919c) 40%, transparent); }
+.rl-bridge-pill { position: relative; min-width: 30px; height: 20px; padding: 0 8px; border-radius: 10px; font-size: 12px; font-weight: 650;
+  color: var(--mod, #8a919c); background: var(--mod-bg, #fff); border: 1px solid color-mix(in srgb, var(--mod, #8a919c) 45%, transparent); }
+.rl-bridge-pill:hover { background: var(--mod, #8a919c); color: #fff; }
 
 /* Blender-style number field: drag sideways to change, click to type, arrows at the ends step by one. */
 .rl-row3 { display: grid; grid-template-columns: 44px repeat(3, minmax(0, 1fr)); gap: 4px; align-items: center; margin-bottom: 4px; }
@@ -312,6 +349,8 @@ body.rl-picking canvas { cursor: crosshair !important; }
 .rl-comp .top strong { font-size: 13px; }
 .rl-comp .top .grow { flex: 1; }
 .rl-comp .rl-field > .rl-lbl { width: 40px; }
+.rl-comp.rl-model .rl-field > .rl-lbl { width: 62px; }
+.rl-model .rl-hint { margin: 0 0 6px 62px; }
 .rl-comp .rl-nf { background: #fff; }
 .rl-chip.grow { flex: 1; min-width: 0; height: 26px; border-radius: 6px; background: var(--rl-soft); border-color: transparent; }
 .rl-chip.grow > span:not(.x) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -324,6 +363,7 @@ body.rl-picking canvas { cursor: crosshair !important; }
 .rl-btn:hover { background: var(--rl-soft); }
 .rl-btn.danger { color: #c92a2a; }
 .rl-btn.wide { width: 100%; margin-top: 8px; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.rl-btn.wide.above { margin: 0 0 8px; }
 .rl-btn.wide svg { width: 14px; height: 14px; }
 .rl-btn.wide.subtle { border-style: dashed; background: transparent; color: var(--rl-mute); }
 .rl-btn.wide.subtle:hover { color: var(--rl-text); border-color: var(--rl-mute); }
@@ -339,18 +379,37 @@ body.rl-picking canvas { cursor: crosshair !important; }
 .rl-icon.sm.on { background: var(--rl-accent); color: #fff; }
 
 /* dropdown: a field-like button; its list opens in #rl-pop */
-.rl-dd { display: flex; align-items: center; gap: 4px; height: 26px; min-width: 0; padding: 0 6px 0 8px; border: 1px solid transparent;
-         border-radius: 6px; background: var(--rl-soft); text-align: left; font-size: 12.5px; }
-.rl-dd:hover { background: #eceef1; }
-.rl-dd:focus-visible { outline: none; border-color: var(--rl-accent); }
-.rl-dd > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rl-dd > svg { flex: none; width: 13px; height: 13px; color: #9aa1ab; }
-.rl-dd.empty > span { color: var(--rl-mute); }
+.rl-dd, .rl-pick { display: flex; align-items: center; gap: 4px; height: 26px; min-width: 0; padding: 0 6px 0 8px;
+         border: 1px solid transparent; border-radius: 6px; background: var(--rl-soft); text-align: left; font-size: 12.5px; }
+.rl-dd:hover, .rl-pick:hover { background: #eceef1; }
+.rl-dd:focus-visible, .rl-pick:focus-visible { outline: none; border-color: var(--rl-accent); }
+.rl-dd > span, .rl-pick > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rl-dd > svg, .rl-pick > svg { flex: none; width: 13px; height: 13px; color: #9aa1ab; }
+.rl-dd.empty > span, .rl-pick.empty > span { color: var(--rl-mute); }
 .rl-dd:disabled { opacity: .55; cursor: default; }
+/* the task's subject: a drop target for a row dragged out of the scene tree */
+.rl-subject > .rl-pick { flex: 1; min-width: 0; }
+.rl-subject.drop > .rl-pick { outline: 2px solid var(--rl-accent); outline-offset: 1px; }
+/* its tree, in the dropdown popup: rows like the scene tree's, a robot's joints indented under it */
+.rl-stree { overflow-y: auto; scrollbar-width: thin; padding: 2px 0; }
+.rl-srow { display: flex; align-items: center; gap: 4px; height: 27px; padding: 0 8px 0 4px; border-radius: 6px; cursor: pointer;
+           user-select: none; white-space: nowrap; font-size: 12.5px; }
+.rl-srow:hover { background: #f1f3f5; }
+.rl-srow.on { background: var(--rl-sel); font-weight: 600; }
+.rl-srow.sub { padding-left: 22px; }
+.rl-srow .caret { flex: none; width: 14px; height: 16px; display: grid; place-items: center; color: #9aa1ab; border-radius: 4px; }
+.rl-srow .caret:hover { background: #e3e6ea; }
+.rl-srow .caret svg { width: 11px; height: 11px; transition: transform .12s; }
+.rl-srow .caret.open svg { transform: rotate(90deg); }
+.rl-srow .caret.none { visibility: hidden; }
+.rl-srow .ico { flex: none; width: 16px; height: 16px; color: #6b7280; display: grid; place-items: center; }
+.rl-srow .ico svg { width: 16px; height: 16px; }
+.rl-srow .nm { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #rl-pop { position: fixed; z-index: 320; max-height: 340px; display: flex; flex-direction: column; background: #fff; border: 1px solid var(--rl-line);
           border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, .16); padding: 4px; max-width: 360px; }
 #rl-pop[hidden] { display: none; }
 #rl-pop .list { overflow-y: auto; scrollbar-width: thin; }
+#rl-pop .list .grp { padding: 6px 10px 2px; font-size: 11px; color: var(--rl-mute); }
 #rl-pop .list button { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; border: 0; background: none; border-radius: 6px;
                        padding: 0 10px; text-align: left; font-size: 12.5px; }
 #rl-pop .list button span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -394,6 +453,7 @@ body.rl-picking canvas { cursor: crosshair !important; }
 #rl-dialog h3 button { margin-left: auto; }
 #rl-dialog .content { padding: 6px 18px 4px; overflow-y: auto; }
 #rl-dialog .content .rl-field > input { height: 30px; }
+#rl-dialog .rl-dialog-error { margin: 6px 0 0; color: #c92a2a; font-size: 12.5px; }
 #rl-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; }
 #rl-dialog .actions button { height: 32px; padding: 0 16px; border: 0; border-radius: 8px; background: var(--rl-soft); font-weight: 600; }
 #rl-dialog .actions button.primary { background: var(--rl-accent); color: #fff; }
@@ -414,7 +474,9 @@ body.rl-picking canvas { cursor: crosshair !important; }
 .rl-list button span { flex: 1; }
 .rl-list button i { font-style: normal; font-size: 11.5px; color: var(--rl-mute); }
 .rl-list button:hover { background: var(--rl-soft); }
-.rl-list button.on { color: var(--rl-mute); cursor: default; }
+.rl-list button.on { background: var(--rl-sel); font-weight: 600; }
+.rl-list button:disabled { color: var(--rl-mute); cursor: default; background: none; }
+#rl-dialog .actions button:disabled { opacity: .45; cursor: default; }
 #rl-dropzone { position: fixed; inset: 0; z-index: 330; display: grid; place-items: center; background: rgba(46, 110, 220, .12);
                border: 3px dashed var(--rl-accent); pointer-events: none; }
 #rl-dropzone[hidden] { display: none; }
@@ -423,7 +485,7 @@ body.rl-picking canvas { cursor: crosshair !important; }
 #rl-dropzone svg { width: 34px; height: 34px; }
 #rl-dropzone b { font-size: 15px; color: var(--rl-text); }
 #rl-dropzone span { font-size: 12px; color: var(--rl-mute); }
-#rl-toast { position: absolute; left: calc(var(--rl-left) + 16px); bottom: 16px; max-width: 520px; padding: 8px 12px; border-radius: 8px;
+#rl-toast { z-index: 330; position: absolute; left: calc(var(--rl-left) + 16px); bottom: 16px; max-width: 520px; padding: 8px 12px; border-radius: 8px;
             background: rgba(33, 37, 41, .9); color: #fff; font-size: 12.5px; opacity: 0; transform: translateY(6px); transition: .18s; pointer-events: none; }
 #rl-toast.on { opacity: 1; transform: none; pointer-events: auto; cursor: pointer; }
 /* background additions (an import converting): one line each, above the toast */

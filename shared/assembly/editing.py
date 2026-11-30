@@ -1046,7 +1046,8 @@ def apply_edits(path, payload):
     for role, fields in payload.get('components', {}).items():
         _, layers, key = policy_section(document.data)
         component = layers.get(role)
-        editable = {'period', 'history'} if key == 'inputs' else {'period', 'dimension', 'history'}  # a layer's sizes come from its model
+        # A layer's sizes come from its model, but which model it runs is the layer's own choice.
+        editable = {'period', 'history', 'model'} if key == 'inputs' else {'period', 'dimension', 'history'}
         if component is None or not isinstance(fields, dict) or fields.keys() - editable:
             raise ValueError('组件只能修改 ' + ' 与 '.join(sorted(editable)))
         fields = dict(fields)
@@ -1058,13 +1059,18 @@ def apply_edits(path, payload):
                 component['history'] = dict(history)
             else:
                 component.pop('history', None)
+        if 'model' in fields:  # 'module:Symbol' (a project-relative '.' module first), as scene.yaml writes it
+            reference = fields['model']
+            if not isinstance(reference, str) or ':' not in reference or not reference.partition(':')[2]:
+                raise ValueError(f'{role}.model 写成 模块:类名，例如 .policy:Policy，收到 {reference!r}')
         from .control import period_steps
         dt = float(document.data.get('simulation', {}).get('dt', .005))
         if 'period' in fields:
             period_steps(role, fields['period'], dt)
-        dimension = fields.get('dimension', component.get('dimension', 'auto'))
-        if dimension == 'auto' and role == 'planner' or dimension != 'auto' and (type(dimension) is not int or dimension <= 0):
-            raise ValueError(f'{role} 输出维度须为正整数' + ('' if role == 'planner' else '或 auto'))
+        if 'dimension' in fields:  # only an edit of it is checked: a layer entry has none (its model decides)
+            dimension = fields['dimension']
+            if dimension == 'auto' and role == 'planner' or dimension != 'auto' and (type(dimension) is not int or dimension <= 0):
+                raise ValueError(f'{role} 输出维度须为正整数' + ('' if role == 'planner' else '或 auto'))
         component.update(fields)
         document.data.get('world', {}).pop('decimation', None)
     for profile, terms in payload.get("observations", {}).items():
@@ -1130,31 +1136,24 @@ def simulation_settings(scene):
     return backend, choices, current
 
 
-def write_simulation_settings(scene, values):
-    """Write ``values`` (e.g. ``{'physics': 'ovphysx'}``) into train.yaml ``env.train.init_params``; evaluation
-    follows training (``env.eval: ${env.train}``). Only those lines change: an existing key's value is
-    replaced in place, a new key is added after the block's last key at the same indentation."""
-    _, choices, _ = simulation_settings(scene)
-    for name, value in values.items():
-        if name not in choices or value not in choices[name]:
-            raise ValueError(f'{name} must be one of {list(choices.get(name, ()))}, got {value!r}')
+def _write_recipe_block(scene, keys, values, hint):
+    """Replace (or add) keys of one block of the project's train.yaml, one line each: only those lines change."""
     recipe = Path(scene).resolve().parent / 'train.yaml'
     if not recipe.is_file():
-        raise ValueError(f'{recipe} is missing; the run-time choices live in the project\'s train.yaml')
+        raise ValueError(hint)
     text = recipe.read_text()
     node = YAML().load(text)
-    for key in ('env', 'train', 'init_params'):
+    for key in keys:
         node = node.get(key) if hasattr(node, 'get') else None
         if not hasattr(node, 'lc'):
-            raise ValueError(f'{recipe}: add an env.train.init_params block (with backend) before choosing '
-                             'the physics engine or renderer')
+            raise ValueError(hint)
     lines = text.splitlines(keepends=True)
     for name, value in values.items():
         if name in node:
             row, column = node.lc.value(name)
             line = lines[row]
-            # keep what follows the old scalar (spacing, comment, newline)
-            rest = re.match(r'("[^"]*"|\'[^\']*\'|[^\s#]+)?(.*)$', line[column:], re.S).group(2)
+            # keep what follows the old value (spacing, comment, newline); a flow list [a, b] ends at its ].
+            rest = re.match(r'(\[[^\]]*\]|"[^"]*"|\'[^\']*\'|[^\s#]+)?(.*)$', line[column:], re.S).group(2)
             lines[row] = line[:column] + str(value) + rest
         else:
             last = list(node)[-1]
@@ -1169,3 +1168,55 @@ def write_simulation_settings(scene, values):
     temporary = recipe.with_name(f'.{recipe.name}.save')
     temporary.write_text(''.join(lines))
     os.replace(temporary, recipe)
+
+
+def write_simulation_settings(scene, values):
+    """Write ``values`` (e.g. ``{'physics': 'ovphysx'}``) into train.yaml ``env.train.init_params``; evaluation
+    follows training (``env.eval: ${env.train}``). Only those lines change: an existing key's value is
+    replaced in place, a new key is added after the block's last key at the same indentation."""
+    _, choices, _ = simulation_settings(scene)
+    for name, value in values.items():
+        if name not in choices or value not in choices[name]:
+            raise ValueError(f'{name} must be one of {list(choices.get(name, ()))}, got {value!r}')
+    _write_recipe_block(scene, ('env', 'train', 'init_params'), values,
+                        f'{Path(scene).resolve().parent / "train.yaml"}: add an env.train.init_params block '
+                        '(with backend) before choosing the physics engine or renderer')
+
+
+def training_settings(scene):
+    """The policy network settings the editor shows from train.yaml ``actor.model``: ``hidden_dims`` (the policy's
+    layers, and the value network PPO adds) and ``action_std`` (the initial spread of sampled actions)."""
+    from omegaconf import OmegaConf
+    recipe = Path(scene).resolve().parent / 'train.yaml'
+    model = {}
+    if recipe.is_file():
+        model = OmegaConf.select(OmegaConf.load(recipe), 'actor.model', default=None) or {}
+    hidden = model.get('hidden_dims')
+    return {'hidden_dims': [int(size) for size in hidden] if hidden else [],
+            'action_std': float(model['action_std']) if model.get('action_std') is not None else None}
+
+
+def write_training_settings(scene, values):
+    """Write ``values`` (``hidden_dims``, ``action_std``) into train.yaml ``actor.model``; the model receives this
+    section as its ``config``, so the policy and the value network both use the new layers."""
+    cleaned = {}
+    if 'hidden_dims' in values:
+        try:
+            sizes = [int(size) for size in values['hidden_dims']]
+        except (TypeError, ValueError):
+            raise ValueError('隐藏层须为整数，例如 256, 128') from None
+        if not 1 <= len(sizes) <= 6 or any(not 1 <= size <= 8192 for size in sizes):
+            raise ValueError('隐藏层为 1–6 个 1 到 8192 之间的整数，例如 256, 128')
+        cleaned['hidden_dims'] = '[' + ', '.join(str(size) for size in sizes) + ']'
+    if 'action_std' in values and values['action_std'] is not None:
+        try:
+            std = float(values['action_std'])
+        except (TypeError, ValueError):
+            raise ValueError('动作标准差须为数值') from None
+        if not 0 < std <= 10:
+            raise ValueError('动作标准差在 0 到 10 之间')
+        cleaned['action_std'] = f'{std:g}'
+    if cleaned:
+        _write_recipe_block(scene, ('actor', 'model'), cleaned,
+                            f'{Path(scene).resolve().parent / "train.yaml"}: add an actor.model block before '
+                            'setting the network')

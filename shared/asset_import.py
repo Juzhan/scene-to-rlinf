@@ -10,12 +10,17 @@ The editor uploads the files (one file, a folder or a zip) to ``assets/imported/
     any    mesh files    -> USD written here: trimesh reads OBJ, STL, PLY, glTF/GLB, OFF, DAE, 3MF;
                             Blender (when installed) reads FBX and whatever trimesh cannot
 
+A scan becomes a static scene (no rigid body): its Gaussians are drawn where Newton's renderer reads them, its
+collision comes from the mesh uploaded with it, a heightfield over its floor, a Poisson rebuild of its points, or
+nothing. A point cloud with no faces is recognised as a scan by its content, whatever --kind says.
+
 A mesh becomes one rigid body with convex-hull colliders per part and a mass estimated from those hulls
 (an object), or static triangle colliders (a scene). glTF is Y-up by definition and OBJ/FBX exports usually are: they are turned Z-up. Units cannot be
 known from a mesh file; the bounds are reported and the entity's scale fixes millimetre/centimetre models.
 
-    run.py asset import <file or directory> [--kind object|robot|scene] [--name NAME] [--project PROJECT]
+    run.py asset import <file or directory> [--kind object|robot|scene|map] [--name NAME] [--project PROJECT]
                         [--main FILE] [--xacro "dof:=7 add_gripper:=true"]
+                        [--collision auto|provided|heightfield|mesh|none] [--up auto|z|y] [--scale M] [--cell M]
 """
 import contextlib
 import json
@@ -42,14 +47,15 @@ def project_assets(project):
         raise ValueError(f'没有项目 {project}（找不到 scene.yaml）')
     return directory / 'assets', directory / 'assets' / 'library.json'
 FLT_MAX = 3.4028234663852886e+38  # USD's default drive maxForce: no limit
-KINDS = ('object', 'robot', 'scene')
+KINDS = ('object', 'robot', 'scene', 'map')
 USD_SUFFIXES = {'.usd', '.usda', '.usdc', '.usdz'}
 TRIMESH_SUFFIXES = {'.obj', '.stl', '.ply', '.glb', '.gltf', '.off', '.dae', '.3mf'}
 BLENDER_SUFFIXES = {'.fbx', '.blend', '.abc'}
 MESH_SUFFIXES = TRIMESH_SUFFIXES | BLENDER_SUFFIXES
 Y_UP_SUFFIXES = {'.glb', '.gltf', '.obj'}  # Blender turns FBX Z-up itself
 DENSITY = 500.0  # kg/m^3 over the convex hulls of an imported mesh object, when no mass is given (wood, plastic)
-SUFFIXES = USD_SUFFIXES | MESH_SUFFIXES | {'.urdf', '.xacro', '.xml', '.mjcf', '.zip'}
+SCAN_SUFFIXES = {'.pcd', '.las', '.laz'}  # point clouds a mesh reader cannot take (.ply is decided by its header)
+SUFFIXES = USD_SUFFIXES | MESH_SUFFIXES | SCAN_SUFFIXES | {'.urdf', '.xacro', '.xml', '.mjcf', '.zip'}
 
 
 def identifier(text):
@@ -394,7 +400,17 @@ def main_files(source):
     found = [p for p in files if p.suffix.lower() in MESH_SUFFIXES]
     if found:
         return 'mesh', found
-    raise ValueError('没有可导入的文件：支持 URDF、MJCF、USD/USDZ，以及 OBJ、STL、PLY、glTF/GLB、FBX、DAE、OFF、3MF（可打包为 zip）')
+    found = [p for p in files if _is_scan(p)]
+    if found:
+        return 'scan', found
+    raise ValueError('没有可导入的文件：支持 URDF、MJCF、USD/USDZ，以及 OBJ、STL、PLY、glTF/GLB、FBX、DAE、OFF、3MF，'
+                     '点云和高斯 .ply/.pcd/.las（可打包为 zip）')
+
+
+def _is_scan(path):
+    """A point cloud or a Gaussian splat (its content decides for a .ply, which may hold a mesh instead)."""
+    from .scan_map import scan_kind
+    return path.suffix.lower() in SCAN_SUFFIXES or scan_kind(path) in ('gaussian', 'pointcloud')
 
 
 class ImportFailed(RuntimeError):
@@ -404,7 +420,8 @@ class ImportFailed(RuntimeError):
         self.detail = detail
 
 
-def import_asset(directory, kind='object', name=None, progress=print, main=None, xacro='', started=None):
+def import_asset(directory, kind='object', name=None, progress=print, main=None, xacro='', started=None,
+                 map_options=None):
     """Turn ``directory/source`` into an asset: ``directory/ASSET.json`` with ``formats.usd`` (workspace path).
     ``main`` (a path inside source/) picks the description when a folder holds several variants; ``xacro`` gives
     a ``.urdf.xacro`` its arguments (expand_xacro). ``started`` gets the conversion process (its own session: the
@@ -416,7 +433,18 @@ def import_asset(directory, kind='object', name=None, progress=print, main=None,
     if kind not in KINDS:
         raise ValueError(f'未知的类型 {kind}')
     name = identifier(name or directory.name)
+    if kind == 'map':
+        from .scan_map import import_map
+        record = import_map(directory, name=name, progress=progress, **(map_options or {}))
+        (directory / 'IMPORT.json').write_text(json.dumps(record, indent=2, ensure_ascii=False) + '\n')
+        return record
     form, files = main_files(directory / 'source')
+    # A point cloud or a Gaussian splat is a scanned map, whatever kind was asked for: it has no mesh to wrap.
+    if form == 'scan' or (form == 'mesh' and not main and all(_is_scan(found) for found in files)):
+        from .scan_map import import_map
+        record = import_map(directory, name=name, progress=progress, **(map_options or {}))
+        (directory / 'IMPORT.json').write_text(json.dumps(record, indent=2, ensure_ascii=False) + '\n')
+        return record
     if main:
         chosen = (directory / 'source' / main).resolve()
         if not chosen.is_file() or not chosen.is_relative_to(directory / 'source'):
@@ -500,6 +528,8 @@ def library_entry(directory, record, label=None, fixed=False):
     """The asset shelf entry of an import (a usd_object preset): parameters, category and a note on what the
     import found (units, size, estimated mass, joints given default gains)."""
     kind = record['kind']
+    if kind == 'map':
+        return _map_entry(directory, record, label)
     parameters = {'usd_path': record['usd'], **({'fix_root_link': True} if fixed and kind != 'scene' else {})}
     if record.get('couplings'):
         parameters['couplings'] = record['couplings']
@@ -522,6 +552,25 @@ def library_entry(directory, record, label=None, fixed=False):
            '请按机器人在“高级”的 actuators 里调整' if record.get('undriven_joints') else '')
     return {'id': Path(directory).name, 'label': label or Path(directory).name, 'factory': 'usd_object',
             'parameters': parameters, 'category': 'terrain' if kind == 'scene' else kind, 'note': note}
+
+
+def _map_entry(directory, record, label=None):
+    """The shelf entry of a scanned map: static geometry, as terrain."""
+    counts, collision, alignment = record['counts'], record['collision'], record.get('alignment') or {}
+    what = f'{counts.get("gaussians", counts["points"]):,} 个高斯（SH {counts.get("sh_degree", 0)} 阶）' \
+        if record['format'] == 'gaussian' else f'{counts["points"]:,} 个点'
+    note = f'扫描地图：{what}' + (f'；地面已校平（原来倾斜 {alignment["tilt"]}°），地面高度 0' if alignment else '') \
+        + f'；碰撞 {"不参与（只有外观）" if collision["mode"] == "none" else collision["mode"]}' \
+        + (f'（{collision["triangles"]:,} 个三角面）' if collision.get('triangles') else '') \
+        + (f'；格子 {collision["cell"]} m，覆盖 {collision["coverage"]:.0%}，补了 {collision["holes_filled"]} 个空格'
+           if collision['mode'] == 'heightfield' else '') \
+        + (f'；{collision["ceiling_dropped"]} m 高的天花板已丢掉（只是屋顶，不是障碍）'
+           if collision.get('ceiling_dropped') is not None else '') \
+        + (f'；碰撞切成 {collision["pieces"]} 块（凸包碰撞的需要，墙仍是墙）' if collision.get('pieces') else '')
+    if record['format'] != 'gaussian' and collision['mode'] == 'none':
+        note += '；点云没有表面，显示由重建网格给出'
+    return {'id': Path(directory).name, 'label': label or Path(directory).name, 'factory': 'usd_object',
+            'parameters': {'usd_path': record['usd']}, 'category': 'terrain', 'note': note}
 
 
 def register(entry, library=None):
@@ -616,6 +665,10 @@ def wrap_for_isaac(source, target):
     - ``world_joints``: joints holding the root body to the world are deactivated, so whether the base is
       fixed is the entity's ``fix_root_link`` alone (the importer welds an MJCF body without a free joint;
       Isaac Lab's own fixed joint beside it cannot be merged in Newton);
+    - ``kinematic_bodies``: rigid bodies authored kinematic become dynamic. Whether an entity is moved by the
+      simulation or by commands is its scene property (``kinematic: true``), not the file's; and a kinematic
+      body below a joint is invalid in Newton (only a root may be kinematic). NeoWorld-10K authors every part
+      kinematic, which fails the native export ("Body 1 ... is kinematic but attached to parent body 0");
     - ``rerooted``: the root body takes the asset frame. Isaac Lab writes the scene pose to the root body,
       so a root turned or moved within the asset (MuJoCo Menagerie's UR5e base is yawed 180 degrees) would
       start turned or moved from where the editor shows it (``asset_formats._reroot``, as ``run.py asset
@@ -659,8 +712,10 @@ def wrap_for_isaac(source, target):
     from pxr import UsdGeom
     sites = [prim.GetPath() for prim in Usd.PrimRange(top, Usd.TraverseInstanceProxies())
              if prim.GetName() == 'sites' and UsdGeom.Imageable(prim).ComputeVisibility() != UsdGeom.Tokens.invisible]
+    kinematic = [prim.GetPath() for prim in Usd.PrimRange(top) if prim.HasAPI(UsdPhysics.RigidBodyAPI)
+                 and UsdPhysics.RigidBodyAPI(prim).GetKinematicEnabledAttr().Get()]
     turned = usd_root_offset(source) is not None
-    if not light and not turned and not stray and not welded and not powerless and not sites:
+    if not light and not turned and not stray and not welded and not powerless and not sites and not kinematic:
         return {}
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -691,6 +746,10 @@ def wrap_for_isaac(source, target):
         UsdGeom.Imageable(over.OverridePrim(path)).CreateVisibilityAttr(UsdGeom.Tokens.invisible)
     if sites:
         report['hidden_sites'] = [str(path) for path in sites]
+    for path in kinematic:
+        UsdPhysics.RigidBodyAPI(over.OverridePrim(path)).CreateKinematicEnabledAttr(False)
+    if kinematic:
+        report['kinematic_bodies'] = [str(path) for path in kinematic]
     if turned:  # the root as usd_root_offset finds it: the articulation root, else the single rigid body
         wrapper = over.GetPrimAtPath(top.GetPath())
         prims = list(Usd.PrimRange(wrapper, Usd.TraverseInstanceProxies()))
@@ -938,6 +997,13 @@ def main(argv=None):
     parser.add_argument('--name')
     parser.add_argument('--main', help='Directory source: the file to import when it holds several (a path inside it)')
     parser.add_argument('--xacro', default='', help='Arguments of a .urdf.xacro, e.g. "dof:=7 add_gripper:=true"')
+    parser.add_argument('--collision', choices=('auto', 'provided', 'heightfield', 'mesh', 'none'), default='auto',
+                        help='Scanned maps: how to collide (auto: the mesh uploaded with it, else a heightfield)')
+    parser.add_argument('--up', choices=('auto', 'z', 'y'), default='auto', help='Scanned maps: the frame\'s up axis')
+    parser.add_argument('--scale', type=float, help='Scanned maps: metres per file unit (else guessed)')
+    parser.add_argument('--cell', type=float, help='Scanned maps: grid or voxel size in metres')
+    parser.add_argument('--tile', type=float, default=2.0,
+                        help='Scanned maps: footprint of one collision piece in metres (default 2.0)')
     parser.add_argument('--project', help='The project it belongs to: kept in projects/<project>/assets/ and on '
                                           'its shelf; without one it is a workspace asset for every project (maintainers)')
     options = parser.parse_args(argv)
@@ -948,7 +1014,9 @@ def main(argv=None):
         relative = path.name if options.source.is_file() else path.relative_to(options.source)
         with path.open('rb') as stream:
             store(directory, relative, stream, path.stat().st_size)
-    record = import_asset(directory, options.kind, options.name, main=options.main, xacro=options.xacro)
+    record = import_asset(directory, options.kind, options.name, main=options.main, xacro=options.xacro,
+                          map_options={'collision': options.collision, 'up': options.up, 'scale': options.scale,
+                                       'cell': options.cell, 'tile': options.tile})
     register(library_entry(directory, record), library)  # on the editor's asset shelf, as an import there would be
     print(json.dumps(record, indent=2, ensure_ascii=False))
     print(f'资产架：{directory.name}（{library.relative_to(ROOT)}）')

@@ -228,6 +228,49 @@ def test_massless_virtual_links_get_a_tiny_mass_in_a_wrapper(tmp_path):
     assert A.wrap_for_isaac(tmp_path / 'wrapped' / 'robot.usda', tmp_path / 'again.usda') == {}
 
 
+def test_kinematic_bodies_of_a_file_become_dynamic_in_the_wrapper(tmp_path):
+    """NeoWorld-10K authors every part kinematic; Newton allows only a root to be: a hinged lid on a kinematic case
+    fails the native export ("Body 1 ... is kinematic but is attached to parent body 0"). Whether an entity is
+    kinematic is its scene property, so the wrapper makes the bodies dynamic."""
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+    stage = Usd.Stage.CreateNew(str(tmp_path / 'case.usda'))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    root = UsdGeom.Xform.Define(stage, '/Asset').GetPrim()
+    stage.SetDefaultPrim(root)
+    UsdPhysics.ArticulationRootAPI.Apply(root)
+    for name, z in (('case_link', 0.0), ('lid_link', .05)):
+        body = UsdGeom.Xform.Define(stage, f'/Asset/{name}')
+        body.AddTranslateOp().Set(Gf.Vec3d(0, 0, z))
+        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim()).CreateKinematicEnabledAttr(True)
+        UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr(.1)
+        cube = UsdGeom.Cube.Define(stage, f'/Asset/{name}/box')
+        cube.CreateSizeAttr(.04)
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+    hinge = UsdPhysics.RevoluteJoint.Define(stage, '/Asset/Joints/hinge')
+    hinge.CreateBody0Rel().SetTargets(['/Asset/case_link'])
+    hinge.CreateBody1Rel().SetTargets(['/Asset/lid_link'])
+    hinge.CreateAxisAttr('X')
+    hinge.CreateLocalPos0Attr(Gf.Vec3f(0, 0, .05))
+    stage.GetRootLayer().Save()
+    report = A.wrap_for_isaac(tmp_path / 'case.usda', tmp_path / 'wrapped' / 'case.usda')
+    assert report['kinematic_bodies'] == ['/Asset/case_link', '/Asset/lid_link']
+    wrapped = Usd.Stage.Open(str(tmp_path / 'wrapped' / 'case.usda'))
+    assert not any(UsdPhysics.RigidBodyAPI(wrapped.GetPrimAtPath(f'/Asset/{name}')).GetKinematicEnabledAttr().Get()
+                   for name in ('case_link', 'lid_link'))
+    assert 'kinematic_bodies' not in A.wrap_for_isaac(tmp_path / 'wrapped' / 'case.usda', tmp_path / 'again.usda')
+    newton = pytest.importorskip('newton')
+    for path, accepted in ((tmp_path / 'case.usda', False), (tmp_path / 'wrapped' / 'case.usda', True)):
+        builder = newton.ModelBuilder()
+        try:
+            builder.add_usd(Usd.Stage.Open(str(path)))
+            builder.finalize()
+            built = True
+        except ValueError as error:
+            assert 'kinematic' in str(error)
+            built = False
+        assert built == accepted, path
+
+
 def test_mjcf_import_leftovers_are_fixed_in_the_wrapper(tmp_path):
     """The Isaac MJCF importer writes a hinge's damping (LIBERO's microwave door) as a drive with maxForce 0:
     PhysX applies none of it and Newton's MuJoCo solver rejects the empty force range. Colliders inside
