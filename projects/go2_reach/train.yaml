@@ -1,0 +1,41 @@
+defaults:
+- model/mlp_policy@actor.model
+- state_ppo
+- _self_
+runner:
+  max_epochs: 300
+  save_interval: 50
+  keep_last_checkpoints: 1
+  logger:
+    experiment_name: go2_reach
+algorithm:
+  update_epoch: 5
+  entropy_bonus: 0.005
+env:
+  train:
+    total_num_envs: 1024
+    # 1024 x 24 = 3 x global_batch_size: the verified run (README); keep it a multiple of 8192.
+    max_steps_per_rollout_epoch: 24
+    max_episode_steps: 500
+    init_params:
+      id: go2_reach/Workspace-Planner-Executor-v0
+      backend: isaaclab3
+      physics: newton
+  eval:
+    total_num_envs: 32
+    max_steps_per_rollout_epoch: ${env.train.max_episode_steps}
+actor:
+  global_batch_size: 8192
+  micro_batch_size: 2048
+  optim:
+    # Fine-tuning the pretrained actor (go2_chase/README.md): a larger lr breaks it in one step.
+    lr: 1.0e-05
+    value_lr: 0.0003
+    critic_warmup_steps: 200
+  fsdp_config:
+    use_orig_params: true
+  model:
+    model_type: go2_reach__planner_executor_policy
+    obs_dim: null
+    action_dim: auto
+    action_std: 0.135

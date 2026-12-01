@@ -19,9 +19,10 @@ PROJECTS = Path(__file__).resolve().parents[1] / "projects"
 # A template must name its backend, so a new project never runs on an implicit default.
 # planner_executor: a Go2 walking to a goal (train the executor); piper_pick: a Piper X arm picking a cube
 # (train the planner over a pretrained executor in weights/).
-MAINTAINED_TEMPLATES = ("blank", "go2_goal", "piper_pick", "planner_executor")
+MAINTAINED_TEMPLATES = ("blank", "go2_goal", "go2_reach", "piper_pick", "planner_executor")
 TEMPLATE_LABELS = {"blank": "空白：只有地面和灯光，自己添加机器人与物体",
                    "go2_goal": "四足机器狗走到目标点（一层策略，从头训练）",
+                   "go2_reach": "四足机器狗走到目标点（带已训练的行走权重，微调即可成功）",
                    "piper_pick": "Piper X 机械臂抓方块（一层策略，带已训练的权重）",
                    "planner_executor": "四足机器狗走到目标点（两层：planner 定目标、executor 行走）"}
 

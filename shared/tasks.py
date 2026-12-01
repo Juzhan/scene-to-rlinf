@@ -275,6 +275,20 @@ class Speed(Term):
         return getattr(obs, self.thing).linear_velocity.norm(dim=-1)
 
 
+class Approach(Term):
+    """Speed towards a target, along the line joining them: negative when moving away. Unlike a distance penalty a
+    constant, this says which way to go every step -- what a robot that has to walk there needs."""
+
+    def __init__(self, thing, target):
+        self.thing, self.target = thing, target
+
+    def __call__(self, obs):
+        thing, target = _node(self.thing, obs), _node(self.target, obs)
+        to_target = (target if isinstance(target, torch.Tensor) else target.position) - thing.position
+        direction = to_target / to_target.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        return -(thing.linear_velocity * direction).sum(-1)
+
+
 # -------------------------------------------------------------------------------------------------------- failures
 class Tipped:
     """A robot's body tilted more than ``above`` rad."""
@@ -299,9 +313,13 @@ class Dropped:
 
 
 # ---------------------------------------------------------------------------------------------------------- compose
-def compose(goal, *, mode='reach', hold=0.5, rewards=None, failures=(), penalty=5.0, speed=10.0,
+def compose(goal, *, mode='reach', hold=0.5, rewards=None, failures=(), penalty=5.0, bonus=100.0, speed=10.0,
             stage_bonus=STAGE_BONUS):
-    """The Task class of a goal (a condition, conditions joined by ``&`` / ``|``, or ``Then`` of those)."""
+    """The Task class of a goal (a condition, conditions joined by ``&`` / ``|``, or ``Then`` of those).
+
+    ``bonus`` is paid once on success (``mode='reach'``). Success ends the episode, and every second alive pays
+    ``speed``, so the bonus has to be more than what staying on would still pay (``speed`` × the seconds left):
+    otherwise finishing loses reward and the policy learns to hover next to the goal instead."""
     if mode not in ('reach', 'keep'):
         raise ValueError(f"mode must be 'reach' or 'keep', got {mode!r}")
     stages = list(goal.stages) if isinstance(goal, Then) else [goal]
@@ -339,8 +357,14 @@ def compose(goal, *, mode='reach', hold=0.5, rewards=None, failures=(), penalty=
                 failed = failed | metrics[failure.metric]
             if mode == 'keep':
                 failed = failed | ~done
-            reward = reward - penalty * failed / dt  # once: the reward is multiplied by step_dt
+            # once: the reward is multiplied by step_dt, so divide it back out (a step length of 0 shows up now
+            # and then right after a reset in some backends; it must not turn the reward into -inf)
+            reward = reward - penalty * failed / dt.clamp(min=1e-6)
+            # The goal must hold now as well: with hold=0 (touching is enough) held >= hold alone is always true.
+            succeeded = done & (held >= hold) & ~failed
+            if mode == 'reach':
+                reward = reward + bonus * succeeded / dt.clamp(min=1e-6)
             metrics['held_s'] = held
-            return {'reward': reward, 'success': held >= hold, 'failure': failed, 'metrics': metrics}
+            return {'reward': reward, 'success': succeeded, 'failure': failed, 'metrics': metrics}
 
     return Task

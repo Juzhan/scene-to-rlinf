@@ -316,7 +316,8 @@ def task_reward(conditions, parameters=None, contexts=None, reward=None):
                for item in failures] + (['条件不成立'] if mode == 'keep' else [])
     return {'terms': [{**term, 'label': rewards.label(term, names)} for term in terms],
             'failure': {'value': float(reward.get('failure', DEFAULTS['penalty'])), 'reasons': reasons}
-            if reasons else None}
+            if reasons else None,
+            'success': {'value': float(reward.get('success', DEFAULTS['bonus']))} if mode == 'reach' else None}
 
 
 def describe_task(lines):

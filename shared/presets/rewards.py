@@ -33,6 +33,8 @@ KINDS = {
                'args': (('robot', '机器人', 'robot'),)},
     'speed': {'class': 'Speed', 'label': '移动速度', 'category': '物体', 'weight': 0.05, 'unit': 'm/s',
               'args': (('of', '谁', 'moving'),)},
+    'approach': {'class': 'Approach', 'label': '朝目标速度', 'category': '机器人', 'weight': 5.0, 'unit': 'm/s',
+                 'args': (('of', '谁', 'moving'), ('to', '到', 'target'))},
 }
 
 

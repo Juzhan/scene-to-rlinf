@@ -1094,7 +1094,7 @@ class Editor:
             self.preview_restore = None  # Previews refer to the nodes being replaced.
             self.pending = {'actions': {}, 'resets': {}, 'meshes': {}, 'shapes': {}, 'kinematic': {}, 'shown': None,
                             'components': {}, 'motion': {}, 'visible': {}, 'simulation': {}, 'selectable': {},
-                            'modes': {}, 'training': {}}
+                            'modes': {}, 'training': {}, 'randomization': None}
             self.motion_drafts = {}  # motions being edited, not yet complete (e.g. a path of one point)
             self._show_command()
             self._show_simulation()
@@ -2512,7 +2512,9 @@ class Editor:
             try:
                 if name in ('lens', 'observe', 'train', 'component', 'history',  # about the policy, not one row
                             'policy_preset', 'policy_preset_drop', 'policy_model_new', 'train_setting',
-                            'task', 'task_entity'):
+                            'task', 'task_entity', 'training'):
+                    if name == 'training':
+                        return self.edit_training.__wrapped__(self, request)
                     if name == 'history':
                         self.set_history.__wrapped__(self, request.get('role'), request.get('key'), request.get('frames'))
                     elif name == 'task':
@@ -2929,6 +2931,8 @@ class Editor:
         with self.lock:
             # Scene fields (components among them) are in the working copy now; these exist only in the editor.
             self.pending = {**self.pending, **{key: kept[key] for key in ('training', 'simulation') if kept.get(key)}}
+            if kept.get('randomization') is not None:
+                self.pending['randomization'] = kept['randomization']
         self.panel_revision += 1
 
     def preset_context(self):
@@ -3110,6 +3114,142 @@ class Editor:
         shown = '、'.join(str(size) for size in value) if name == 'hidden_dims' else f'{value:g}'
         self.report(f'{"隐藏层" if name == "hidden_dims" else "动作噪声"}：{shown}；保存后写入 train.yaml（actor.model.{name}）')
 
+    # ------------------------------------------------------------------ the training recipe (train.yaml)
+    def training_state(self):
+        """The 训练 page: train.yaml's steps and rates (edits pending until 保存), the domain-randomization table, and
+        what can be randomized -- the scene's physical entities, ``robot`` marking those the policy drives (gains,
+        latency and sensor noise are for a driven robot)."""
+        from shared.assembly.editing import TIERS, CUSTOM, tier_of, training_recipe
+        from shared.assembly.randomization import CATEGORIES, KINDS
+        project = Path(self.target).parent
+        try:
+            shown = str(project.resolve().relative_to(Path.cwd()) / 'train.yaml')
+        except ValueError:
+            shown = str(project / 'train.yaml')
+        try:
+            found = training_recipe(self.scene)
+        except ValueError as error:  # no train.yaml (or none readable): the page says so
+            return {'fields': [], 'randomization': [], 'entities': [], 'kinds': {}, 'categories': list(CATEGORIES),
+                    'tiers': [], 'tier': 'custom', 'dirty': False, 'recipe': shown, 'error': str(error)}
+        pending = self.pending.get('training') or {}
+        fields = [{**field, 'value': pending.get(field['name'], field['value'])} for field in found['fields']]
+        rows = self.pending.get('randomization')
+        rows = copy.deepcopy(rows) if rows is not None else found['randomization']
+        modes = self.robot_modes()
+        entities = []
+        for path, item in self.items.items():
+            key = item.get('native_key')
+            if not key or item.get('category') not in ('robot', 'object') or not item.get('factory'):
+                continue
+            entities.append({'key': key, 'label': (self.labels.get(path) or item['label'] or key).strip() or key,
+                             'robot': modes.get(key, 'none') != 'none'})
+        tiers = [{key: tier[key] for key in ('name', 'label', 'hint')} for tier in (*TIERS, CUSTOM)]
+        return {'fields': fields, 'randomization': rows, 'entities': entities, 'tiers': tiers,
+                'tier': tier_of({field['name']: field['value'] for field in fields}),
+                'kinds': {name: {'label': spec['label'], 'category': spec['category'], 'args': list(spec['args'])}
+                          for name, spec in KINDS.items()},
+                'categories': list(CATEGORIES),
+                'dirty': bool(pending) or self.pending.get('randomization') is not None, 'recipe': shown}
+
+    def _randomization_checked(self, rows):
+        """The table's rows checked against the scene the way a training run reads them (``randomization.resolve``)."""
+        from shared.assembly.layout import load_world_spec
+        from shared.assembly.randomization import resolve, spec_of
+        resolve(spec_of(rows) or None, load_world_spec(self.scene))
+
+    @action
+    def edit_training(self, request):
+        """The 训练 page, one edit at a time; train.yaml is written on 保存.
+
+        ``op`` ``set`` a recipe field (``name``, ``value``), or the domain-randomization table: ``add`` a row of
+        ``kind`` on ``entity``, ``remove`` row ``index``, ``arg`` row ``index``'s argument named ``arg`` to ``value``
+        (a ``[low, high]`` range), ``choice`` its option, ``number`` its single number, or ``entity`` the row's
+        entity."""
+        from shared.assembly.editing import TRAINING_FIELDS
+        from shared.assembly.randomization import KINDS, default
+        from shared.assembly.editing import TIERS, training_recipe
+        op, fields = request.get('op', 'set'), {field['name']: field for field in TRAINING_FIELDS}
+        if op == 'tier':  # a starting point: its numbers go in as pending edits, 保存 writes them
+            tier = next((tier for tier in TIERS if tier['name'] == request.get('name')), None)
+            if tier is None:
+                raise ValueError(f'未知的档位 {request.get("name")}')
+            for name, value in tier['values'].items():
+                current = next(field['value'] for field in training_recipe(self.scene)['fields'] if field['name'] == name)
+                if value == current:
+                    self.pending['training'].pop(name, None)
+                else:
+                    self.pending['training'][name] = value
+            self.checkpoint(('training', 'tier'))
+            self.panel_revision += 1
+            return self.training_state()
+        if op == 'set':
+            name, field = request.get('name'), fields.get(request.get('name'))
+            if field is None:
+                raise ValueError(f'未知的训练设置 {name}')
+            try:
+                value = float(request.get('value'))
+            except (TypeError, ValueError):
+                raise ValueError(f'{field["label"]}须为数值，收到 {request.get("value")!r}') from None
+            if field.get('integer'):
+                value = int(round(value))
+            if not field['min'] <= value <= field['max']:
+                raise ValueError(f'{field["label"]}须在 {field["min"]:g}–{field["max"]:g} 之间，收到 {value:g}')
+            self.checkpoint(('training', name))
+            saved = next(item['value'] for item in training_recipe(self.scene)['fields'] if item['name'] == name)
+            if value == saved:
+                self.pending['training'].pop(name, None)
+            else:
+                self.pending['training'][name] = value
+            self.panel_revision += 1
+            return self.training_state()
+        rows = copy.deepcopy(self.pending.get('randomization') or self.training_state()['randomization'])
+        if op == 'add':
+            kind, entity = request.get('kind'), request.get('entity')
+            if kind not in KINDS:
+                raise ValueError(f'未知的随机化项 {kind}')
+            entity = entity or next((item['key'] for item in self.training_state()['entities']
+                                     if item['robot'] and KINDS[kind]['category'] == '机器人'),
+                                    next((item['key'] for item in self.training_state()['entities']), ''))
+            if not entity:
+                raise ValueError('场景里没有可以随机化的实体')
+            rows = [row for row in rows if not (row['entity'] == entity and row['kind'] == kind)]
+            rows.append({'kind': kind, 'entity': entity, 'args': default(kind)})
+        elif op == 'remove':
+            index = int(request.get('index', -1))
+            if not 0 <= index < len(rows):
+                raise ValueError('没有这个随机化项')
+            rows.pop(index)
+        elif op in ('arg', 'entity', 'choice', 'number'):
+            index = int(request.get('index', -1))
+            if not 0 <= index < len(rows):
+                raise ValueError('没有这个随机化项')
+            row = rows[index]
+            if row['kind'] not in KINDS:
+                raise ValueError(f'{row.get("label") or row["kind"]} 要在 train.yaml 里改')
+            if op == 'entity':
+                row['entity'] = str(request.get('entity') or row['entity'])
+            elif op == 'arg':
+                arg = request.get('arg')
+                if not isinstance(row['args'].get(arg), list):
+                    raise ValueError(f'{row["kind"]}.{arg} 不是范围')
+                low, high = request.get('value') or [None, None]
+                row['args'][arg] = [float(low), float(low if high is None else high)]
+            elif op == 'choice':
+                arg = request.get('arg')
+                if isinstance(row['args'].get(arg), list) or arg not in row['args']:
+                    raise ValueError(f'{row["kind"]}.{arg} 不是选项')
+                row['args'][arg] = str(request.get('value'))
+            elif op == 'number':
+                arg = request.get('arg')
+                if isinstance(row['args'].get(arg), list) or arg not in row['args']:
+                    raise ValueError(f'{row["kind"]}.{arg} 不是数值')
+                row['args'][arg] = float((request.get('value') or [0])[0])
+        self.checkpoint(('randomization', op))
+        self._randomization_checked(rows)
+        self.pending['randomization'] = rows
+        self.panel_revision += 1
+        return self.training_state()
+
     # ------------------------------------------------------------------ the task (task.py)
     def task_file(self):
         return Path(self.target).parent / 'task.py'
@@ -3181,7 +3321,7 @@ class Editor:
                                     'parameters': dict(item['parameters'])} for item in described['conditions']],
                     'parameters': dict(described['parameters']),
                     'reward': {key: copy.deepcopy(value) for key, value in (described.get('reward') or {}).items()
-                               if key in ('terms', 'failure')}}
+                               if key in ('terms', 'failure', 'success')}}
         return {'conditions': [{'name': '', 'subject': '', 'slots': {}, 'parameters': {}}], 'parameters': {},
                 'reward': {}}
 
@@ -3382,6 +3522,8 @@ class Editor:
             reward = current.setdefault('reward', {})
             if request.get('failure') is not None:
                 reward['failure'] = max(0.0, float(request['failure']))
+            elif request.get('success') is not None:
+                reward['success'] = max(0.0, float(request['success']))
             elif any(request.get(key) is not None for key in ('add', 'remove', 'index')):
                 if reward.get('terms') is None:
                     shown = self.task_state()['reward'] or {}
@@ -3573,6 +3715,10 @@ class Editor:
                 if query.get('revision') == str(self.panel_revision):
                     return {'revision': self.panel_revision}
                 return {'revision': self.panel_revision, **self.ui_inspector()}
+            if name == 'training':  # the 训练 page: train.yaml's settings and the randomization table
+                if query.get('revision') == str(self.panel_revision):
+                    return {'revision': self.panel_revision}
+                return {'revision': self.panel_revision, **self.training_state()}
             raise KeyError(f'未知的界面请求 {name}')
 
     def ui_state(self):
@@ -5092,7 +5238,7 @@ class Editor:
     def unsaved(self):
         """Edits not yet in scene.yaml (pending fields, structural edits held in the working copy) or train.yaml."""
         return self.dirty() or self.disk_text != self.saved_text or bool(self.pending.get('simulation')) \
-            or bool(self.pending.get('training'))
+            or bool(self.pending.get('training')) or self.pending.get('randomization') is not None
 
     def dirty(self):
         try:
@@ -5125,6 +5271,7 @@ class Editor:
         # Saving is not an undo step: undo still returns to the edit before it.
         simulation = dict(self.pending.get('simulation') or {})  # applying reloads, which clears pending
         training = dict(self.pending.get('training') or {})
+        randomization = copy.deepcopy(self.pending.get('randomization'))
         result = self._apply(self.collect(), record=False)
         if self.target.read_text() != self.saved_text:
             raise ValueError('scene.yaml 已在编辑器外被修改，未覆盖；点击“放弃修改并重新加载”读取新内容')
@@ -5137,9 +5284,16 @@ class Editor:
             result['changed'] = True
             self._show_simulation()
         if training:
-            from shared.assembly.editing import write_training_settings
-            write_training_settings(self.target, training)
+            from shared.assembly.editing import write_training_settings, write_training_recipe
+            write_training_settings(self.target, {key: value for key, value in training.items()
+                                                 if key in ('hidden_dims', 'action_std')})
+            write_training_recipe(self.target, {key: value for key, value in training.items()
+                                                if key not in ('hidden_dims', 'action_std')})
             self.pending['training'] = {}
+            result['changed'] = True
+        if randomization is not None:
+            from shared.assembly.editing import write_randomization
+            write_randomization(self.target, randomization)
             result['changed'] = True
         if result['changed']:
             temporary = self.target.with_name(f'.{self.target.name}.save')

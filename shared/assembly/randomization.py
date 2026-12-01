@@ -251,3 +251,110 @@ def unsupported(backend, randomizations):
     if randomizations:
         raise NotImplementedError(f'{backend} does not implement domain randomization '
                                   f'({sorted({r.property for r in randomizations})}); remove init_params.randomization')
+
+
+# ------------------------------------------------------------------------------- what the editor's table offers
+# One row randomizes one property of one entity; a new row starts from these values. Each argument is a number, a
+# range ``[low, high]`` or a choice (``choices``: ``[[value, label], ...]``); ``unit`` labels the field only.
+KINDS = {
+    'mass': {'label': '质量', 'category': '物理', 'args': (
+        {'name': 'operation', 'label': '方式', 'kind': 'choice', 'default': 'scale',
+         'choices': [['scale', '缩放'], ['add', '增加'], ['abs', '绝对值']]},
+        {'name': 'range', 'label': '范围', 'kind': 'range', 'default': [0.8, 1.2], 'step': 0.05})},
+    'friction': {'label': '摩擦', 'category': '物理', 'args': (
+        {'name': 'range', 'label': '范围', 'kind': 'range', 'default': [0.4, 1.2], 'step': 0.05},)},
+    'push': {'label': '推力扰动', 'category': '物理', 'args': (
+        {'name': 'interval', 'label': '间隔', 'kind': 'range', 'default': [8.0, 12.0], 'step': 1, 'unit': 's'},
+        {'name': 'x', 'label': '速度', 'kind': 'range', 'default': [-0.5, 0.5], 'step': 0.05, 'unit': 'm/s'})},
+    'actuator': {'label': '执行器增益', 'category': '机器人', 'args': (
+        {'name': 'stiffness', 'label': '刚度', 'kind': 'range', 'default': [0.5, 1.0], 'step': 0.05},
+        {'name': 'damping', 'label': '阻尼', 'kind': 'range', 'default': [0.5, 1.5], 'step': 0.05})},
+    'latency': {'label': '控制延迟', 'category': '机器人', 'args': (
+        {'name': 'steps', 'label': '步数', 'kind': 'range', 'default': [0, 2], 'step': 1, 'integer': True},)},
+    'noise': {'label': '观测噪声', 'category': '机器人', 'args': (
+        {'name': 'bias', 'label': '偏置', 'kind': 'number', 'default': 0.003, 'step': 0.001, 'unit': 'm'},
+        {'name': 'drift', 'label': '漂移', 'kind': 'number', 'default': 0.004, 'step': 0.001, 'unit': 'm'},
+        {'name': 'drift_time', 'label': '漂移时间', 'kind': 'number', 'default': 2.0, 'step': 0.5, 'unit': 's'},
+        {'name': 'white', 'label': '白噪声', 'kind': 'number', 'default': 0.001, 'step': 0.001, 'unit': 'm'})},
+}
+CATEGORIES = ('物理', '机器人')
+PROPERTY_LABELS = {'mass': '质量', 'friction': '摩擦', 'com': '质心', 'push': '推力扰动', 'actuator': '执行器增益',
+                   'latency': '控制延迟', 'observation_noise': '观测噪声'}
+
+
+def default(kind):
+    """The arguments a new row of ``kind`` starts from."""
+    return {arg['name']: (list(arg['default']) if isinstance(arg['default'], list) else arg['default'])
+            for arg in KINDS[kind]['args']}
+
+
+def _pair(value):
+    return [value[0], value[1]]
+
+
+def _row(prop, value):
+    """``(kind, args)`` of one property as the editor's fields read it; None when they do not cover it."""
+    if prop == 'friction':
+        return ('friction', {'range': _pair(value)})
+    if not isinstance(value, dict):
+        return None
+    if prop == 'mass' and value.keys() <= {*OPERATIONS, 'bodies', 'distribution'}:
+        operations = [op for op in OPERATIONS if op in value]
+        if len(operations) == 1 and 'bodies' not in value and 'distribution' not in value:
+            return ('mass', {'operation': operations[0], 'range': _pair(value[operations[0]])})
+    elif prop == 'push' and set(value) == {'interval_s', 'velocity'} and set(value['velocity']) <= {'x'}:
+        return ('push', {'interval': _pair(value['interval_s']),
+                         'x': _pair(value['velocity']['x']) if 'x' in value['velocity'] else [-0.5, 0.5]})
+    elif prop == 'actuator' and set(value) <= set(ACTUATOR_GAINS) and set(value) & set(ACTUATOR_GAINS):
+        return ('actuator', {gain: _pair(bounds) for gain, bounds in value.items()})
+    elif prop == 'latency' and set(value) == {'steps'}:
+        return ('latency', {'steps': _pair(value['steps'])})
+    elif prop == 'observation_noise' and set(value) == {'position'}:
+        return ('noise', {term: float(value['position'].get(term, 0.0)) for term in NOISE_TERMS})
+    return None
+
+
+def entries(spec):
+    """The editor's rows of a declaration: ``{'kind', 'entity', 'args'}`` per randomizable property, and for one the
+    fields do not cover (a per-body mass, a com, extra push axes) ``{'kind': <property>, 'entity', 'raw', 'note'}``,
+    kept as written."""
+    rows = []
+    for entity, properties in (spec or {}).items():
+        for prop, value in (properties or {}).items():
+            row = _row(prop, value)
+            if row is None:  # ``kind`` 'raw': its property is kept as written
+                rows.append({'kind': 'raw', 'property': prop, 'entity': entity, 'raw': value,
+                             'label': PROPERTY_LABELS.get(prop, prop), 'note': '在 train.yaml 里改'})
+            else:
+                rows.append({'kind': row[0], 'entity': entity, 'args': row[1]})
+    return rows
+
+
+def spec_of(rows):
+    """The ``init_params.randomization`` mapping the rows declare (rows kept as written included)."""
+    spec = {}
+    for row in rows:
+        kind, entity = row.get('kind'), row.get('entity')
+        if kind == 'raw':
+            spec.setdefault(entity, {})[row.get('property')] = row.get('raw')
+            continue
+        if kind not in KINDS:
+            raise ValueError(f'未知的随机化项 {kind}')
+        args = dict(row.get('args') or {})
+        if kind == 'mass':
+            spec.setdefault(entity, {})['mass'] = {args.get('operation', 'scale'): list(args.get('range') or [1, 1])}
+        elif kind == 'friction':
+            spec.setdefault(entity, {})['friction'] = list(args.get('range') or [0, 1])
+        elif kind == 'push':
+            spec.setdefault(entity, {})['push'] = {'interval_s': list(args.get('interval') or [8, 12]),
+                                                  'velocity': {'x': list(args.get('x') or [0, 0])}}
+        elif kind == 'actuator':
+            spec.setdefault(entity, {})['actuator'] = {gain: list(args[gain]) for gain in ACTUATOR_GAINS
+                                                       if args.get(gain)}
+        elif kind == 'latency':
+            steps = args.get('steps') or [0, 0]
+            spec.setdefault(entity, {})['latency'] = {'steps': [int(round(step)) for step in steps]}
+        elif kind == 'noise':
+            spec.setdefault(entity, {})['observation_noise'] = {
+                'position': {term: float(args.get(term, 0.0)) for term in NOISE_TERMS}}
+    return spec

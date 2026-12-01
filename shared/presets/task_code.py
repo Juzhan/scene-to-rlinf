@@ -19,7 +19,7 @@ from . import rewards
 
 MODULE = 'shared.tasks'
 HEADER = '"""任务：任务卡读写下面的 Task = compose(...)，也可以直接改它。"""\n'
-DEFAULTS = {'hold': 0.5, 'speed': 10.0, 'penalty': 5.0, 'fall': 0.5, 'floor': -0.05}
+DEFAULTS = {'hold': 0.5, 'speed': 10.0, 'penalty': 5.0, 'bonus': 100.0, 'fall': 0.5, 'floor': -0.05}
 THING_KINDS = {'subject', 'thing', 'oriented', 'moving', 'robot', 'joint'}  # entity:<name> keys; others are names
 
 
@@ -150,6 +150,8 @@ def statement(conditions, parameters=None, contexts=None, reward=None):
         lines.append(f'    failures=[{", ".join(_failure_code(item, parameters) for item in failures)}],')
     if failures or mode == 'keep':
         lines.append(f'    penalty={_number(reward.get("failure", DEFAULTS["penalty"]))},')
+    if mode == 'reach' and float(reward.get('success', DEFAULTS['bonus'])) != DEFAULTS['bonus']:
+        lines.append(f'    bonus={_number(reward["success"])},')
     if float(parameters.get('speed', DEFAULTS['speed'])) != DEFAULTS['speed']:
         lines.append(f'    speed={_number(parameters["speed"])},')
     return 'Task = compose(\n' + '\n'.join(lines) + '\n)\n'
@@ -330,6 +332,8 @@ def _compose(call):
             parameters[name] = _value(value)
         elif name == 'penalty':
             reward['failure'] = _value(value)
+        elif name == 'bonus':
+            reward['success'] = _value(value)
         elif name == 'rewards':
             if not isinstance(value, ast.List):
                 raise Unreadable('rewards 须为列表')

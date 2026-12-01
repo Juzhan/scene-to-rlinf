@@ -1383,6 +1383,12 @@ try:
     assert [term['kind'] for term in editor.ui_scene()['task']['reward']['terms']] == ['action']
     editor.outliner_post('task', {{'op': 'reward', 'failure': 3}})
     assert 'penalty=3,' in task_py.read_text()
+    # 达成 pays a success bonus once (success ends the episode); the card shows it and writes it when changed.
+    assert editor.ui_scene()['task']['reward']['success'] is None  # 全程: no bonus, holding is the point
+    editor.outliner_post('task', {{'op': 'task', 'parameters': {{'mode': 'reach'}}}})
+    assert editor.ui_scene()['task']['reward']['success'] == {{'value': 100.0}}
+    editor.outliner_post('task', {{'op': 'reward', 'success': 50}})
+    assert 'bonus=50,' in task_py.read_text() and editor.ui_scene()['task']['reward']['success'] == {{'value': 50.0}}
     # A number changed in task.py is what the card shows; a form it cannot read is shown read-only, not written over.
     task_py.write_text(task_py.read_text().replace('within=0.4', 'within=0.6'))
     assert editor.ui_scene()['task']['conditions'][0]['parameters'][0]['value'] == 0.6
@@ -1417,6 +1423,80 @@ try:
     editor.select.__wrapped__(editor, ('entity', 'world/cube'))
     panel = editor.ui_inspector()
     assert panel['owner'] == 'entity:world/cube' and 'task' in panel['scene']
+finally:
+    editor.server.stop()
+print('OK')
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+
+
+@pytest.mark.skipif(find_spec('viser') is None, reason='viser (web editor) not installed')
+def test_the_training_page_sets_the_recipe_and_domain_randomization(tmp_path):
+    """The 训练 tab: a starting point fills the run's numbers, the numbers themselves are train.yaml's, and the
+    randomization table becomes init_params.randomization -- all written on 保存."""
+    project = tmp_path / 'goal'
+    shutil.copytree(ROOT / 'projects/go2_goal', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    scene = project / 'scene.yaml'
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+import tools.web_editor as W
+
+project = Path({str(project)!r})
+editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+try:
+    page = editor.ui_get('training', {{}})
+    values = {{field['name']: field['value'] for field in page['fields']}}
+    assert values['max_epochs'] == 1500 and values['total_num_envs'] == 64, values
+    assert page['tier'] == 'custom' and [tier['name'] for tier in page['tiers']] == ['quick', 'standard', 'long', 'custom']
+    assert {{entity['key']: entity['robot'] for entity in page['entities']}} == {{'robot': True}}
+    # A starting point fills the numbers (pending until 保存); one number away from it reads 自定义.
+    page = editor.outliner_post('training', {{'op': 'tier', 'name': 'quick'}})
+    numbers = {{field['name']: field['value'] for field in page['fields']}}
+    assert (numbers['total_num_envs'], numbers['max_epochs'], numbers['save_interval']) == (16, 20, 10)
+    assert page['tier'] == 'quick' and page['dirty'] and editor.ui_state()['dirty']
+    page = editor.outliner_post('training', {{'op': 'set', 'name': 'max_epochs', 'value': 30}})
+    assert page['tier'] == 'custom' and {{field['name']: field['value'] for field in page['fields']}}['max_epochs'] == 30
+    # The randomization table: a row per property of an entity, its arguments editable, added and removed.
+    page = editor.outliner_post('training', {{'op': 'add', 'kind': 'mass', 'entity': 'robot'}})
+    assert page['randomization'] == [
+        {{'kind': 'mass', 'entity': 'robot', 'args': {{'operation': 'scale', 'range': [0.8, 1.2]}}}}]
+    page = editor.outliner_post('training', {{'op': 'arg', 'index': 0, 'arg': 'range', 'value': [0.9, 1.1]}})
+    page = editor.outliner_post('training', {{'op': 'choice', 'index': 0, 'arg': 'operation', 'value': 'abs'}})
+    assert page['randomization'][0]['args'] == {{'operation': 'abs', 'range': [0.9, 1.1]}}
+    page = editor.outliner_post('training', {{'op': 'entity', 'index': 0, 'entity': 'ground'}})
+    assert page['randomization'][0]['entity'] == 'ground'
+    page = editor.outliner_post('training', {{'op': 'add', 'kind': 'actuator', 'entity': 'robot'}})
+    page = editor.outliner_post('training', {{'op': 'add', 'kind': 'noise', 'entity': 'robot'}})
+    page = editor.outliner_post('training', {{'op': 'number', 'index': 2, 'arg': 'white', 'value': [0.002]}})
+    assert [row['kind'] for row in page['randomization']] == ['mass', 'actuator', 'noise']
+    assert page['randomization'][2]['args']['white'] == 0.002
+    try:  # a robot's gains are not a box's
+        editor.outliner_post('training', {{'op': 'add', 'kind': 'latency', 'entity': 'ground'}})
+        raise AssertionError('latency on a non-robot was written')
+    except ValueError as error:
+        assert 'driven by the policy' in str(error), error
+    # 保存 writes both into train.yaml; the page then reads them back as they are.
+    recipe = project / 'train.yaml'
+    editor.save()
+    text = recipe.read_text()
+    assert 'max_epochs: 30' in text and 'total_num_envs: 16' in text
+    block = text[text.index('      randomization:'):text.index('  # evaluate')]
+    assert [line.strip() for line in block.splitlines()] == [
+        'randomization:', 'ground:', 'mass:', 'abs: [0.9, 1.1]',
+        'robot:', 'actuator:', 'stiffness: [0.5, 1]', 'damping: [0.5, 1.5]',
+        'observation_noise:', 'position:', 'bias: 0.003', 'drift: 0.004', 'drift_time: 2.0', 'white: 0.002'], block
+    page = editor.ui_get('training', {{}})
+    assert [(row['kind'], row['entity']) for row in page['randomization']] == [
+        ('mass', 'ground'), ('actuator', 'robot'), ('noise', 'robot')]
+    assert page['tier'] == 'custom' and not page['dirty'] and not editor.ui_state()['dirty']
+    # Removing the rows takes the block out of train.yaml again.
+    for index in (2, 1, 0):
+        editor.outliner_post('training', {{'op': 'remove', 'index': index}})
+    editor.save()
+    assert 'randomization' not in recipe.read_text()
 finally:
     editor.server.stop()
 print('OK')

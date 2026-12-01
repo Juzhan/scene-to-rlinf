@@ -356,5 +356,7 @@ def test_the_blocks_evaluate_a_task():
     assert first['metrics']['stage'].tolist() == [1., 0.] and first['failure'].tolist() == [False, True]
     assert torch.allclose(first['reward'], torch.tensor([10 + 10 - 1., 10 - 2 * 1.5 - 1 - 1 / .5]))
     assert task.evaluate(obs)['success'].tolist() == [True, False]  # held for 1 s (two steps of 0.5 s)
+    touch = compose(Inside('ball', 'zone'), hold=0)().evaluate(obs)  # touching is enough, but it must touch
+    assert touch['success'].tolist() == [True, False]
     keep = compose(Inside('ball', 'zone'), mode='keep')().evaluate(obs)
     assert keep['failure'].tolist() == [False, True]

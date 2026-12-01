@@ -77,7 +77,9 @@
 
   document.body.insertAdjacentHTML('beforeend', `<div id="rl-app">
     <header id="rl-top">
-      <span class="brand">RLinf</span><button class="project" id="rl-project"></button><span id="rl-cmds"></span>
+      <span class="brand">RLinf</span><button class="project" id="rl-project"></button>
+      <nav id="rl-mains"><button data-main="scene">场景</button><button data-main="train">训练</button></nav>
+      <span id="rl-cmds"></span>
       <button class="rl-tb" id="rl-more" title="更多" hidden>${I.more}</button>
       <button id="rl-problem" hidden>⚠ 后端不接受当前场景</button><span class="grow"></span>
       <span class="pick" id="rl-physics" hidden><em>物理</em><span class="slot"></span></span>
@@ -109,6 +111,7 @@
     <aside id="rl-right"></aside>
     <div class="rl-resize" data-side="left" title="拖动调宽，双击收起"></div>
     <div class="rl-resize" data-side="right" title="拖动调宽，双击收起"></div>
+    <div id="rl-train" hidden></div>
     <div id="rl-menu" hidden></div>
     <div id="rl-pop" hidden></div>
     <div id="rl-dialog" hidden><div class="box"></div></div>
@@ -215,7 +218,7 @@
     };
     pop.innerHTML = (entry.search ? `<label class="find">${I.search}<input placeholder="搜索"></label>` : '') + '<div class="list"></div>';
     pop.hidden = false;
-    pop.style.minWidth = rect.width + 'px';
+    pop.style.minWidth = Math.min(rect.width, 320) + 'px';  // a whole-row button does not widen the list
     let list = draw('');
     const place = () => {
       const below = innerHeight - rect.bottom - 8, height = Math.min(pop.scrollHeight, 340);
@@ -1108,9 +1111,22 @@
     }
     if (kind === 'taskp') return editTask({index: +a, parameters: {[b]: value}});  // a condition's threshold
     if (kind === 'taskt') return editTask({op: 'task', parameters: {[a]: value}});  // the task's own value
-    if (kind === 'rw') return editTask(a === 'failure' ? {op: 'reward', failure: value} : {op: 'reward', index: +a, weight: value});
+    if (kind === 'rw') return editTask(a === 'failure' ? {op: 'reward', failure: value}
+      : a === 'success' ? {op: 'reward', success: value} : {op: 'reward', index: +a, weight: value});
     if (kind === 'rwa') return editTask({op: 'reward', index: +a, arg: b, value});  // a reward term's number
-    if (kind === 'std') return act('outliner/train_setting', {name: 'action_std', value});
+    if (kind === 'train') return editTraining({op: 'set', name: a, value});  // a training-page field
+    if (kind === 'rand') {  // a range of a domain-randomization row: <row>:<argument>:<low|high>
+      const [index, arg, which] = key.split(':').slice(1), row = ((training || {}).randomization || [])[+index];
+      if (!row) return;
+      const range = [...row.args[arg]];
+      range[+which] = value;
+      return editTraining({op: 'arg', index: +index, arg, value: range});
+    }
+    if (kind === 'randn') {  // a single number of a domain-randomization row
+      const [index, arg] = key.split(':').slice(1), row = ((training || {}).randomization || [])[+index];
+      if (!row) return;
+      return editTraining({op: 'number', index: +index, arg, value: [value]});
+    }
     if (kind === 'param') {
       const field = (d.parameters || []).find(f => f.name === a);
       if (field && field.type === 'vector') { const v = [...field.value]; v[+b] = value; field.value = v; return act('ui/parameter', {name: a, value: v}); }
@@ -1245,11 +1261,113 @@
     if (r.failure)
       rows += `<div class="rl-field"><span class="rl-lbl" title="${esc(r.failure.reasons.join('、'))}">失败扣分</span>
         ${nf('rw:failure', r.failure.value, {step: 1, digits: 2})}<span class="rl-icon sm"></span></div>`;
+    if (r.success)
+      rows += `<div class="rl-field"><span class="rl-lbl">成功奖励</span>
+        ${nf('rw:success', r.success.value, {step: 10, digits: 1})}<span class="rl-icon sm"></span></div>`;
     const menu = (r.categories || []).flatMap(c => (r.offered || []).filter(o => o.category === c).map(o => [o.kind, o.label, '', c]));
     if (menu.length)
       rows += `<div class="rl-iadd">${dd(menu, null, kind => editTask({op: 'reward', add: kind}), {placeholder: '添加奖励项…', search: false})}</div>`;
     return arrow + `<div class="rl-comp rl-task rl-reward"><div class="top"><strong>奖励</strong></div>${rows}</div>`;
   }
+  // ------------------------------------------------------------------ the 训练 page (train.yaml)
+  // The top bar switches between the scene (3D view and its panels) and the training page: the recipe's steps and
+  // rates, and the domain-randomization table. Both write train.yaml on 保存; later the running training tasks and
+  // their curves go on this page.
+  let mainTab = (store && store.getItem('rl.main')) || 'scene';
+  let training = null;  // ui/training: {revision, fields, randomization, entities, kinds, categories, dirty}
+  function setMain(tab) {
+    mainTab = tab;
+    if (store) store.setItem('rl.main', tab);
+    $('rl-app').dataset.main = tab;
+    $('rl-train').hidden = tab !== 'train';
+    for (const button of document.querySelectorAll('#rl-mains button')) button.classList.toggle('on', button.dataset.main === tab);
+    if (tab === 'train') loadTraining();
+  }
+  async function loadTraining(force) {
+    try {
+      const data = await api('ui/training' + (!force && training && training.revision != null ? `?revision=${training.revision}` : ''));
+      if (data.fields) { training = data; renderTraining(); } else if (training) training.revision = data.revision;
+    } catch (error) { /* a project without a readable train.yaml */ }
+  }
+  function editTraining(body) {
+    return act('outliner/training', body).then(data => { if (data && data.fields) { training = data; renderTraining(); } return data; });
+  }
+  function renderTraining() {
+    const box = $('rl-train');
+    if (mainTab !== 'train' || !training || !training.fields) return;
+    if (training.error) { box.innerHTML = `<div class="rl-page"><div class="rl-phead"><h3>训练</h3></div>
+      <section class="rl-tcard"><div class="rl-rnote">${esc(training.error)}</div></section></div>`; return; }
+    dropScope('rg');
+    const values = training.fields, find = name => values.find(field => field.name === name);
+    // A field: its number, stepped; the run's length and cost first, then what it learns with.
+    const field = name => {
+      const f = find(name);
+      if (!f) return '';
+      return `<div class="rl-tfield"><span class="rl-lbl">${esc(f.label)}</span>
+        ${f.value === null ? `<input data-train-json="${esc(f.name)}" placeholder="未设置">`
+          : nf(`train:${f.name}`, f.value, {step: f.step, digits: f.integer ? 0 : 4})}</div>`;
+    };
+    const card = (title, names) => `<section class="rl-tcard"><h4>${title}</h4>${names.map(field).join('')}</section>`;
+    const kinds = training.kinds || {};
+    const fits = (kind, entity) => kind.category !== '机器人' || entity.robot;
+    const entityOptions = (kind, row) => (training.entities || []).filter(e => fits(kinds[kind], e))
+      .map(e => [e.key, e.label]);
+    let rows = (training.randomization || []).map((row, index) => {
+      if (!kinds[row.kind])  // a property the fields do not cover (a per-body mass, a com): shown, edited in train.yaml
+        return `<div class="rl-rrow raw"><span class="rl-rkind">${esc(row.label || row.kind)}</span>
+          <span class="rl-rent">${esc(row.entity)}</span><span class="rl-rnote">${esc(row.note || '')}</span></div>`;
+      const args = kinds[row.kind].args.map(arg => {
+        if (arg.kind === 'choice')
+          return dd(arg.choices, row.args[arg.name], value => editTraining({op: 'choice', index, arg: arg.name, value}), {scope: 'rg'});
+        const step = arg.step || .01, digits = arg.integer ? 0 : 3;
+        if (arg.kind === 'range')
+          return `<span class="rl-rrange" title="${esc(arg.label)}">${nf(`rand:${index}:${arg.name}:0`, row.args[arg.name][0], {step, digits})}
+            <i>–</i>${nf(`rand:${index}:${arg.name}:1`, row.args[arg.name][1], {step, digits})}${arg.unit ? `<em>${esc(arg.unit)}</em>` : ''}</span>`;
+        return `<span class="rl-rrange" title="${esc(arg.label)}">${nf(`randn:${index}:${arg.name}`, row.args[arg.name], {step, digits})}${arg.unit ? `<em>${esc(arg.unit)}</em>` : ''}</span>`;
+      }).join('');
+      return `<div class="rl-rrow"><span class="rl-rkind">${esc(kinds[row.kind].label)}</span>
+        ${dd(entityOptions(row.kind, row), row.entity, value => editTraining({op: 'entity', index, entity: value}), {placeholder: '实体', scope: 'rg'})}
+        <button class="rl-icon sm" data-rand-remove="${index}" title="去掉">${I.x}</button>
+        <div class="rl-rargs">${args}</div></div>`;
+    }).join('');
+    const menu = (training.categories || []).flatMap(category => Object.entries(kinds)
+      .filter(([, kind]) => kind.category === category).map(([kind, spec]) => [kind, spec.label, '', category]));
+    if (!(training.entities || []).length) rows = `<div class="rl-rnote">场景里没有可以随机化的物体或机器人</div>` + rows;
+    else rows += `<div class="rl-iadd">${dd(menu, null, kind => editTraining({op: 'add', kind}), {placeholder: '添加随机化项…', search: false, scope: 'rg'})}</div>`;
+    // 档位: a starting point for the run's length and cost; it fills the numbers below (保存 writes them), and the
+    // numbers themselves are what train.yaml holds -- change one and the tier reads 自定义.
+    const tiers = training.tiers || [], tier = tiers.find(item => item.name === training.tier) || {};
+    const tierRow = `<section class="rl-tcard rl-tiercard"><h4>档位</h4>
+      <div class="rl-tier"><div class="rl-seg">${tiers.filter(item => item.name !== 'custom').map(item =>
+        `<button data-tier="${esc(item.name)}" class="${training.tier === item.name ? 'on' : ''}">${esc(item.label)}</button>`).join('')}</div>
+        <span class="rl-tiersaid">${esc(tier.hint || '')}</span>
+        ${training.tier === 'custom' ? '<span class="rl-tiercustom">自定义</span>' : ''}</div></section>`;
+    box.innerHTML = `<div class="rl-page">
+      <div class="rl-phead"><h3>训练</h3><span class="rl-psub">${esc(training.recipe || 'train.yaml')}</span>
+        <span class="grow"></span>${training.dirty ? '<span class="rl-pdirty">未保存</span>' : ''}</div>
+      ${tierRow}
+      <div class="rl-tgrid">${card('环境', ['total_num_envs', 'max_steps_per_rollout_epoch', 'max_episode_steps'])}
+        ${card('训练', ['max_epochs', 'save_interval', 'keep_last_checkpoints', 'update_epoch'])}
+        ${card('学习', ['lr', 'value_lr', 'action_std'])}</div>
+      <section class="rl-tcard rl-rand"><h4>域随机化</h4>${rows}</section>
+    </div>`;
+  }
+  // A setting train.yaml does not have yet: typed once, then it is a number field like the others.
+  $('rl-train').addEventListener('change', event => {
+    const input = event.target.closest('input[data-train-json]');
+    if (input) editTraining({op: 'set', name: input.dataset.trainJson, value: input.value});
+  });
+  $('rl-train').addEventListener('click', event => {
+    const button = event.target.closest('#rl-train button');
+    if (!button) return;
+    const remove = button.dataset.randRemove;
+    if (remove !== undefined) return editTraining({op: 'remove', index: +remove});
+    if (button.dataset.tier) return editTraining({op: 'tier', name: button.dataset.tier});
+  });
+  $('rl-mains').addEventListener('click', event => {
+    const button = event.target.closest('[data-main]');
+    if (button) setMain(button.dataset.main);
+  });
   function sceneSections(s) {
     // The policy as one card: what it reads, then (an arrow) the robots it drives. With two layers the card
     // holds both in order, an arrow between them (its tooltip: what the first hands the second, from policy.py).
@@ -1361,8 +1479,6 @@
       advanced += `<div class="rl-field"><span class="rl-lbl">${esc(field.label)}</span>${nf(`preset:${field.name}`, value,
         {step: .01, digits: 3, unit: field.unit || ''})}</div>`;
     }
-    if (t.action_std !== null && t.action_std !== undefined)
-      advanced += `<div class="rl-field"><span class="rl-lbl">动作噪声</span>${nf('std', t.action_std, {step: .05, digits: 3})}</div>`;
     if (advanced)
       rows += `<div class="rl-field"><span class="rl-lbl"></span><button class="rl-link" data-advanced>${advancedOpen ? '收起高级' : '高级…'}</button></div>` + (advancedOpen ? advanced : '');
     return `<div class="rl-comp rl-model">${head}${rows}</div>`;
@@ -1428,7 +1544,7 @@
     const list = () => pop.querySelector('.rl-stree');
     pop.innerHTML = (search ? `<label class="find">${I.search}<input placeholder="搜索"></label>` : '') + `<div class="rl-stree">${draw('')}</div>`;
     pop.hidden = false;
-    pop.style.minWidth = rect.width + 'px';
+    pop.style.minWidth = Math.min(rect.width, 320) + 'px';  // a whole-row button does not widen the list
     const below = innerHeight - rect.bottom - 8, height = Math.min(pop.scrollHeight, 340);
     pop.style.left = Math.min(rect.left, innerWidth - pop.offsetWidth - 8) + 'px';
     pop.style.top = (below >= height || below > rect.top ? rect.bottom + 4 : rect.top - height - 4) + 'px';
@@ -1892,6 +2008,7 @@
     if (ui && ui.viewers === 0) toast(`3D 视图没连上编辑器（编辑器没有收到任何查看器）：VS Code 内置浏览器常拦下另一个端口的连接，用 Chrome / Firefox 打开 ${location.origin}/ 即可`, true);
     else toast('3D 视图没有收到场景：刷新页面再试，或重启编辑器', true);
   })();
+  setMain(mainTab);  // the tab last used (the scene unless the training page was open)
   (async function poll() {
     for (;;) {
       try {
@@ -1901,6 +2018,7 @@
         const data = await api('ui/inspector' + (inspector.revision === null ? '' : `?revision=${inspector.revision}`));
         if (data.owner !== undefined) { if (!interacting) { inspector = data; renderInspector(); } } else inspector.revision = data.revision;
         if (renderInspector.pending) renderInspector();
+        if (mainTab === 'train') await loadTraining();
       } catch (error) { /* the editor restarts: keep what is shown */ }
       await sleep(document.hidden ? 1500 : 350);
     }

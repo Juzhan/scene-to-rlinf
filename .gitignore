@@ -27,6 +27,7 @@ events.out.tfevents.*
 !/projects/planner_executor/
 !/projects/piper_pick/
 !/projects/go2_chase/
+!/projects/go2_reach/
 !/projects/go2_piper_wholebody/
 !/projects/box_stack_diffsim/
 !/projects/act_lerobot/

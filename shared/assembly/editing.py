@@ -1170,6 +1170,161 @@ def _write_recipe_block(scene, keys, values, hint):
     os.replace(temporary, recipe)
 
 
+# The training recipe's settings the editor offers, each an existing key of train.yaml written in place. Steps and
+# counts are what sets the run's length and cost; the two learning rates and the exploration noise what it learns with.
+TRAINING_FIELDS = (
+    {'name': 'total_num_envs', 'path': ('env', 'train'), 'key': 'total_num_envs', 'label': '并行环境',
+     'integer': True, 'min': 1, 'max': 16384, 'step': 1},
+    {'name': 'max_steps_per_rollout_epoch', 'path': ('env', 'train'), 'key': 'max_steps_per_rollout_epoch',
+     'label': '每轮步数', 'integer': True, 'min': 1, 'max': 100000, 'step': 1},
+    {'name': 'max_episode_steps', 'path': ('env', 'train'), 'key': 'max_episode_steps', 'label': '每回合步数',
+     'integer': True, 'min': 1, 'max': 1000000, 'step': 1},
+    {'name': 'max_epochs', 'path': ('runner',), 'key': 'max_epochs', 'label': '训练轮数',
+     'integer': True, 'min': 1, 'max': 1000000, 'step': 1},
+    {'name': 'save_interval', 'path': ('runner',), 'key': 'save_interval', 'label': '存档间隔',
+     'integer': True, 'min': 1, 'max': 100000, 'step': 1},
+    {'name': 'keep_last_checkpoints', 'path': ('runner',), 'key': 'keep_last_checkpoints', 'label': '保留存档数',
+     'integer': True, 'min': 1, 'max': 100, 'step': 1},
+    {'name': 'update_epoch', 'path': ('algorithm',), 'key': 'update_epoch', 'label': '每批更新次数',
+     'integer': True, 'min': 1, 'max': 100, 'step': 1},
+    {'name': 'lr', 'path': ('actor', 'optim'), 'key': 'lr', 'label': '策略学习率',
+     'min': 0.0, 'max': 1.0, 'step': 0.0001},
+    {'name': 'value_lr', 'path': ('actor', 'optim'), 'key': 'value_lr', 'label': '价值学习率',
+     'min': 0.0, 'max': 1.0, 'step': 0.0001},
+    {'name': 'action_std', 'path': ('actor', 'model'), 'key': 'action_std', 'label': '动作噪声',
+     'min': 0.0, 'max': 10.0, 'step': 0.05},
+)
+RANDOMIZATION = ('env', 'train', 'init_params', 'randomization')  # what the domain-randomization table writes
+
+# Starting points for a run's length and cost: choosing one fills those fields (保存 writes them like any other edit).
+# They are not stored as a name -- train.yaml holds the numbers, so a project stays readable and editable by hand.
+TIERS = (
+    {'name': 'quick', 'label': '快速验证', 'hint': '几分钟跑一遍，看流程和奖励是否通',
+     'values': {'total_num_envs': 16, 'max_steps_per_rollout_epoch': 16, 'max_epochs': 20, 'save_interval': 10}},
+    # Standard and long follow projects/go2_locomotion (the official IsaacLab Go2 recipe): 1024 environments, 24 steps
+    # per rollout, 1500 epochs is 37 M samples; 400 epochs is a quarter of that, enough to see the task being learnt.
+    {'name': 'standard', 'label': '标准', 'hint': '参照已知可用的 Go2 配方：约一千万个决策',
+     'values': {'total_num_envs': 1024, 'max_steps_per_rollout_epoch': 24, 'max_epochs': 400, 'save_interval': 50}},
+    {'name': 'long', 'label': '长训练', 'hint': '和 IsaacLab 的 Go2 配方同样的训练量，约四千万个决策',
+     'values': {'total_num_envs': 1024, 'max_steps_per_rollout_epoch': 24, 'max_epochs': 1500, 'save_interval': 100}},
+)
+CUSTOM = {'name': 'custom', 'label': '自定义', 'hint': '下面的数值就是 train.yaml 现在的写法'}
+
+
+def tier_of(values):
+    """Which starting point the settings equal (``TIERS`` name), else ``'custom'``."""
+    for tier in TIERS:
+        if all(values.get(name) == value for name, value in tier['values'].items()):
+            return tier['name']
+    return 'custom'
+
+
+def _recipe(scene):
+    recipe = Path(scene).resolve().parent / 'train.yaml'
+    if not recipe.is_file():
+        raise ValueError(f'{Path(scene).resolve().parent}: add a train.yaml before setting the training recipe')
+    return recipe
+
+
+def training_recipe(scene):
+    """The training settings the editor shows: each field's value in train.yaml (None when it is absent) and what
+    ``init_params.randomization`` declares, as the editor's rows (``randomization.entries``)."""
+    from omegaconf import OmegaConf
+    from .randomization import entries
+    config = OmegaConf.load(_recipe(scene))
+    fields = []
+    for field in TRAINING_FIELDS:
+        value = OmegaConf.select(config, '.'.join((*field['path'], field['key'])), default=None)
+        fields.append({**field, 'value': None if value is None else
+                       (int(value) if field.get('integer') else float(value))})
+    spec = OmegaConf.select(config, '.'.join(RANDOMIZATION), default=None)
+    if spec is not None and not isinstance(spec, dict):
+        spec = OmegaConf.to_container(spec, resolve=True)
+    return {'fields': fields, 'randomization': entries(spec)}
+
+
+def write_training_recipe(scene, values):
+    """Write changed training settings (``{name: value}``) into train.yaml, one line each; nothing else moves."""
+    recipe = _recipe(scene)
+    known = {field['name']: field for field in TRAINING_FIELDS}
+    unknown = set(values) - set(known)
+    if unknown:
+        raise ValueError(f'未知的训练设置 {sorted(unknown)}')
+    for field in TRAINING_FIELDS:
+        if field['name'] not in values:
+            continue
+        value = values[field['name']]
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f'{field["label"]}须为数值，收到 {value!r}') from None
+        if field.get('integer'):
+            if number != int(number):
+                raise ValueError(f'{field["label"]}须为整数，收到 {value!r}')
+            number = int(number)
+        if not field['min'] <= number <= field['max']:
+            raise ValueError(f'{field["label"]}须在 {field["min"]:g}–{field["max"]:g} 之间，收到 {number:g}')
+        _write_recipe_block(recipe.parent / 'scene.yaml', field['path'], {field['key']: f'{number:g}'},
+                            f'train.yaml: add a {".".join(field["path"])} block before setting {field["label"]}')
+
+
+def _render_mapping(name, value, column):
+    """YAML text of ``name`` and a nested mapping, a range ``[low, high]`` kept on one line."""
+    pad = ' ' * column
+
+    def lines(key, item, indent):
+        spaces = ' ' * indent
+        if isinstance(item, dict):
+            return [f'{spaces}{key}:\n'] + [line for sub, sub_item in item.items() for line in lines(sub, sub_item, indent + 2)]
+        if isinstance(item, (list, tuple)) and len(item) == 2 and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) for x in item):
+            return [f'{spaces}{key}: [{item[0]:g}, {item[1]:g}]\n']
+        return [f'{spaces}{key}: {item!r}\n' if isinstance(item, str) else f'{spaces}{key}: {item}\n']
+    return [f'{pad}{name}:\n'] + [line for key, item in value.items() for line in lines(key, item, column + 2)]
+
+
+def write_randomization(scene, rows, force=None):
+    """Write the table's rows as ``env.train.init_params.randomization`` in train.yaml (the whole mapping, so removing
+    a row removes its property). ``force`` is the scene ``description`` to check against; without it the file's own
+    scene is read."""
+    from .randomization import spec_of, resolve
+    recipe = _recipe(scene)
+    spec = spec_of(rows)
+    remove = not spec
+    if force is None:
+        from .layout import load_world_spec
+        force = load_world_spec(scene)
+    resolve(spec or None, force)  # raises what the training run would raise, before anything is written
+    text = recipe.read_text()
+    node = YAML().load(text)
+    for key in RANDOMIZATION[:-1]:
+        node = node.get(key) if hasattr(node, 'get') else None
+        if not hasattr(node, 'lc'):
+            raise ValueError(f'{recipe}: add an env.train.init_params block (with backend) before domain randomization')
+    lines = text.splitlines(keepends=True)
+    name = RANDOMIZATION[-1]
+    if name in node:
+        row, column = node.lc.key(name)
+        end = row + 1
+        while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > column):
+            end += 1
+    else:
+        if remove:
+            return False
+        last = list(node)[-1]
+        row, column = node.lc.key(last)
+        end = row + 1
+        while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > column):
+            end += 1
+        row = end
+    replacement = [] if remove else _render_mapping(name, spec, column)
+    lines[row:end] = replacement
+    temporary = recipe.with_name(f'.{recipe.name}.save')
+    temporary.write_text(''.join(lines))
+    os.replace(temporary, recipe)
+    return True
+
+
 def write_simulation_settings(scene, values):
     """Write ``values`` (e.g. ``{'physics': 'ovphysx'}``) into train.yaml ``env.train.init_params``; evaluation
     follows training (``env.eval: ${env.train}``). Only those lines change: an existing key's value is
