@@ -3157,6 +3157,18 @@ class Editor:
         from shared.assembly.randomization import resolve, spec_of
         resolve(spec_of(rows) or None, load_world_spec(self.scene))
 
+    @staticmethod
+    def _training_number(field, raw):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f'{field["label"]}须为数值，收到 {raw!r}') from None
+        if field.get('integer'):
+            value = int(round(value))
+        if not field['min'] <= value <= field['max']:
+            raise ValueError(f'{field["label"]}须在 {field["min"]:g}–{field["max"]:g} 之间，收到 {value:g}')
+        return value
+
     @action
     def edit_training(self, request):
         """The 训练 page, one edit at a time; train.yaml is written on 保存.
@@ -3186,14 +3198,12 @@ class Editor:
             name, field = request.get('name'), fields.get(request.get('name'))
             if field is None:
                 raise ValueError(f'未知的训练设置 {name}')
-            try:
-                value = float(request.get('value'))
-            except (TypeError, ValueError):
-                raise ValueError(f'{field["label"]}须为数值，收到 {request.get("value")!r}') from None
-            if field.get('integer'):
-                value = int(round(value))
-            if not field['min'] <= value <= field['max']:
-                raise ValueError(f'{field["label"]}须在 {field["min"]:g}–{field["max"]:g} 之间，收到 {value:g}')
+            if field.get('boolean'):
+                value = request.get('value')
+                if not isinstance(value, bool):
+                    raise ValueError(f'{field["label"]}须为是或否，收到 {value!r}')
+            else:
+                value = self._training_number(field, request.get('value'))
             self.checkpoint(('training', name))
             saved = next(item['value'] for item in training_recipe(self.scene)['fields'] if item['name'] == name)
             if value == saved:
@@ -3249,6 +3259,55 @@ class Editor:
         self.pending['randomization'] = rows
         self.panel_revision += 1
         return self.training_state()
+
+    # ------------------------------------------------------------------ training jobs (tools/training_jobs.py)
+    def project_name(self):
+        """The project's folder name under projects/ (None for a draft not saved yet)."""
+        target = Path(self.target)
+        return target.parent.name if target.parent.parent == ROOT / 'projects' else None
+
+    def jobs_get(self, name, query):
+        from tools import training_jobs
+        if name == 'list':
+            project = query.get('project') or self.project_name()
+            return {'project': project, 'phases': [[key, training_jobs.PHASE_LABELS[key]] for key in training_jobs.PHASES],
+                    'jobs': [{key: job.get(key) for key in ('id', 'project', 'created', 'started', 'ended', 'status',
+                                                             'phase', 'error')} | {'progress': training_jobs._progress(job),
+                                'testing': any(test['status'] == 'running' for test in job.get('tests', {}).values())}
+                             for job in training_jobs.jobs(project)]}
+        if name == 'detail':
+            return training_jobs.detail(query.get('id', ''), group=query.get('group') or 'overview')
+        raise KeyError(f'未知的训练任务请求 {name}')
+
+    def jobs_post(self, name, request):
+        """``start`` this project's job (saved project only: a run trains what is on disk), ``stop`` job ``id``,
+        ``test`` one of its checkpoints (evaluate and record), open ``tensorboard`` on the project's runs."""
+        from tools import training_jobs
+        if name == 'start':
+            project = self.project_name()
+            if not project:
+                raise ValueError('新项目先保存，再训练')
+            with self.lock:
+                if self.unsaved():
+                    raise ValueError('有未保存的修改：训练用的是磁盘上的项目，先保存')
+            job = training_jobs.start(project)
+            self.report(f'{project}：开始训练（{job["id"]}）')
+            return job
+        if name == 'test':
+            job = training_jobs.test(request.get('id', ''), request.get('step'))
+            self.report(f'{job["project"]}：测试第 {request.get("step") or "最后"} 轮的存档')
+            return job
+        if name == 'tensorboard':
+            return training_jobs.tensorboard(request.get('id', ''), getattr(self, 'library_host', '127.0.0.1'))
+        if name == 'stop':
+            job = training_jobs.stop(request.get('id', ''))
+            self.report(f'{job["project"]}：训练已停止')
+            return job
+        raise KeyError(f'未知的训练任务操作 {name}')
+
+    def job_video(self, job_id, step=None):
+        from tools import training_jobs
+        return training_jobs.video(job_id, step).read_bytes()
 
     # ------------------------------------------------------------------ the task (task.py)
     def task_file(self):
@@ -6894,12 +6953,14 @@ class Editor:
         """The full-page SimReady browser (tools/simready_library.py) on the editor's host."""
         import types
         from tools.simready_library import Library
+        self.library_host = host
         try:
             self.library = Library(host, port, types.SimpleNamespace(
                 catalog=self.library_catalog, asset=self.library_asset, status=self.library_status, add=self.library_add,
                 shelf_get=self.shelf_get, shelf_post=self.shelf_post, shelf_picture=self.shelf_picture,
                 outliner_get=self.outliner_get, outliner_post=self.outliner_post, ui_get=self.ui_get, ui_post=self.ui_post,
                 ui_camera=self.ui_camera, import_file=self.import_file, import_finish=self.import_finish, import_needs=self.import_needs,
+                jobs_get=self.jobs_get, jobs_post=self.jobs_post, job_video=self.job_video,
                 origin_port=self.server.get_port()))
         except OSError as error:
             self.report(f'⚠️ SimReady 资产库未启动：{error}', error=True)

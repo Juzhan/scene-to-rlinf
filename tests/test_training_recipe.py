@@ -51,13 +51,18 @@ def test_the_recipe_reads_the_run_steps_and_its_rates(tmp_path):
     values = {field['name']: field['value'] for field in found['fields']}
     assert values == {'total_num_envs': 64, 'max_steps_per_rollout_epoch': 16, 'max_episode_steps': 400,
                       'max_epochs': 1500, 'save_interval': 50, 'keep_last_checkpoints': 1, 'update_epoch': 5,
-                      'lr': 0.001, 'value_lr': 0.001, 'action_std': 1.0}
+                      'lr': 0.001, 'value_lr': 0.001, 'action_std': 1.0, 'keep_old_weights': True}
     assert found['randomization'] == []
-    assert all(field['label'] and field['min'] <= field['value'] <= field['max'] for field in found['fields'])
+    assert all(field['label'] and (field.get('boolean') or field['min'] <= field['value'] <= field['max'])
+               for field in found['fields'])
     # Only the lines of the settings written change; a comment after a value stays.
     write_training_recipe(project(tmp_path), {'max_epochs': 20, 'lr': 0.0005})
     text = (tmp_path / 'train.yaml').read_text()
     assert 'max_epochs: 20  # long enough' in text and 'lr: 0.0005\n' in text and 'value_lr: 0.001' in text
+    # 保留中间权重 comes from the shared recipe until the project writes it
+    write_training_recipe(tmp_path / 'scene.yaml', {'keep_old_weights': False})
+    assert 'keep_old_weights: false' in (tmp_path / 'train.yaml').read_text()
+    assert not {f['name']: f['value'] for f in training_recipe(tmp_path / 'scene.yaml')['fields']}['keep_old_weights']
     assert set(text.splitlines()) ^ set(RECIPE.splitlines()) == {'  max_epochs: 1500  # long enough', '  max_epochs: 20  # long enough',
                                                                 '    lr: 0.001', '    lr: 0.0005'}
     with pytest.raises(ValueError, match='整数'):
@@ -66,7 +71,19 @@ def test_the_recipe_reads_the_run_steps_and_its_rates(tmp_path):
         write_training_recipe(project(tmp_path), {'total_num_envs': 0})
     with pytest.raises(ValueError, match='未知'):
         write_training_recipe(project(tmp_path), {'nope': 1})
-    assert len(TRAINING_FIELDS) == 10
+
+
+def test_a_setting_the_project_leaves_to_the_shared_recipe_is_shown_and_can_be_written(tmp_path):
+    scene = project(tmp_path)
+    (tmp_path / 'train.yaml').write_text(RECIPE.split('actor:')[0] + 'actor:\n  global_batch_size: 64\n')
+    rates = {field['name']: field for field in training_recipe(scene)['fields'] if field['name'] in ('lr', 'value_lr')}
+    assert all(field['inherited'] and field['value'] > 0 for field in rates.values())
+    write_training_recipe(scene, {'lr': 0.0005})
+    write_training_recipe(scene, {'value_lr': 0.0004})
+    found = {field['name']: field for field in training_recipe(scene)['fields']}
+    assert (found['lr']['value'], found['value_lr']['value']) == (0.0005, 0.0004)
+    assert not found['lr']['inherited'] and found['total_num_envs']['value'] == 64
+    assert 'global_batch_size: 64' in (tmp_path / 'train.yaml').read_text()
 
 
 def test_a_starting_point_is_the_numbers_it_sets(tmp_path):

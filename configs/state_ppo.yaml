@@ -23,6 +23,8 @@ runner:
   only_eval: false
   val_check_interval: -1
   save_interval: ${runner.max_epochs}
+  # with keep_last_checkpoints: an older checkpoint keeps its policy weights (to test it later), not the rest
+  keep_old_weights: true
   seq_length: 1
   max_prompt_length: 1
   resume_dir: null

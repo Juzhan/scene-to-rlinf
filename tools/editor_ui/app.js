@@ -22,6 +22,7 @@
   };
   const I = {
     caret: svg('<path d="M9 6l6 6-6 6"/>'),
+    expand: svg('<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>'),
     magnet: svg('<path d="M6 3v8a6 6 0 0 0 12 0V3h-4v8a2 2 0 0 1-4 0V3zM6 7h4M14 7h4"/>'),
     drop: svg('<path d="M12 3v11M7 9l5 5 5-5M4 20h16"/>'), open: svg('<path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/>'), left: svg('<path d="M15 6l-6 6 6 6"/>'), right: svg('<path d="M9 6l6 6-6 6"/>'),
     eye: svg('<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/>'),
@@ -1101,6 +1102,11 @@
     if (kind === 'size') { const size = [...d.shape.size]; size[+a] = value; d.shape.size = size;
       return final ? finish('ui/shape', {shape: d.shape.shape, size}) : sendLive('ui/shape', {shape: d.shape.shape, size}); }
     if (kind === 'joint') return final ? finish('ui/initial', {joint: a, value, commit: true}) : sendLive('ui/initial', {joint: a, value});
+    if (kind === 'smooth') {  // the curves' smoothing: redraws them, nothing is written
+      smoothing = Math.min(0.99, Math.max(0, Math.round(value * 100) / 100));
+      if (store) store.setItem('rl.smoothing', smoothing);
+      return drawCharts();
+    }
     if (!final) return;
     if (kind === 'period') return act('outliner/component', {role: a, field: kind, value});
     if (kind === 'hist') return act('outliner/history', {role: a, key: key.split(':').slice(2).join(':'), frames: Math.max(1, Math.round(value))});
@@ -1292,22 +1298,20 @@
   function editTraining(body) {
     return act('outliner/training', body).then(data => { if (data && data.fields) { training = data; renderTraining(); } return data; });
   }
-  function renderTraining() {
-    const box = $('rl-train');
-    if (mainTab !== 'train' || !training || !training.fields) return;
-    if (training.error) { box.innerHTML = `<div class="rl-page"><div class="rl-phead"><h3>训练</h3></div>
-      <section class="rl-tcard"><div class="rl-rnote">${esc(training.error)}</div></section></div>`; return; }
-    dropScope('rg');
+  function settingsHtml() {
+    if (training.error) return `<section class="rl-tcard"><div class="rl-rnote">${esc(training.error)}</div></section>`;
     const values = training.fields, find = name => values.find(field => field.name === name);
-    // A field: its number, stepped; the run's length and cost first, then what it learns with.
+    // A field: its label above its number; a section is one row of fields, all sections in one card so the columns line up.
     const field = name => {
       const f = find(name);
       if (!f) return '';
-      return `<div class="rl-tfield"><span class="rl-lbl">${esc(f.label)}</span>
+      if (f.boolean) return `<div class="rl-tcell"><span>${esc(f.label)}</span>
+        <div class="rl-tbool"><span class="rl-toggle${f.value ? ' on' : ''}" data-train-bool="${esc(f.name)}"></span></div></div>`;
+      return `<div class="rl-tcell"><span>${esc(f.label)}</span>
         ${f.value === null ? `<input data-train-json="${esc(f.name)}" placeholder="未设置">`
           : nf(`train:${f.name}`, f.value, {step: f.step, digits: f.integer ? 0 : 4})}</div>`;
     };
-    const card = (title, names) => `<section class="rl-tcard"><h4>${title}</h4>${names.map(field).join('')}</section>`;
+    const section = (title, names) => `<div class="rl-tsec"><h5>${title}</h5><div class="rl-tcells">${names.map(field).join('')}</div></div>`;
     const kinds = training.kinds || {};
     const fits = (kind, entity) => kind.category !== '机器人' || entity.robot;
     const entityOptions = (kind, row) => (training.entities || []).filter(e => fits(kinds[kind], e))
@@ -1315,7 +1319,7 @@
     let rows = (training.randomization || []).map((row, index) => {
       if (!kinds[row.kind])  // a property the fields do not cover (a per-body mass, a com): shown, edited in train.yaml
         return `<div class="rl-rrow raw"><span class="rl-rkind">${esc(row.label || row.kind)}</span>
-          <span class="rl-rent">${esc(row.entity)}</span><span class="rl-rnote">${esc(row.note || '')}</span></div>`;
+          <span class="rl-rent">${esc(row.entity)}</span><span></span><span class="rl-rnote">${esc(row.note || '')}</span></div>`;
       const args = kinds[row.kind].args.map(arg => {
         if (arg.kind === 'choice')
           return dd(arg.choices, row.args[arg.name], value => editTraining({op: 'choice', index, arg: arg.name, value}), {scope: 'rg'});
@@ -1337,20 +1341,337 @@
     // 档位: a starting point for the run's length and cost; it fills the numbers below (保存 writes them), and the
     // numbers themselves are what train.yaml holds -- change one and the tier reads 自定义.
     const tiers = training.tiers || [], tier = tiers.find(item => item.name === training.tier) || {};
-    const tierRow = `<section class="rl-tcard rl-tiercard"><h4>档位</h4>
-      <div class="rl-tier"><div class="rl-seg">${tiers.filter(item => item.name !== 'custom').map(item =>
-        `<button data-tier="${esc(item.name)}" class="${training.tier === item.name ? 'on' : ''}">${esc(item.label)}</button>`).join('')}</div>
-        <span class="rl-tiersaid">${esc(tier.hint || '')}</span>
-        ${training.tier === 'custom' ? '<span class="rl-tiercustom">自定义</span>' : ''}</div></section>`;
-    box.innerHTML = `<div class="rl-page">
-      <div class="rl-phead"><h3>训练</h3><span class="rl-psub">${esc(training.recipe || 'train.yaml')}</span>
-        <span class="grow"></span>${training.dirty ? '<span class="rl-pdirty">未保存</span>' : ''}</div>
-      ${tierRow}
-      <div class="rl-tgrid">${card('环境', ['total_num_envs', 'max_steps_per_rollout_epoch', 'max_episode_steps'])}
-        ${card('训练', ['max_epochs', 'save_interval', 'keep_last_checkpoints', 'update_epoch'])}
-        ${card('学习', ['lr', 'value_lr', 'action_std'])}</div>
-      <section class="rl-tcard rl-rand"><h4>域随机化</h4>${rows}</section>
-    </div>`;
+    const tierSeg = `<div class="rl-seg">${tiers.filter(item => item.name !== 'custom').map(item =>
+        `<button data-tier="${esc(item.name)}" class="${training.tier === item.name ? 'on' : ''}" title="${esc(item.hint || '')}">${esc(item.label)}</button>`).join('')}</div>`;
+    return `<section class="rl-tcard rl-tparams"><h4>参数${tierSeg}
+        ${training.tier === 'custom' ? '<span class="rl-tiercustom">自定义</span>' : `<span class="rl-psub">${esc(tier.hint || '')}</span>`}</h4>
+        ${section('环境', ['total_num_envs', 'max_steps_per_rollout_epoch', 'max_episode_steps'])}
+        ${section('训练', ['max_epochs', 'update_epoch', 'save_interval', 'keep_last_checkpoints', 'keep_old_weights'])}
+        ${section('学习', ['lr', 'value_lr', 'action_std'])}</section>
+      <section class="rl-tcard rl-rand"><h4>域随机化</h4>${rows}</section>`;
+  }
+  // ------------------------------------------------------------------ training runs (tools/training_jobs.py)
+  // The page: a rail on the left (the settings, then this project's runs, newest first) and what is chosen on the
+  // right. 开始训练 in the header saves, checks, trains, evaluates and records in the background (the run keeps going
+  // when the editor closes); a run shows its phases, progress, curves, result and video, and its log.
+  let jobs = null, jobView = (store && store.getItem('rl.jobView')) || 'settings', jobDetail = null;
+  let curveGroup = (store && store.getItem('rl.curveGroup')) || 'overview';
+  let smoothing = +((store && store.getItem('rl.smoothing')) || 0.6);
+  // What the open run's page looks at: the checkpoint chosen (null: the last) and the curves' step range (null: all).
+  let jobLook = {id: null, step: null, zoom: null, wide: new Set()};
+  let smoothStart = smoothing;  // the field's value when a run's page is drawn: it keeps its own afterwards, so the card is not redrawn
+  const JOB_STATUS = {queued: '排队中', running: '进行中', stopping: '停止中', done: '完成', failed: '失败', stopped: '已停止'};
+  const PHASE_STATUS = {pending: '未开始', running: '进行中', done: '完成', failed: '失败', skipped: '跳过', stopped: '已停止'};
+  const isLive = status => ['queued', 'running', 'stopping'].includes(status);
+  const testingOf = job => Object.values(job.tests || {}).find(test => ['running', 'stopping'].includes(test.status));
+  const busyJob = job => isLive(job.status) || !!testingOf(job);
+  const clockOf = seconds => { seconds = Math.max(0, Math.round(seconds || 0));
+    const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60), s = seconds % 60;
+    return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`; };
+  const whenOf = time => { const d = new Date(time * 1000);
+    return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  const durationOf = job => job.started ? clockOf((job.ended || Date.now() / 1000) - job.started) : '';
+  function showJob(view) {
+    jobView = view; if (store) store.setItem('rl.jobView', view);
+    jobDetail = null; renderTraining(); if (view !== 'settings') loadJob(true);
+  }
+  async function loadJobs() {
+    try { jobs = await api('jobs/list'); } catch (error) { jobs = {jobs: [], project: null}; }
+    if (jobView !== 'settings' && !jobs.jobs.some(job => job.id === jobView)) jobView = 'settings';
+  }
+  async function loadJob(force) {
+    if (jobView === 'settings') return;
+    const now = Date.now();
+    if (!force && jobDetail && jobDetail.id === jobView && (!busyJob(jobDetail) || now - (loadJob.at || 0) < 2500)) return;
+    loadJob.at = now;
+    try {
+      jobDetail = await api(`jobs/detail?id=${encodeURIComponent(jobView)}&group=${encodeURIComponent(curveGroup)}`);
+      renderTraining();
+    } catch (error) { /* gone */ }
+  }
+  async function startTraining() {
+    if (ui && ui.dirty) { const saved = await act('ui/save', {}); if (!saved) return; }
+    const job = await act('jobs/start', {});
+    if (job && job.id) { await loadJobs(); showJob(job.id); }
+  }
+  async function testStep(step) {
+    const job = await act('jobs/test', {id: jobView, step});
+    if (job && job.id) { await loadJobs(); loadJob(true); }
+  }
+  async function openBoard(id) {
+    const board = window.open('', '_blank');  // opened now, while the click still counts as the user's
+    const found = await act('jobs/tensorboard', {id});
+    if (!found || !found.port) { if (board) board.close(); return; }
+    const url = `${location.protocol}//${location.hostname}:${found.port}/?runFilter=${encodeURIComponent(found.run)}#timeseries`;
+    if (board) board.location.href = url; else window.open(url, '_blank');
+  }
+  // The curves (ECharts, vendor/echarts.min.js, loaded the first time they show): one chart per metric of the chosen
+  // group, all on one step axis -- hovering reads every chart at that step, the wheel zooms and dragging pans them
+  // together (the box icon zooms to a dragged range, ↺ shows all). The raw line is faint under the smoothed one
+  // (TensorBoard's debiased moving average); the run's checkpoints are dots on it (filled once tested, orange the one
+  // chosen); clicking a chart picks the checkpoint nearest that step for the result above.
+  const smooth = (ys, weight) => { let last = 0, n = 0;
+    return ys.map(y => { last = last * weight + (1 - weight) * y; n++; return weight ? last / (1 - weight ** n) : y; }); };
+  const num = v => Math.abs(v) < 1e-9 ? '0' : Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 1 ? v.toFixed(2) : Math.abs(v) >= 1e-3 || !v ? v.toPrecision(3) : v.toExponential(2);
+  let echartsReady = null;
+  const loadECharts = () => echartsReady || (echartsReady = new Promise((resolve, reject) => {
+    if (window.echarts) return resolve(window.echarts);
+    const script = document.createElement('script');
+    script.src = API + 'ui/vendor/echarts.min.js';
+    script.onload = () => resolve(window.echarts); script.onerror = () => { echartsReady = null; reject(new Error('echarts')); };
+    document.head.appendChild(script);
+  }));
+  const charts = new Map();  // tag -> {box, chart}
+  const CHART_GROUP = 'rl-curves';
+  function chartOption(curve, job) {
+    const css = getComputedStyle(document.documentElement);
+    const accent = css.getPropertyValue('--rl-accent').trim() || '#2e6edc', mute = '#8a919c', line = '#e6e8eb';
+    const points = curve.points || [], xs = points.map(p => p[0]), raw = points.map(p => p[1]), ys = smooth(raw, smoothing);
+    const at = step => { let i = 0; while (i < xs.length - 1 && Math.abs(xs[i + 1] - step) <= Math.abs(xs[i] - step)) i++; return i; };
+    const tests = job.tests || {}, chosen = chosenStep(job), steps = (job.checkpoints || []).map(item => item.step);
+    const all = xs.concat(steps), x0 = all.length ? Math.min(...all) : 0, x1 = all.length ? Math.max(...all) : 1;
+    const zoom = jobLook.zoom || [x0, x1];
+    return {
+      animation: false, textStyle: {fontFamily: 'inherit'},
+      grid: {left: 46, right: 12, top: 10, bottom: 24},
+      xAxis: {type: 'value', min: x0, max: x1, axisLine: {lineStyle: {color: line}}, axisTick: {show: false},
+              axisLabel: {color: mute, fontSize: 10, hideOverlap: true}, splitLine: {show: false}},
+      yAxis: {type: 'value', scale: true, splitNumber: 3, axisLabel: {color: mute, fontSize: 10, formatter: v => Math.abs(v) >= 1e4 || (v && Math.abs(v) < 1e-3) ? v.toExponential(1) : String(+v.toPrecision(3))},
+              splitLine: {lineStyle: {color: line}}},
+      tooltip: {trigger: 'axis', axisPointer: {type: 'line', lineStyle: {color: mute, type: 'dashed'}},
+                backgroundColor: 'rgba(255,255,255,.96)', borderColor: line, textStyle: {fontSize: 12, color: '#1d2127'},
+                formatter: items => {
+                  const smoothed = items.find(item => item.seriesId === 's'), original = items.find(item => item.seriesId === 'r');
+                  const step = (smoothed || items[0]).value[0], saved = steps.includes(step);
+                  return `第 ${step} 轮${saved ? ' · 存档' : ''}<br><b>${num(smoothed ? smoothed.value[1] : items[0].value[1])}</b>` +
+                    (original && smoothing ? ` <span style="color:${mute}">原始 ${num(original.value[1])}</span>` : '');
+                }},
+      toolbox: {right: 6, top: 0, itemSize: 12, showTitle: false, iconStyle: {borderColor: mute},
+                feature: {dataZoom: {yAxisIndex: 'none', icon: {back: 'none'},
+                  brushStyle: {color: 'rgba(46, 110, 220, .16)', borderColor: accent, borderWidth: 1}}}},
+      dataZoom: [{type: 'inside', xAxisIndex: 0, filterMode: 'none', startValue: zoom[0], endValue: zoom[1]}],
+      series: [
+        {id: 'r', type: 'line', data: points, showSymbol: false, silent: true, lineStyle: {width: 1, color: accent, opacity: smoothing ? .22 : 0}},
+        {id: 's', type: 'line', data: xs.map((x, i) => [x, ys[i]]), showSymbol: false, lineStyle: {width: 1.8, color: accent},
+         itemStyle: {color: accent},
+         markLine: chosen === null ? {data: []} : {symbol: 'none', silent: true, label: {show: false},
+           lineStyle: {color: '#e8590c', type: 'solid', width: 1, opacity: .6}, data: [{xAxis: chosen}]}},
+        {id: 'c', type: 'scatter', z: 5, symbolSize: step => 8, cursor: 'pointer',
+         data: xs.length ? steps.map(step => {
+           const done = tests[step] && tests[step].evaluation, on = step === chosen;
+           return {value: [step, ys[at(step)]], itemStyle: {color: on ? '#e8590c' : done ? accent : '#fff',
+                   borderColor: on ? '#e8590c' : accent, borderWidth: 1.5}, symbolSize: on ? 10 : 8};
+         }) : []},
+      ],
+    };
+  }
+  function curvesHead(found) {
+    const tabs = (found.groups || []).map(([key, label, count]) =>
+      `<button data-curve-group="${esc(key)}" class="${found.group === key ? 'on' : ''}">${esc(label)}<small>${count}</small></button>`).join('');
+    return `<div class="rl-seg">${tabs}</div>`;
+  }
+  const zoomChip = () => jobLook.zoom
+    ? `<button class="rl-btn rl-zoomchip" data-zoom-reset title="显示全部（或双击曲线）">第 ${Math.round(jobLook.zoom[0])}–${Math.round(jobLook.zoom[1])} 轮<span>${I.x}</span></button>` : '';
+  function drawHead() {
+    const head = document.querySelector('#rl-train [data-curvehead]'), chip = document.querySelector('#rl-train [data-curvezoom]');
+    const html = curvesHead((jobDetail && jobDetail.curves) || {}), zoom = zoomChip();
+    if (head && head.dataset.html !== html) { head.innerHTML = html; head.dataset.html = html; }
+    if (chip && chip.dataset.html !== zoom) { chip.innerHTML = zoom; chip.dataset.html = zoom; }
+  }
+  async function drawCharts() {
+    const box = document.querySelector('#rl-train [data-chartbox]'), head = document.querySelector('#rl-train [data-curvehead]');
+    if (!box || !jobDetail) return;
+    const found = jobDetail.curves || {}, items = found.items || [];
+    drawHead();
+    let echarts;
+    try { echarts = await loadECharts(); } catch (error) { box.innerHTML = '<div class="rl-rnote">图表库没有加载</div>'; return; }
+    if (!items.length) {
+      for (const [tag, entry] of charts) { entry.chart.dispose(); charts.delete(tag); }
+      box.innerHTML = '<div class="rl-rnote">还没有记录</div>'; return;
+    }
+    box.querySelector(':scope > .rl-rnote')?.remove();
+    const wanted = new Set(items.map(curve => curve.tag));
+    for (const [tag, entry] of charts)
+      if (!wanted.has(tag) || !entry.box.isConnected || entry.box.parentNode !== box) { entry.chart.dispose(); entry.box.remove(); charts.delete(tag); }
+    items.forEach(curve => {
+      let entry = charts.get(curve.tag);
+      if (!entry) {
+        const el = document.createElement('div');
+        el.className = 'rl-chart' + (jobLook.wide.has(curve.tag) ? ' wide' : ''); el.dataset.tag = curve.tag;
+        el.innerHTML = `<div class="hd"><span title="${esc(curve.tag)}">${esc(curve.label)}</span><b></b>
+          <button class="rl-icon sm" data-chart-wide="${esc(curve.tag)}" title="放大 / 还原">${I.expand}</button></div><div class="rl-ec"></div>`;
+        const chart = echarts.init(el.querySelector('.rl-ec'), null, {renderer: 'canvas'});
+        chart.group = CHART_GROUP;
+        chart.on('click', {seriesId: 'c'}, params => { jobLook.step = params.value[0]; renderTraining(); });
+        chart.getZr().on('click', event => {
+          if (event.target) return;  // a dot: handled above
+          const [step] = chart.convertFromPixel({xAxisIndex: 0, yAxisIndex: 0}, [event.offsetX, event.offsetY]);
+          const points = (jobDetail && jobDetail.checkpoints) || [];
+          if (!points.length || !isFinite(step)) return;
+          jobLook.step = points.reduce((best, item) => Math.abs(item.step - step) < Math.abs(best - step) ? item.step : best, points[0].step);
+          renderTraining();
+        });
+        chart.getZr().on('dblclick', () => { if (jobLook.zoom) resetZoom(); });
+        chart.on('datazoom', event => {
+          // a box drawn with the toolbox: one range, then the plain wheel / drag again
+          if ((event.batch || [event]).some(item => String(item.dataZoomId || '').includes('toolbox')))
+            setTimeout(() => chart.dispatchAction({type: 'takeGlobalCursor', key: 'dataZoomSelect', dataZoomSelectActive: false}));
+          // the range shown, whichever zoom (wheel, drag or a drawn box) set it
+          const [start, end] = chart.getModel().getComponent('xAxis', 0).axis.scale.getExtent(), option = chart.getOption().xAxis[0];
+          const whole = start <= option.min + 1e-9 && end >= option.max - 1e-9;
+          const next = whole ? null : [start, end];
+          if (JSON.stringify(next) === JSON.stringify(jobLook.zoom)) return;
+          jobLook.zoom = next;
+          drawHead();
+        });
+        entry = {box: el, chart};
+        charts.set(curve.tag, entry);
+      }
+      box.appendChild(entry.box);  // keeps the group's order
+      const ys = smooth((curve.points || []).map(p => p[1]), smoothing);
+      entry.box.querySelector('.hd b').textContent = ys.length ? num(ys[ys.length - 1]) : '';
+      // only when what it shows changed: the page refreshes every 2 s, and setting the options again would end a
+      // box being drawn or a zoom mode the user turned on
+      const key = JSON.stringify([curve.points, smoothing, chosenStep(jobDetail), jobDetail.checkpoints,
+                                  Object.keys(jobDetail.tests || {}).filter(step => jobDetail.tests[step].evaluation)]);
+      if (entry.key !== key) {
+        const option = chartOption(curve, jobDetail);
+        if (entry.key) { delete option.dataZoom; delete option.toolbox; }  // keep the zoom it has and its tools' state
+        entry.chart.setOption(option, {replaceMerge: ['series']});
+        entry.key = key;
+      }
+    });
+    echarts.connect(CHART_GROUP);
+    if (!box.dataset.observed) {
+      box.dataset.observed = '1';
+      new ResizeObserver(() => { for (const entry of charts.values()) entry.chart.resize(); }).observe(box);
+    }
+  }
+  function resetZoom() {
+    jobLook.zoom = null;
+    for (const entry of charts.values()) {
+      const zooms = entry.chart.getOption().dataZoom || [];
+      zooms.forEach((zoom, index) => entry.chart.dispatchAction({type: 'dataZoom', dataZoomIndex: index, start: 0, end: 100}));
+    }
+    drawCharts();
+  }
+  // The checkpoint the result shows: the one chosen, else the last.
+  function chosenStep(job) {
+    const points = job.checkpoints || [];
+    if (jobLook.step !== null && points.some(item => item.step === jobLook.step)) return jobLook.step;
+    return points.length ? points[points.length - 1].step : null;
+  }
+  const sizeOf = bytes => bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : bytes >= 1 << 20 ? `${(bytes / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  function resultHtml(job) {
+    const points = job.checkpoints || [], step = chosenStep(job), testing = testingOf(job);
+    const test = step !== null ? (job.tests || {})[step] : null;
+    const e = test ? test.evaluation : (points.length ? null : job.evaluation);
+    const video = test ? test.video && `step=${step}&v=${test.ended || ''}` : (!points.length && job.video ? 'v=' : '');
+    if (!points.length && !e && !video) return '';
+    const [x0, x1] = points.length > 1 ? [points[0].step, points[points.length - 1].step] : [0, 1];
+    const track = points.length ? `<div class="rl-ckpts" title="存下的权重：点一个看它的测试">${points.map(item => {
+        const left = points.length > 1 ? 100 * (item.step - x0) / (x1 - x0) : 100;
+        const done = (job.tests || {})[item.step] && job.tests[item.step].evaluation;
+        return `<button data-ckpt="${item.step}" class="${done ? 'done' : ''}${item.step === step ? ' on' : ''}" style="left:${left}%" title="第 ${item.step} 轮${item.full ? ' · 完整存档' : ''}"></button>`;
+      }).join('')}</div>` : '';
+    const here = points.find(item => item.step === step);
+    const total = points.reduce((sum, item) => sum + item.size, 0);
+    const running = testing && testing.step === step;
+    const action = !here || busyJob(job) ? ''
+      : `<button class="rl-btn" data-test-step="${step}">${test ? '重新测试' : '测试'}</button>`;
+    const head = `<h4>结果${here ? `<span class="rl-psub">第 ${step} 轮${here.full ? '' : ' · 仅权重'}</span>` : ''}
+      ${track}<span class="rl-psub" title="这次运行存下的权重">${points.length ? `${points.length} 个存档 · ${sizeOf(total)}` : ''}</span>${action}</h4>`;
+    let body;
+    if (e || video) {
+      const big = [['成功率', e && e.success_once, v => `${(100 * v).toFixed(1)}%`], ['失败率', e && e.fail_once, v => `${(100 * v).toFixed(1)}%`],
+        ['平均回合步数', e && e.episode_len, v => v.toFixed(0)], ['回合数', e && e.num_trajectories, v => v.toFixed(0)]]
+        .filter(([, v]) => v !== undefined && v !== null)
+        .map(([label, v, f]) => `<div class="rl-stat"><b>${f(v)}</b><span>${label}</span></div>`).join('');
+      const extra = e ? Object.entries(e).filter(([k]) => k.startsWith('task/'))
+        .map(([k, v]) => `<div class="rl-kv"><span>${esc(k.slice(5))}</span><b>${(+v).toPrecision(3)}</b></div>`).join('') : '';
+      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${extra ? `<div class="rl-kvs">${extra}</div>` : ''}</div>
+        ${video ? `<video class="rl-video" controls loop muted autoplay preload="metadata" src="${API}api/jobs/video?id=${encodeURIComponent(job.id)}&${video}"></video>` : '<div class="rl-video none">没有录像</div>'}</div>`;
+    } else if (running) {
+      body = `<div class="rl-rempty">${esc(PHASE_STATUS_TEST[testing.phase] || '准备')}中…</div>`;
+    } else {
+      body = `<div class="rl-rempty">${test && test.error ? esc(test.error) : '还没有测试'}</div>`;
+    }
+    return `<section class="rl-tcard rl-result">${head}${body}</section>`;
+  }
+  const PHASE_STATUS_TEST = {evaluate: '评估', record: '录像'};
+  function jobHtml(job) {
+    const phases = (jobs && jobs.phases) || [], running = isLive(job.status);
+    const steps = phases.filter(([key]) => job.phases[key]).map(([key, label]) => {
+      const phase = job.phases[key], took = phase.started ? clockOf((phase.ended || Date.now() / 1000) - phase.started) : '';
+      return `<div class="rl-step ${phase.status}"><i></i><b>${label}</b><span>${PHASE_STATUS[phase.status] || phase.status}${took ? ' · ' + took : ''}</span></div>`;
+    }).join('<span class="rl-stepline"></span>');
+    const progress = job.progress && job.phases.train && job.phases.train.status === 'running'
+      ? `<div class="rl-jprog"><div class="rl-bar"><i style="width:${Math.round(100 * job.progress.step / job.progress.total)}%"></i></div>
+          <span>第 ${job.progress.step} / ${job.progress.total} 轮</span></div>` : '';
+    const head = `<div class="rl-jhead"><h3>运行 ${whenOf(job.created)}</h3>
+      <span class="rl-badge ${job.status}">${JOB_STATUS[job.status] || job.status}</span><span class="rl-psub">${durationOf(job)}</span>
+      <span class="grow"></span>
+      ${busyJob(job) ? `<button class="rl-btn danger" data-job-stop="${esc(job.id)}">停止</button>` : ''}</div>
+      <div class="rl-steps">${steps}</div>${progress}
+      ${job.error ? `<div class="rl-jerror">${esc(job.error)}</div>` : ''}`;
+    const result = resultHtml(job);
+    const found = job.curves || {};
+    const curves = (found.groups || []).length ? `<section class="rl-tcard rl-curves"><h4>曲线<span class="rl-curvehead" data-curvehead></span>
+        <span class="rl-cright"><span data-curvezoom></span><span class="rl-clbl">平滑</span>${nf('smooth', smoothStart, {step: 0.05, digits: 2})}
+        <button class="rl-btn" data-job-board title="这个项目的全部运行，可对比">TensorBoard</button></span></h4>
+      <div class="rl-charts" data-chartbox></div></section>` : '';
+    const phaseLabel = job.log_label || (phases.find(([key]) => key === job.log_phase) || [])[1] || '';
+    const log = `<section class="rl-tcard rl-logcard"><h4>日志<span class="rl-psub">${esc(phaseLabel)}</span>
+      ${job.commands && job.commands[job.log_phase] ? `<span class="grow"></span><button class="rl-link" data-copy="${esc(job.commands[job.log_phase])}">复制命令</button>` : ''}</h4>
+      <pre class="rl-log">${esc(job.log || '')}</pre></section>`;
+    return {head, result, curves, log};
+  }
+  function patch(box, key, html) {  // only what changed: a playing video or a scrolled log stays as it is
+    let node = box.querySelector(`[data-part="${key}"]`);
+    if (!node) { node = document.createElement('div'); node.dataset.part = key; box.appendChild(node); }
+    if (node.dataset.html !== html) {
+      const log = node.querySelector('.rl-log'), atEnd = !log || log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+      node.innerHTML = html; node.dataset.html = html;
+      const fresh = node.querySelector('.rl-log'); if (fresh && atEnd) fresh.scrollTop = fresh.scrollHeight;
+    }
+  }
+  function renderTraining() {
+    const box = $('rl-train');
+    if (mainTab !== 'train' || !training || !training.fields) return;
+    if (interacting || !$('rl-pop').hidden || (box.contains(document.activeElement) && document.activeElement.matches('input, textarea'))) {
+      renderTraining.pending = true; return;
+    }
+    renderTraining.pending = false;
+    const list = (jobs && jobs.jobs) || [], active = list.find(job => isLive(job.status));
+    if (!box.querySelector('.rl-tlay')) box.innerHTML = `<div class="rl-tlay"><div class="rl-thead"></div><nav class="rl-trail"></nav><div class="rl-tmain"></div></div>`;
+    const dirty = (ui && ui.dirty) || training.dirty;
+    const start = active
+      ? `<button class="rl-btn primary" data-job-view="${esc(active.id)}" title="这个项目正在训练">训练中…</button>`
+      : `<button class="rl-btn primary" data-job-start ${jobs && jobs.project ? '' : 'disabled title="新项目先保存"'}>${I.play}<span>${dirty ? '保存并开始训练' : '开始训练'}</span></button>`;
+    patch(box.querySelector('.rl-thead'), 'h', `<h3>训练</h3><span class="rl-psub">${esc(training.recipe || 'train.yaml')}</span>
+      <span class="grow"></span>${dirty ? '<span class="rl-pdirty">未保存</span>' : ''}${start}`);
+    const rail = `<button class="rl-titem${jobView === 'settings' ? ' on' : ''}" data-job-view="settings">${I.network}<span>训练设置</span></button>
+      <div class="rl-tgroup">运行记录</div>` + (list.length ? list.map(job => {
+        const progress = job.progress && job.phase === 'train' ? ` · ${job.progress.step}/${job.progress.total}` : '';
+        const phase = isLive(job.status) && job.phase ? (jobs.phases.find(([key]) => key === job.phase) || [])[1]
+          : job.testing ? '测试中' : JOB_STATUS[job.status];
+        return `<button class="rl-titem run${jobView === job.id ? ' on' : ''}" data-job-view="${esc(job.id)}">
+          <i class="rl-dot ${job.testing ? 'running' : job.status}"></i><span>${whenOf(job.created)}</span><em>${esc(phase || '')}${progress}</em></button>`;
+      }).join('') : '<div class="rl-tnone">还没有运行</div>');
+    patch(box.querySelector('.rl-trail'), 'r', rail);
+    const main = box.querySelector('.rl-tmain');
+    if (jobView === 'settings') {
+      if (main.dataset.view !== 'settings') { main.innerHTML = ''; main.dataset.view = 'settings'; }
+      dropScope('rg');
+      patch(main, 's', settingsHtml());
+      return;
+    }
+    if (main.dataset.view !== jobView) { main.innerHTML = ''; main.dataset.view = jobView; }
+    if (jobLook.id !== jobView) { jobLook = {id: jobView, step: null, zoom: null, wide: jobLook.wide}; smoothStart = smoothing; }
+    if (!jobDetail || jobDetail.id !== jobView) { patch(main, 'head', '<div class="rl-rnote">读取中…</div>'); return; }
+    const parts = jobHtml(jobDetail);
+    for (const key of ['head', 'result', 'curves', 'log']) patch(main, key, parts[key]);
+    drawCharts();
   }
   // A setting train.yaml does not have yet: typed once, then it is a number field like the others.
   $('rl-train').addEventListener('change', event => {
@@ -1358,12 +1679,37 @@
     if (input) editTraining({op: 'set', name: input.dataset.trainJson, value: input.value});
   });
   $('rl-train').addEventListener('click', event => {
+    const toggle = event.target.closest('[data-train-bool]');
+    if (toggle) return editTraining({op: 'set', name: toggle.dataset.trainBool, value: !toggle.classList.contains('on')});
     const button = event.target.closest('#rl-train button');
     if (!button) return;
     const remove = button.dataset.randRemove;
     if (remove !== undefined) return editTraining({op: 'remove', index: +remove});
     if (button.dataset.tier) return editTraining({op: 'tier', name: button.dataset.tier});
+    if (button.dataset.jobView) return showJob(button.dataset.jobView);
+    if (button.dataset.jobStart !== undefined) return startTraining();
+    if (button.dataset.jobStop) return confirmStop(button.dataset.jobStop);
+    if (button.dataset.testStep) return testStep(+button.dataset.testStep);
+    if (button.dataset.ckpt) { jobLook.step = +button.dataset.ckpt; return renderTraining(); }
+    if (button.dataset.zoomReset !== undefined) return resetZoom();
+    if (button.dataset.chartWide) {
+      const tag = button.dataset.chartWide, entry = charts.get(tag);
+      if (jobLook.wide.has(tag)) jobLook.wide.delete(tag); else jobLook.wide.add(tag);
+      if (entry) { entry.box.classList.toggle('wide', jobLook.wide.has(tag)); entry.chart.resize(); }
+      return;
+    }
+    if (button.dataset.jobBoard !== undefined) return openBoard(jobView);
+    if (button.dataset.curveGroup) {
+      curveGroup = button.dataset.curveGroup; if (store) store.setItem('rl.curveGroup', curveGroup);
+      jobLook.zoom = null;
+      return loadJob(true);
+    }
+    if (button.dataset.copy) { navigator.clipboard?.writeText(button.dataset.copy).then(() => toast('已复制命令'), () => toast(button.dataset.copy)); }
   });
+  function confirmStop(id) {
+    dialog('停止训练', '<p>停止后这次运行不会继续，已经存下的检查点保留。</p>', [
+      ['取消', '', closeDialog], ['停止', 'danger', async () => { closeDialog(); await act('jobs/stop', {id}); await loadJobs(); loadJob(true); }]]);
+  }
   $('rl-mains').addEventListener('click', event => {
     const button = event.target.closest('[data-main]');
     if (button) setMain(button.dataset.main);
@@ -2018,7 +2364,11 @@
         const data = await api('ui/inspector' + (inspector.revision === null ? '' : `?revision=${inspector.revision}`));
         if (data.owner !== undefined) { if (!interacting) { inspector = data; renderInspector(); } } else inspector.revision = data.revision;
         if (renderInspector.pending) renderInspector();
-        if (mainTab === 'train') await loadTraining();
+        if (mainTab === 'train') {
+          await loadTraining();
+          if (!loadJobs.at || Date.now() - loadJobs.at > 2000) { loadJobs.at = Date.now(); await loadJobs(); await loadJob(); renderTraining(); }
+          else if (renderTraining.pending) renderTraining();
+        }
       } catch (error) { /* the editor restarts: keep what is shown */ }
       await sleep(document.hidden ? 1500 : 350);
     }

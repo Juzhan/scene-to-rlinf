@@ -31,6 +31,9 @@ and the editor app that replaces viser's panels (tools/editor_ui/):
   GET  /api/ui/state | inspector   top bar; the selection's properties (Editor.ui_get)
   POST /api/ui/<action>            save, undo, pose, physics, initial, ... (Editor.ui_post)
   GET  /api/ui/camera.jpg          the selected camera's view, rendered once edits settle
+  GET  /api/jobs/list?project=      training jobs (tools/training_jobs.py); /api/jobs/detail?id=&group=, /api/jobs/video?id=&step=
+  POST /api/jobs/start, /api/jobs/stop   start this project's training job (saved first), stop one;
+       /api/jobs/test, /api/jobs/tensorboard   evaluate and record one checkpoint of a run, TensorBoard on the project's runs
   POST /api/import/file?batch=&path=   one file of an import (raw body; a folder is uploaded file by file)
   POST /api/import/needs {batch, main, xacro, files}   which files of a chosen folder the import uses
   POST /api/import/finish {batch, kind, name, fixed}   convert and add it (shared.asset_import)
@@ -71,7 +74,9 @@ def viewer_page(viser_port):
               f"location.hostname + ':{int(viser_port)}';</script>"
               # The editor app with the page (served here too), so viser's own panels never show while it loads;
               # the loader viser's GUI injects later finds it already there.
-              "<link rel='stylesheet' href='/ui/app.css'><script id='rl-app-js' src='/ui/app.js' data-api='/' defer></script>")
+              # the files' times in the URLs: a browser never keeps running an old copy after an update
+              f"<link rel='stylesheet' href='/ui/app.css?v={int((APP / 'app.css').stat().st_mtime)}'>"
+              f"<script id='rl-app-js' src='/ui/app.js?v={int((APP / 'app.js').stat().st_mtime)}' data-api='/' defer></script>")
     return VIEWER.read_text().replace('<head>', '<head>' + script, 1).encode()
 SIZES = (320, 768)
 _fetching = threading.BoundedSemaphore(6)  # previews not yet cached hit Hugging Face at most 6 at a time
@@ -159,6 +164,10 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.editor.shelf_get(url.path[11:], query))
             if url.path.startswith('/api/outliner/'):
                 return self._send(200, self.editor.outliner_get(url.path[14:], query))
+            if url.path == '/api/jobs/video':  # a training job's recorded video
+                return self._send(200, self.editor.job_video(query.get('id', ''), query.get('step')), 'video/mp4', cache='max-age=3600')
+            if url.path.startswith('/api/jobs/'):
+                return self._send(200, self.editor.jobs_get(url.path[10:], query))
             if url.path == '/api/ui/camera.jpg':
                 frame = self.editor.ui_camera()
                 return self._send(200, frame, 'image/jpeg') if frame else self._send(204, b'', 'image/jpeg')
@@ -168,6 +177,8 @@ class _Handler(BaseHTTPRequestHandler):
                 name = url.path[4:]
                 if name in APP_FILES:
                     return self._send(200, (APP / name).read_bytes(), APP_FILES[name], cache='no-cache')
+                if name == 'vendor/echarts.min.js':  # the training page's charts (Apache-2.0, vendor/ECHARTS_LICENSE)
+                    return self._send(200, (APP / name).read_bytes(), APP_FILES['app.js'], cache='max-age=86400')
                 if name == 'shelf.html':
                     page = Path(__file__).with_name('asset_shelf.html').read_text()
                     page = page.replace('__LIBRARY_PORT__', str(self.server.server_address[1]))
@@ -225,6 +236,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.editor.outliner_post(url.path[14:], request))
             if url.path.startswith('/api/ui/'):
                 return self._send(200, self.editor.ui_post(url.path[8:], request))
+            if url.path.startswith('/api/jobs/'):
+                return self._send(200, self.editor.jobs_post(url.path[10:], request))
         except (KeyError, ValueError) as error:
             return self._send(400, {'error': str(error)})
         except Exception as error:  # noqa: BLE001 - reported to the page

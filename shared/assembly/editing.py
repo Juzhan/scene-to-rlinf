@@ -1185,6 +1185,8 @@ TRAINING_FIELDS = (
      'integer': True, 'min': 1, 'max': 100000, 'step': 1},
     {'name': 'keep_last_checkpoints', 'path': ('runner',), 'key': 'keep_last_checkpoints', 'label': '保留存档数',
      'integer': True, 'min': 1, 'max': 100, 'step': 1},
+    {'name': 'keep_old_weights', 'path': ('runner',), 'key': 'keep_old_weights', 'label': '保留中间权重',
+     'boolean': True},
     {'name': 'update_epoch', 'path': ('algorithm',), 'key': 'update_epoch', 'label': '每批更新次数',
      'integer': True, 'min': 1, 'max': 100, 'step': 1},
     {'name': 'lr', 'path': ('actor', 'optim'), 'key': 'lr', 'label': '策略学习率',
@@ -1232,15 +1234,49 @@ def training_recipe(scene):
     from omegaconf import OmegaConf
     from .randomization import entries
     config = OmegaConf.load(_recipe(scene))
+    # A setting the project does not write comes from the shared PPO recipe the project's defaults list names.
+    shared = OmegaConf.load(Path(__file__).resolve().parents[2] / 'configs' / 'state_ppo.yaml')
     fields = []
     for field in TRAINING_FIELDS:
-        value = OmegaConf.select(config, '.'.join((*field['path'], field['key'])), default=None)
-        fields.append({**field, 'value': None if value is None else
-                       (int(value) if field.get('integer') else float(value))})
+        key = '.'.join((*field['path'], field['key']))
+        value = OmegaConf.select(config, key, default=None)
+        inherited = value is None
+        if inherited:
+            value = OmegaConf.select(shared, key, default=None)
+        fields.append({**field, 'inherited': inherited, 'value': None if value is None else bool(value)
+                       if field.get('boolean') else (int(value) if field.get('integer') else float(value))})
     spec = OmegaConf.select(config, '.'.join(RANDOMIZATION), default=None)
     if spec is not None and not isinstance(spec, dict):
         spec = OmegaConf.to_container(spec, resolve=True)
     return {'fields': fields, 'randomization': entries(spec)}
+
+
+def _add_block(recipe, keys, name, value):
+    """When train.yaml has no ``keys`` block (``actor.optim``), add it with ``name: value`` as the last lines of the
+    deepest block that exists; the rest of the file is not touched. False when the block is there already."""
+    node, depth = YAML().load(recipe.read_text()), 0
+    for key in keys:
+        child = node.get(key) if hasattr(node, 'get') else None
+        if not hasattr(child, 'lc'):
+            break
+        node, depth = child, depth + 1
+    if depth == len(keys):
+        return False
+    lines = recipe.read_text().splitlines(keepends=True)
+    if lines and not lines[-1].endswith('\n'):
+        lines[-1] += '\n'
+    if depth == 0:
+        row, column = len(lines), 0
+    else:
+        top, column = node.lc.key(list(node)[-1])
+        row = top + 1
+        while row < len(lines) and (not lines[row].strip() or len(lines[row]) - len(lines[row].lstrip()) > column):
+            row += 1
+    added = [' ' * (column + 2 * index) + f'{key}:\n' for index, key in enumerate(keys[depth:])]
+    added.append(' ' * (column + 2 * (len(keys) - depth)) + f'{name}: {value}\n')
+    lines[row:row] = added
+    recipe.write_text(''.join(lines))
+    return True
 
 
 def write_training_recipe(scene, values):
@@ -1254,6 +1290,14 @@ def write_training_recipe(scene, values):
         if field['name'] not in values:
             continue
         value = values[field['name']]
+        if field.get('boolean'):
+            if not isinstance(value, bool):
+                raise ValueError(f'{field["label"]}须为是或否，收到 {value!r}')
+            text = 'true' if value else 'false'
+            if not _add_block(recipe, field['path'], field['key'], text):
+                _write_recipe_block(recipe.parent / 'scene.yaml', field['path'], {field['key']: text},
+                                    f'train.yaml: add a {".".join(field["path"])} block before setting {field["label"]}')
+            continue
         try:
             number = float(value)
         except (TypeError, ValueError):
@@ -1264,6 +1308,8 @@ def write_training_recipe(scene, values):
             number = int(number)
         if not field['min'] <= number <= field['max']:
             raise ValueError(f'{field["label"]}须在 {field["min"]:g}–{field["max"]:g} 之间，收到 {number:g}')
+        if _add_block(recipe, field['path'], field['key'], f'{number:g}'):
+            continue
         _write_recipe_block(recipe.parent / 'scene.yaml', field['path'], {field['key']: f'{number:g}'},
                             f'train.yaml: add a {".".join(field["path"])} block before setting {field["label"]}')
 
