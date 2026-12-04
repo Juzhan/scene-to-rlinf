@@ -42,6 +42,8 @@ TASK_PARAMETERS = ({'name': 'hold', 'label': '时长', 'unit': 's', 'default': 0
                    {'name': 'fall', 'label': '倾倒角度', 'unit': 'rad', 'default': 0.5, 'min': 0.1, 'max': 1.5,
                     'internal': True},
                    {'name': 'floor', 'label': '失败高度', 'unit': 'm', 'default': -0.05, 'min': -1.0, 'max': 0.5,
+                    'internal': True},
+                   {'name': 'away', 'label': '离开距离', 'unit': 'm', 'default': 0.0, 'min': 0.0, 'max': 100.0,
                     'internal': True})
 
 

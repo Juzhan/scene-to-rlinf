@@ -4281,7 +4281,7 @@ class Editor:
                     if kind == 'height':  # where it stands now
                         now = self._task_point(args['of'])
                         args['height'] = round(float(now[2]), 3) if now is not None else 0.5
-                    if kind == 'lifted':  # a few centimetres above where it lies now
+                    if kind in ('lifted', 'held'):  # a few centimetres above where it lies now
                         now = self._task_point(args['of'])
                         args['above'] = round(float(now[2]) + 0.04, 3) if now is not None else 0.1
                     terms.append({'kind': kind, 'args': args, **rewards.start(kind)})

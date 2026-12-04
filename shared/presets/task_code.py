@@ -21,7 +21,7 @@ from . import rewards
 
 MODULE = 'shared.tasks'
 HEADER = '"""任务：任务卡读写下面的 Task = compose(...)，也可以直接改它。"""\n'
-DEFAULTS = {'hold': 0.5, 'speed': 10.0, 'failure': -5.0, 'success': 100.0, 'fall': 0.5, 'floor': -0.05}
+DEFAULTS = {'hold': 0.5, 'speed': 10.0, 'failure': -5.0, 'success': 100.0, 'fall': 0.5, 'floor': -0.05, 'away': 0.0}
 THING_KINDS = {'subject', 'thing', 'oriented', 'moving', 'spinning', 'contact', 'robot', 'joint'}  # entity:<name> keys; others are names
 
 
@@ -131,6 +131,8 @@ def _failure_code(failure, parameters):
         extra = [] if parameters.get('fall', DEFAULTS['fall']) == DEFAULTS['fall'] else [('above', _number(parameters['fall']))]
         return _call('Tipped', [thing(failure['thing'])], extra)
     extra = [] if parameters.get('floor', DEFAULTS['floor']) == DEFAULTS['floor'] else [('below', _number(parameters['floor']))]
+    if parameters.get('away'):
+        extra.append(('away', _number(parameters['away'])))
     return _call('Dropped', [thing(failure['thing'])], extra)
 
 
@@ -316,10 +318,10 @@ def _term(node, sign=1.0):
 def _failure(node):
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('Tipped', 'Dropped'):
         tipped = node.func.id == 'Tipped'
-        given = _arguments(node, ['robot', 'above'] if tipped else ['thing', 'below'])
+        given = _arguments(node, ['robot', 'above'] if tipped else ['thing', 'below', 'away'])
         found = {'kind': 'tipped' if tipped else 'dropped',
                  'thing': _value(given['robot' if tipped else 'thing'], 'thing')}
-        for key in ('above', 'below'):
+        for key in ('above', 'below', 'away'):
             if key in given:
                 found[key] = _value(given[key])
         return found
@@ -370,6 +372,8 @@ def _compose(call):
                     parameters['fall'] = item['above']
                 if 'below' in item:
                     parameters['floor'] = item['below']
+                if 'away' in item:
+                    parameters['away'] = item['away']
             reward['failures'] = failures
         else:
             raise Unreadable(f'compose 的参数 {name} 认不出')

@@ -369,6 +369,19 @@ class Lifted(Term):
         return (_height(self.thing, obs) > self.above).float()
 
 
+class Held(Term):
+    """1 while the thing is inside ``region`` (an abstract box that follows the hand, such as one mounted at the
+    fingertips) and more than ``above`` m above the ground, else 0: picked up and in the hand. Unlike ``Lifted``,
+    a thing knocked or flung into the air does not earn it."""
+
+    def __init__(self, thing, region, above):
+        self.thing, self.region, self.above = thing, region, float(above)
+
+    def __call__(self, obs):
+        node = _node(self.thing, obs)
+        return (predicates.inside(node, getattr(obs, self.region)) & (_height(self.thing, obs) > self.above)).float()
+
+
 class AirTime(Term):
     """Steps of the feet a contact sensor ``feet`` touches with (its mount body matching every foot): each foot that
     lands pays the seconds it was in the air less ``threshold`` (short shuffling steps cost, long strides pay), while
@@ -442,14 +455,21 @@ class Tipped:
 
 
 class Dropped:
-    """A thing lower than ``below`` m (fell off its support)."""
+    """A thing lower than ``below`` m (fell off its support), or, with ``away``, more than that many metres from
+    its environment's origin horizontally (knocked or flung out of the work area: the episode ends instead of the
+    flight paying the rewards it passes through)."""
 
-    def __init__(self, thing, below=-0.05):
-        self.thing, self.below = thing, below
+    def __init__(self, thing, below=-0.05, away=None):
+        self.thing, self.below, self.away = thing, below, away
         self.metric = f'dropped_{getattr(thing, "name", thing)}'
 
     def __call__(self, obs):
-        return _height(self.thing, obs) < self.below
+        dropped = _height(self.thing, obs) < self.below
+        if self.away:
+            node = _node(self.thing, obs)
+            position = node if isinstance(node, torch.Tensor) else node.position
+            dropped = dropped | (position[:, :2].norm(dim=-1) > self.away)
+        return dropped
 
 
 # ---------------------------------------------------------------------------------------------------------- compose

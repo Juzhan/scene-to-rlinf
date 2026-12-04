@@ -188,6 +188,9 @@ def test_a_physics_blowup_in_some_environments_ends_them_as_failures():
     result=runtime.compute()
     assert result['reward'].tolist()==[1.,0.,2.] and result['failure'].tolist()==[False,True,False]
     assert runtime.diverged_total==1
+    data['ball.position']=torch.tensor([[0.,0,1],[0.,0,5e8],[0.,0,2]])  # flung, finite: diverged as well
+    env.common_step_counter=3
+    assert runtime.compute()['failure'].tolist()==[False,True,False] and runtime.diverged_total==2
     data['ball.position']=torch.zeros(3,3)
     env.common_step_counter=2
     modules['example.task']=SimpleNamespace(evaluate=lambda obs:{'reward':obs.ball.position[:,0]/obs.ball.position[:,1]})

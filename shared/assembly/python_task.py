@@ -9,6 +9,12 @@ import torch
 from .signals import Signals, Signal
 
 
+# Readings that say the simulation diverged when not finite or absurdly large (m, rad, m/s, rad/s): a cube flung
+# 5e8 m, joint speeds driving a return to -4e6. Images and ray hits are not looked at: a miss may read inf.
+STATE_FIELDS = {'position', 'orientation', 'linear_velocity', 'angular_velocity', 'joint_position', 'joint_velocity'}
+BLOWN_UP = 1e4  # far past any real robot or scene (a scanned map spans hundreds of metres)
+
+
 class Runtime:
     def __init__(self, env, config, settings, *, bind_reader, robots=None, module_loader=import_module):
         module = module_loader(config['module'] + '.task')
@@ -31,9 +37,10 @@ class Runtime:
             reader = self.bind_reader(path)
             self.signals.register(path, Signal(reader))
         value = self.signals.read(path)
-        if (torch.is_tensor(value) and value.is_floating_point() and value.ndim >= 1
-                and value.shape[0] == self.env.num_envs and self.diverged is not None):
-            self.diverged |= ~torch.isfinite(value.reshape(value.shape[0], -1)).all(-1)
+        if (path.rpartition('.')[2] in STATE_FIELDS and torch.is_tensor(value) and value.is_floating_point()
+                and value.ndim >= 1 and value.shape[0] == self.env.num_envs and self.diverged is not None):
+            rows = value.reshape(value.shape[0], -1)
+            self.diverged |= ~(torch.isfinite(rows) & (rows.abs() < BLOWN_UP)).all(-1)
         return value
 
     def info(self):
@@ -59,7 +66,10 @@ class Runtime:
             if value.is_floating_point() and not torch.isfinite(value).all():
                 if not (~torch.isfinite(value) & ~diverged).any():
                     # only where the simulation itself diverged: those environments end as failures (below)
-                    return torch.where(torch.isfinite(value), value, torch.zeros_like(value)).detach().clone()
+                    value = torch.where(torch.isfinite(value), value, torch.zeros_like(value))
+            if value.is_floating_point() and diverged.any():
+                value = torch.where(diverged, torch.zeros_like(value), value)  # nor do their absurd finite values count
+            if value.is_floating_point() and not torch.isfinite(value).all():
                 envs = torch.nonzero(~torch.isfinite(value)).flatten()
                 # Name the metric terms that are also non-finite, e.g. one reward_* component.
                 terms = [key for key, item in result.get('metrics', {}).items()

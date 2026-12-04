@@ -154,6 +154,28 @@ def test_a_lifted_thing_pays_a_fixed_amount(tmp_path):
     assert Lifted('ball', 0.07)(obs).tolist() == [0.0, 1.0]
 
 
+def test_held_pays_only_in_the_hand_and_away_ends_a_flung_object(tmp_path):
+    """抓起: lifted and inside the hand's region (a flung object is not held); Dropped(away=) fails an object that
+    left the work area; both round-trip through the card."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from shared.tasks import Dropped, Held
+    conditions = [{'name': 'inside_region', 'slots': {'subject': 'entity:ball', 'region': 'zone'}}]
+    terms = [{'kind': 'held', 'args': {'of': 'entity:ball', 'region': 'grip', 'above': 0.04}, 'weight': 15}]
+    _, text = write(tmp_path, conditions, {'away': 1.0}, [{'category': 'object'}], reward={'terms': terms})
+    assert "15 * Held('ball', 'grip', 0.04)" in text and "Dropped('ball', away=1)" in text, text
+    described = presets.describe(tmp_path / 'task.py')
+    assert described['reward']['terms'][0]['kind'] == 'held' and described['parameters']['away'] == 1.0
+    grip = SimpleNamespace(position=torch.tensor([[0., 0, .2]] * 3), orientation=torch.tensor([[1., 0, 0, 0]] * 3),
+                           size=torch.tensor([[.05, .05, .05]] * 3))
+    ball = SimpleNamespace(position=torch.tensor([[0., 0, .2], [0., 0, .02], [3., 0, .9]]))
+    obs = SimpleNamespace(ball=ball, grip=grip)
+    assert Held('ball', 'grip', .04)(obs).tolist() == [1., 0., 0.]  # in the hand; on the floor; flung
+    assert Dropped('ball', away=1.)(obs).tolist() == [False, False, True]
+
+
 def test_the_mlp_preset_opens_or_closes_a_gripper():
     """Fingers (short sliding joints at a branch end, or named so) are only opened or closed, both mirrored fingers the
     same way; legs, and the many fingers of a dexterous hand, stay continuous."""
