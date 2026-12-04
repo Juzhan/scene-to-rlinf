@@ -1878,7 +1878,9 @@
         .map(([k, v]) => kv((job.reward_labels || {})[k] || k.slice(12), v, '每回合平均得分')).join('') : '';
       // the rest of what was measured, folded away
       const more = extra || paid ? `<details class="rl-more"><summary>全部指标</summary>${extra ? `<div class="rl-kvs">${extra}</div>` : ''}${paid ? `<h5 class="rl-kvh">每回合得分</h5><div class="rl-kvs">${paid}</div>` : ''}</details>` : '';
-      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${more}</div>
+      const later = e && e.shared_changed && e.shared_changed.length
+        ? `<div class="rl-rnote" title="${esc(e.shared_changed.join('、'))}">训练之后共享代码改过（${e.shared_changed.length} 个文件），行为可能与训练时略有不同</div>` : '';
+      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${later}${more}</div>
         ${video ? `<video class="rl-video" controls loop muted autoplay preload="metadata" src="${API}api/jobs/video?id=${encodeURIComponent(job.id)}&${video}"></video>` : '<div class="rl-video none">没有录像</div>'}</div>`;
     } else if (running) {
       body = `<div class="rl-rempty">${esc(PHASE_STATUS_TEST[testing.phase] || '准备')}中…</div>`;

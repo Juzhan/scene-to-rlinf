@@ -213,8 +213,11 @@ def command(job, phase, checkpoint=None, episodes=None):
         # One environment needs no GPU for its physics: on the CPU it leaves a training run beside it its GPU (only the
         # picture is drawn there, ~1 GB). Isaac Lab 3's Newton runs there; mjlab is not checked on the CPU yet.
         device = ['env.train.init_params.device=cpu'] if _backend(job) == 'isaaclab3' else []
+        # A look at an older run: the shared code may have changed since it trained (the result says so); its policy
+        # interface is still checked against the snapshot.
         return ['bash', 'run.sh', 'record', project, '--snapshot', snapshot, '--actions', 'policy',
-                '--checkpoint', checkpoint, '--episodes', str(episodes), '--steps', str(steps), *camera, *device]
+                '--checkpoint', checkpoint, '--episodes', str(episodes), '--steps', str(steps), '--allow-shared-change',
+                *camera, *device]
     return ['bash', 'run.sh', 'record', project, '--snapshot', snapshot, '--actions', 'policy',
             '--checkpoint', checkpoint, '--steps', str(RECORD_STEPS), *camera]
 
@@ -242,19 +245,30 @@ def _episode_steps(job):
 QUICK_STEPS = 600  # a quick test watches two episodes when they are this short, one when longer
 
 
+def _failure(text):
+    """The error a failed command ended with, said shortly: its last ``SomethingError: message`` line."""
+    found = re.findall(r'^\w*(?:Error|Exception): (.+)$', text, re.M)
+    if not found:
+        return None
+    said = found[-1].strip()
+    return '测试失败：' + (said if len(said) <= 240 else said[:240] + '…')
+
+
 def _quick_result(text, job=None):
     """A quick test's outcome from the record's report: ``{episodes: [{end, return, steps}], success_once, fail_once,
     return, episode_len, num_trajectories, quick}`` in the evaluation's terms, or None."""
     found = re.findall(r'^Report: (\S+)', text, re.M)
     try:
-        episodes = json.loads(Path(_here(job, found[-1])).read_text()).get('episodes') if found else None
+        report = json.loads(Path(_here(job, found[-1])).read_text()) if found else {}
     except (OSError, ValueError):
-        episodes = None
+        report = {}
+    episodes = report.get('episodes')
     if not episodes:
         return None
     count = len(episodes)
     mean = lambda values: sum(values) / count
-    return {'episodes': episodes, 'num_trajectories': count, 'quick': True,
+    changed = [Path(path).name for path in (report.get('project') or {}).get('shared_changes') or []]
+    return {'episodes': episodes, 'num_trajectories': count, 'quick': True, 'shared_changed': changed,
             'success_once': mean([item['end'] == 'success' for item in episodes]),
             'fail_once': mean([item['end'] == 'failure' for item in episodes]),
             'return': mean([item['return'] for item in episodes]), 'episode_len': mean([item['steps'] for item in episodes])}
@@ -852,7 +866,7 @@ def drive_test(job_id, step):
             test['video'] = _video(text, job)
             test['evaluation'] = _quick_result(text, job)
             if code or not test['video']:
-                test['error'] = test['error'] or reason or f'录像失败（退出码 {code}）'
+                test['error'] = test['error'] or reason or _failure(text) or f'录像失败（退出码 {code}）'
         _save(job)
     test.update(status='failed' if test['error'] and not test['evaluation'] else 'done', phase=None, ended=time.time())
     if checkpoint == job.get('checkpoint'):  # the run's own result stays its full evaluation; the video is the newest

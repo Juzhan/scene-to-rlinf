@@ -427,6 +427,9 @@ def test_a_quick_test_records_whole_episodes_with_its_physics_on_the_cpu(tmp_pat
     quick = training_jobs.command(job, 'record', episodes=1)
     assert quick[quick.index('--episodes') + 1] == '1' and quick[quick.index('--steps') + 1] == '1001'
     assert quick[-1] == 'env.train.init_params.device=cpu'
+    assert '--allow-shared-change' in quick  # an older run is still looked at, its policy interface still checked
+    assert training_jobs._failure('Traceback ...\nValueError: Shared framework source changed: a.py\n') == \
+        '测试失败：Shared framework source changed: a.py'
     (snapshot / 'train.yaml').write_text('env:\n  train:\n    max_episode_steps: 1000\n    init_params: {backend: mjlab}\n')
     assert 'env.train.init_params.device=cpu' not in training_jobs.command(job, 'record', episodes=1)
 
