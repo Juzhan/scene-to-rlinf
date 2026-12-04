@@ -30,6 +30,7 @@ and the editor app that replaces viser's panels (tools/editor_ui/):
   GET  /ui/<file>                  app.js, app.css, shelf.html (the asset shelf with this port)
   GET  /api/ui/state | inspector   top bar; the selection's properties (Editor.ui_get)
   POST /api/ui/<action>            save, undo, pose, physics, initial, ... (Editor.ui_post)
+  GET  /api/ui/thumb?project=       a project card's picture
   GET  /api/ui/camera.jpg          the selected camera's view, rendered once edits settle
   GET  /api/jobs/list?project=      training jobs (tools/training_jobs.py); /api/jobs/detail?id=&group=, /api/jobs/video?id=&step=
   POST /api/jobs/start, /api/jobs/stop   start this project's training job (saved first), stop one;
@@ -112,12 +113,14 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # quiet: the editor's terminal shows its own reports
         pass
 
-    def _send(self, status, body, kind='application/json; charset=utf-8', cache=None):
+    def _send(self, status, body, kind='application/json; charset=utf-8', cache=None, download=None):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False).encode()
         try:
             self.send_response(status)
             self.send_header('Content-Type', kind)
+            if download:
+                self.send_header('Content-Disposition', f"attachment; filename*=UTF-8''{urllib.parse.quote(download)}")
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', cache or 'no-store')
             self._allow_origin()
@@ -166,8 +169,16 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.editor.outliner_get(url.path[14:], query))
             if url.path == '/api/jobs/video':  # a training job's recorded video
                 return self._send(200, self.editor.job_video(query.get('id', ''), query.get('step')), 'video/mp4', cache='max-age=3600')
+            if url.path == '/api/jobs/download':  # a checkpoint's weights and the code that calls them, one zip
+                name, body = self.editor.job_download(query.get('id', ''), query.get('step'))
+                return self._send(200, body, 'application/zip', download=name)
             if url.path.startswith('/api/jobs/'):
                 return self._send(200, self.editor.jobs_get(url.path[10:], query))
+            if url.path == '/api/ui/thumb':  # a project card's picture (tools/web_editor.py project_thumbnail)
+                frame = self.editor.project_thumbnail(query.get('project', ''))
+                if frame is None:
+                    return self._send(404, b'', 'image/png')
+                return self._send(200, frame.read_bytes(), 'image/png', cache='max-age=300')
             if url.path == '/api/ui/camera.jpg':
                 frame = self.editor.ui_camera()
                 return self._send(200, frame, 'image/jpeg') if frame else self._send(204, b'', 'image/jpeg')

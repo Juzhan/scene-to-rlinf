@@ -194,7 +194,7 @@ class Preview:
     def draw_scanned_maps(self, native):
         """Draw what the visualizer leaves out once: a scanned map's Gaussian splats, which neither it nor Newton's
         collider display draws (the map's collision mesh is ``guide`` purpose)."""
-        if self.drawn:
+        if self.drawn or self.camera:  # the camera renderer draws the splats themselves
             return
         self.drawn = True
         import isaaclab.sim as sim_utils
@@ -277,6 +277,11 @@ def make_environment(parameters, num_envs, seed, horizon, *, scene_config, proje
     prepared = prepare_scene(parameters, scene_config=scene_config, project_package=project_package,
                              headless=True, enable_cameras=enable_cameras, **registries)
     viewer = complete_viewer(viewer, prepared.description)
+    if viewer is not None and not enable_cameras and 'render' not in viewer and renderer_name(parameters) != 'ovrtx':
+        from .gaussians import has_splats
+        if has_splats(prepared.description):
+            # The GL window draws a map's Gaussians as coarse points; the camera renderer draws the splats.
+            viewer['render'] = 'camera'
     preview = (Preview(viewer or {}, window=headless is False, renderer=renderer_name(parameters))
                if viewer is not None or headless is False else None)
     cfg = build_config(prepared, parameters=parameters, num_envs=num_envs, seed=seed, horizon=horizon,

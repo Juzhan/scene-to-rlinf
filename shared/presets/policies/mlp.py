@@ -14,6 +14,7 @@ def render(slots, parameters, context=None) -> str:
     obs = (context or {}).get('obs_type') or 'PolicyObs'  # the trained layer's generated type
     if not robots:
         raise ValueError('场景里没有受策略控制的机器人：先添加机器人，或把它的控制方式从“不控制”改回来')
+    body = robots[0][0] if len(robots) == 1 else None  # one robot: the scene as it sees it
     table = '\n'.join(f"    '{name}': ({', '.join(f'{value:.4g}' for value in nominal)}{',' if len(nominal) == 1 else ''}),"
                       f'  # {len(nominal)} 个关节，{_MODES.get(mode, mode)}'
                       for name, mode, nominal in robots)
@@ -33,13 +34,16 @@ SCALE = {parameters["scale"]:g}  # 网络输出 1 单位时关节目标动多少
 NOMINAL = {{
 {table}
 }}
+# 网络以它为参照：别的东西的位置、所有速度和方向换到它的坐标系，它自己的朝向换成它感到的重力方向（ObsNet body）；
+# 走向目标的机器人不必先学坐标变换。改成 None 则按场景坐标原样输入。
+BODY = {body!r}
 
 
 class Policy(nn.Module):
     def __init__(self, config, actions):
         super().__init__()
-        self.net = ObsNet({obs}, config.hidden_dims, actions)
-        self.value_head = ObsNet({obs}, config.hidden_dims, 1)  # PPO 的价值网络，读同样的输入（含图像）
+        self.net = ObsNet({obs}, config.hidden_dims, actions, body=BODY)
+        self.value_head = ObsNet({obs}, config.hidden_dims, 1, body=BODY)  # PPO 的价值网络，读同样的输入（含图像）
 
     def forward(self, obs: {obs}) -> Action:
         return self.net(obs)

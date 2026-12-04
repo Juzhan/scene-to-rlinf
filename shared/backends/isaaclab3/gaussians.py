@@ -10,6 +10,25 @@ collision mesh, so this only affects the preview window.
 SPLAT_TYPES = ('ParticleField3DGaussianSplat', 'GaussianSplat')
 
 
+def has_splats(description):
+    """Whether a visible entity of the scene is a scanned map of Gaussians (its import record says so): the preview
+    then draws through the camera renderer, which renders them, rather than the GL window's point cloud."""
+    import json
+    from pathlib import Path
+    from shared.assembly.assets import workspace_file
+    for node, _ in description.index().values():
+        usd = (getattr(node, 'parameters', None) or {}).get('usd_path')
+        if not isinstance(usd, str) or getattr(node, 'visible', True) is False:
+            continue
+        try:
+            record = json.loads((Path(workspace_file(usd)).parent.parent / 'IMPORT.json').read_text())
+        except (OSError, ValueError):
+            continue
+        if record.get('kind') == 'map' and record.get('format') == 'gaussian':
+            return True
+    return False
+
+
 def splat_prims(stage, root=None):
     """The drawn Gaussian splat prims of ``stage`` (below ``root`` when given), in stage order."""
     from pxr import Usd, UsdGeom

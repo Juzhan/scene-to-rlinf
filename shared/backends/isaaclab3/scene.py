@@ -85,30 +85,25 @@ def connection_scopes(description):
 
 
 def ray_targets(description, path, node):
-    """Check a height scanner's ``meshes`` against what Newton's ray caster can restrict to.
+    """``(prim paths, global only)`` of what a height scanner's ``meshes`` hit.
 
-    Newton casts against shapes by world, not by mesh: ``global_world_only`` hits exactly the
-    global (unreplicated) shapes, otherwise also every shape of the sensor's own environment,
-    the robot carrying it included. Only the first is faithful to a ``meshes`` list, so the list
-    must name every global entity with shapes."""
+    The scanner is a :class:`ray_caster.TargetedRayCaster` with a BVH of only these targets. When they are exactly
+    the global entities with shapes (a ground, a terrain) it casts in the global world alone; otherwise -- a scanned
+    map is one entity per environment -- in the environment's world too."""
     from .assets import NO_SHAPES
     metadata = scene_metadata(description)
     index = description.index()
     targets = {description.resolve_mount(path, Mount(reference)).entity for reference in node.meshes}
+    if not targets:
+        raise ValueError(f'{path}: a height scanner needs meshes to cast rays at')
+    for target in targets:
+        entity = index[target][0] if target in index else None
+        if entity is None or isinstance(entity, Sensor) or entity.factory in NO_SHAPES or target not in metadata.keys:
+            raise ValueError(f'{path}: {target} has no collision shapes to cast rays at')
     shapes = {other for other, (entity, _) in index.items() if other in metadata.keys
               and metadata.scopes[other] == 'global' and not isinstance(entity, Sensor)
               and entity.factory not in NO_SHAPES}
-    if not shapes:
-        raise NotImplementedError(
-            f'{path}: isaaclab3 height_scanner needs a global entity with shapes to hit and there is none. Newton casts '
-            f'rays by world, so only global static geometry can be a scan target: give the scene a ground or terrain '
-            f'with scope: global (a scanned map is one entity per environment and cannot be one), or remove {path}')
-    if not targets or targets != shapes:
-        raise NotImplementedError(
-            f'{path}: isaaclab3 height_scanner meshes must list exactly the global entities with shapes '
-            f'{sorted(shapes)}; Newton ray casts select shapes by world, not by mesh, so a per-environment entity '
-            f'(a scanned map is one per environment) cannot be a target')
-    return [metadata.prim_paths[target] for target in sorted(targets)]
+    return [metadata.prim_paths[target] for target in sorted(targets)], targets == shapes
 
 
 def _free_root(native):
@@ -174,8 +169,10 @@ def build_scene_config(description, *, num_envs=1, env_spacing=4.0, factories=No
             if getattr(native, 'spawn', None) is not None and hasattr(native, 'renderer_cfg') and node.mount:
                 native.prim_path += '/' + (node.prim_name or key)
             if hasattr(native, 'mesh_prim_paths'):
-                # Newton reads hits from the global world only (see ray_targets).
-                native.mesh_prim_paths, native.global_world_only = ray_targets(description, path, node), True
+                native.mesh_prim_paths, native.global_world_only = ray_targets(description, path, node)
+                # Always the targeted caster: the native one adds every collider to the BVH the cameras draw.
+                from isaaclab.utils.string import ResolvableString
+                native.class_type = ResolvableString('shared.backends.isaaclab3.ray_caster:TargetedRayCaster')
             # The sensor pose relative to its body (a ray caster's ray starts and directions, a frame
             # transformer's source frame); an unauthored pose keeps the factory's offset.
             offset = getattr(native, 'offset', getattr(native, 'source_frame_offset', None))

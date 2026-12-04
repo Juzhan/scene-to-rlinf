@@ -78,13 +78,9 @@
 
   document.body.insertAdjacentHTML('beforeend', `<div id="rl-app">
     <header id="rl-top">
-      <span class="brand">RLinf</span><button class="project" id="rl-project"></button>
-      <nav id="rl-mains"><button data-main="scene">场景</button><button data-main="train">训练</button></nav>
-      <span id="rl-cmds"></span>
-      <button class="rl-tb" id="rl-more" title="更多" hidden>${I.more}</button>
-      <button id="rl-problem" hidden>⚠ 后端不接受当前场景</button><span class="grow"></span>
-      <span class="pick" id="rl-physics" hidden><em>物理</em><span class="slot"></span></span>
-      <span class="pick" id="rl-renderer" hidden><em>渲染</em><span class="slot"></span></span>
+      <button class="brand" id="rl-brand" title="主页：新建或打开项目">RLinf</button><button class="project" id="rl-project"></button>
+      <span class="grow"></span><nav id="rl-steps"></nav><span class="grow"></span>
+      <button id="rl-problem" hidden>⚠ 后端不接受当前场景</button>
       <button class="rl-icon rl-side" id="rl-side-left" title="显示 / 收起左栏（T）">${I.panelLeft}</button>
       <button class="rl-icon rl-side" id="rl-side-right" title="显示 / 收起右栏（N）">${I.panel}</button>
       <button class="rl-icon" id="rl-preview" title="复制仿真预览命令（带当前视角；选中相机时改为看该相机的真实画面）">${I.play}</button>
@@ -98,6 +94,7 @@
       <button data-gizmo="move" title="移动 G">${I.move}</button><button data-gizmo="rotate" title="旋转 R">${I.rotate}</button>
       <button data-gizmo="scale" title="缩放 S">${I.scale}</button><hr><button data-tool="snap" title="吸附表面：拖动物体时贴着下方表面（桌面、地形）走，松手落稳">${I.magnet}</button>
       <button data-tool="drop" title="落到下方表面 End">${I.drop}</button><button data-tool="focus" title="聚焦 F">${I.focus}</button>
+      <hr><span id="rl-cmds"></span>
     </div>
     <aside id="rl-left">
       <input id="rl-filter" type="search" placeholder="筛选" autocomplete="off">
@@ -113,6 +110,7 @@
     <div class="rl-resize" data-side="left" title="拖动调宽，双击收起"></div>
     <div class="rl-resize" data-side="right" title="拖动调宽，双击收起"></div>
     <div id="rl-train" hidden></div>
+    <div id="rl-home" hidden></div>
     <div id="rl-menu" hidden></div>
     <div id="rl-pop" hidden></div>
     <div id="rl-dialog" hidden><div class="box"></div></div>
@@ -265,15 +263,6 @@
     $('rl-undo').disabled = !ui.undo; $('rl-redo').disabled = !ui.redo;
     $('rl-preview').hidden = !ui.command;
     $('rl-problem').hidden = !ui.problem; $('rl-problem').title = ui.problem || '';
-    if ($('rl-pop').hidden) {
-      dropScope('t');
-      for (const name of ['physics', 'renderer']) {
-        const box = $('rl-' + name), choice = ui.simulation[name];
-        box.hidden = !choice;
-        if (choice) box.querySelector('.slot').innerHTML = dd(choice.options.map(([key, label]) => [key, label.replace(/（.*）/, ''), label]),
-          choice.value, value => act('ui/simulation', {name, value}), {scope: 't', search: false});
-      }
-    }
     document.querySelectorAll('#rl-tools [data-gizmo]').forEach(b => b.classList.toggle('on', b.dataset.gizmo === ui.gizmo));
     document.querySelector('#rl-tools [data-tool="snap"]')?.classList.toggle('on', !!ui.snap);
     document.body.classList.toggle('rl-picking', !!ui.picking);
@@ -324,6 +313,7 @@
   function classic(on) { document.body.classList.toggle('rl-classic', on); act('ui/classic', {on}); }
   $('rl-back').onclick = () => classic(false);
   $('rl-project').onclick = event => menu(event, [['新建项目…', newProject], ['打开项目…', openProject]], true);
+  $('rl-brand').onclick = () => setMain('home');
   // Commands in the bar; when it runs out of room, labels go first, then commands (highest `p` first) move
   // into the ⋯ menu. `on` marks a switch.
   const CMDS = [
@@ -336,20 +326,16 @@
     {id: 'style', label: '简洁风格', icon: I.sun, p: 2, title: '仿 Newton OpenGL 查看器：渐变天空、棋盘地面、主光源阴影；关闭后用 viser 默认的网格与环境光',
      on: () => ui.style === 'newton', run: () => act('ui/style', {style: ui.style === 'newton' ? 'default' : 'newton'})},
   ];
-  $('rl-cmds').innerHTML = CMDS.map(c => `<button class="rl-tb${c.gap ? ' gap' : ''}" data-cmd="${c.id}" data-p="${c.p}" title="${esc(c.title)}">${c.icon}<span>${esc(c.label)}</span></button>`).join('');
+  $('rl-cmds').innerHTML = CMDS.map(c => `<button data-cmd="${c.id}" title="${esc(c.label)}：${esc(c.title)}">${c.icon}</button>`).join('');
   $('rl-cmds').onclick = event => { const b = event.target.closest('[data-cmd]'); if (b) CMDS.find(c => c.id === b.dataset.cmd).run(event); };
-  $('rl-more').onclick = event => menu(event, CMDS.filter(c => $('rl-cmds').querySelector(`[data-cmd="${c.id}"]`).hidden)
-    .map(c => [c.label, () => c.run(event), c.on ? c.on() : false]), true);
+  // The steps keep their labels while the bar has room: first the steps not being worked on lose theirs, then all.
   function fitTop() {
-    const top = $('rl-top'), buttons = [...$('rl-cmds').children];
-    buttons.forEach(b => { b.hidden = false; b.classList.toggle('on', !!(ui && CMDS.find(c => c.id === b.dataset.cmd).on?.())); });
-    $('rl-more').hidden = true; top.classList.remove('compact');
+    for (const b of $('rl-cmds').children) b.classList.toggle('on', !!(ui && CMDS.find(c => c.id === b.dataset.cmd).on?.()));
+    const top = $('rl-top');
+    top.classList.remove('compact', 'tight');
     const over = () => top.scrollWidth > top.clientWidth + 1;
     if (over()) top.classList.add('compact');
-    for (const b of buttons.sort((a, b) => b.dataset.p - a.dataset.p)) {
-      if (!over()) break;
-      b.hidden = true; $('rl-more').hidden = false;
-    }
+    if (over()) top.classList.add('tight');
   }
   new ResizeObserver(fitTop).observe($('rl-top'));
   // Side panels: drag the inner edge to resize, double-click it, the bar buttons or T / N to hide; kept per browser.
@@ -496,6 +482,11 @@
   }, true);
   $('rl-dialog').addEventListener('mousedown', e => { if (e.target.id === 'rl-dialog') closeDialog(); });
 
+  // A project was created or opened (from a dialog or the home page): its scene, the home page gone.
+  function enterProject() {
+    kick(); if (ui) ui.start = false;
+    guide = null; stepOn = 'scene'; setMain('scene');
+  }
   // A project name not taken yet: my_scene, my_scene_2, ...
   function freeName(data) {
     const taken = new Set((data.projects || []).map(item => item.name));
@@ -513,45 +504,15 @@
       [['取消', '', closeDialog], ['新建', 'primary', async () => {
         // Said in the dialog itself: a toast would sit behind it.
         const error = $('rl-np-error');
-        try { await api('ui/new_project', {name: $('rl-np-name').value.trim(), template}); kick(); closeDialog(); }
+        try { await api('ui/new_project', {name: $('rl-np-name').value.trim(), template}); closeDialog(); enterProject(); }
         catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
       }]], box => {
         const slot = () => { $('rl-np-template').innerHTML = dd(data.templates, template, v => { template = v; slot(); }, {scope: 'g'}); };
         slot(); box.querySelector('input').select();
       });
   }
-  // Opened without a project (run.sh edit): start a new one from a template, open one, or look around the blank one.
+  // Opened without a project (run.sh edit): the home page (showHome) starts or opens one.
   let startShown = false;
-  async function startDialog() {
-    startShown = true;
-    const data = await api('ui/projects');
-    let template = data.templates[0][0];
-    const create = async () => {
-      const name = $('rl-st-name').value.trim();
-      if (await act('ui/new_project', {name, template})) { ui.start = false; closeDialog(); }
-    };
-    dialog('开始', `<div class="rl-start">
-        <section><h4>新建项目</h4>
-          <div class="rl-field"><span class="rl-lbl">名称</span><input id="rl-st-name" value="${freeName(data)}" spellcheck="false"></div>
-          <div class="rl-tpls" id="rl-st-tpl">${data.templates.map(([id, label]) =>
-            `<button data-t="${esc(id)}" class="${id === template ? 'on' : ''}"><b>${esc(id === 'blank' ? '空白' : id)}</b><span>${esc(label.replace(/^空白：/, ''))}</span></button>`).join('')}</div>
-        </section>
-        <section><h4>打开项目</h4><label class="find">${I.search}<input id="rl-st-find" placeholder="搜索项目"></label>
-          <div class="rl-list" id="rl-st-list"></div></section></div>`,
-      [['先在空白场景里看看', '', closeDialog], ['新建', 'primary', create]], box => {
-        box.classList.add('wide');
-        $('rl-st-tpl').onclick = e => { const b = e.target.closest('[data-t]'); if (!b) return; template = b.dataset.t;
-          $('rl-st-tpl').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); };
-        const draw = words => { $('rl-st-list').innerHTML = data.projects.filter(p => !p.current && (!words || p.name.toLowerCase().includes(words)))
-          .map(p => `<button data-path="${esc(p.path)}">${svg(ICON.folder)}<span>${esc(p.name)}</span></button>`).join(''); };
-        draw('');
-        $('rl-st-find').oninput = e => draw(e.target.value.trim().toLowerCase());
-        $('rl-st-list').onclick = async e => { const b = e.target.closest('button[data-path]');
-          if (b && await act('ui/open_project', {path: b.dataset.path})) { ui.start = false; closeDialog(); } };
-        $('rl-st-name').onkeydown = e => { if (e.key === 'Enter') create(); };
-        $('rl-st-name').select();
-      });
-  }
   async function openProject() {
     const data = await api('ui/projects');
     let chosen = null;
@@ -559,7 +520,7 @@
     const open = async () => {
       if (!chosen) return;
       const error = $('rl-op-error');
-      try { await api('ui/open_project', {path: chosen}); kick(); closeDialog(); }
+      try { await api('ui/open_project', {path: chosen}); closeDialog(); enterProject(); }
       catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
     };
     dialog('打开项目', `<label class="find">${I.search}<input id="rl-op-find" placeholder="搜索项目"></label><div class="rl-list" id="rl-op-list"></div>
@@ -577,6 +538,152 @@
           chosen = b.dataset.path; $('rl-op-error').hidden = true; draw($('rl-op-find').value.trim().toLowerCase()); sync(); };
         $('rl-op-list').ondblclick = e => { const b = e.target.closest('button[data-path]'); if (b && !b.disabled) { chosen = b.dataset.path; open(); } };
       });
+  }
+
+  // ------------------------------------------------------------------ the home page
+  // Start a project from a template (or a scanned map), or open one: cards with what each has (its robots, trained
+  // weights, layers), its last run and a picture of it when a run recorded one. Shown when the editor opens without
+  // a project, and from the project menu.
+  let home = null, homeTemplate = 'go2_reach', homeFind = '';
+  const ROBOT_NAMES = {go2: 'Go2 机器狗', piper_x: 'Piper X 机械臂', piper: 'Piper 机械臂', franka: 'Franka 机械臂', franka_panda: 'Franka 机械臂', m20: 'M20'};
+  const robotsOf = card => [...new Set(card.robots || [])].map(r => ROBOT_NAMES[r] || r).join(' + ');
+  const TEMPLATE_TITLES = {blank: '空白场景', go2_reach: '机器狗到达目标', piper_pick: '机械臂抓方块',
+    go2_piper_wholebody: '狗背机械臂全身控制', go2_goal: '机器狗到达目标（从头训练）', planner_executor: '机器狗两层策略', map: '导入扫描地图'};
+  async function showHome(open) {
+    $('rl-home').hidden = !open;
+    $('rl-app').classList.toggle('home', open);
+    renderSteps();
+    if (!open) return;
+    try { home = await api('ui/home'); } catch (error) { home = {projects: [], templates: []}; }
+    if (!home.templates.some(item => item.name === homeTemplate)) homeTemplate = (home.templates[1] || home.templates[0] || {}).name;
+    renderHome();
+  }
+  function cardPicture(card) {
+    const robots = robotsOf(card);
+    return card.thumbnail ? `<img src="${API}api/ui/thumb?project=${encodeURIComponent(card.name)}" alt="">`
+      : `<div class="ph">${card.name === 'map' ? I.upload : card.name === 'blank' ? I.plus : I.cube}<span>${esc(robots)}</span></div>`;
+  }
+  function renderHome() {
+    const taken = new Set(home.projects.map(item => item.name));
+    let name = $('rl-hm-name') ? $('rl-hm-name').value : '';
+    if (!name || taken.has(name)) { name = 'my_scene'; for (let n = 2; taken.has(name); n++) name = `my_scene_${n}`; }
+    const templates = [...home.templates, {name: 'map', label: '从空白场景开始，导入点云或 3D 高斯扫描的地图', robots: []}];
+    const tags = card => [card.weights ? '<i class="ok">带权重</i>' : '', card.layers > 1 ? `<i>${card.layers} 层</i>` : ''].join('');
+    const tpl = templates.map(card => `<button class="rl-hcard tpl${card.name === homeTemplate ? ' on' : ''}" data-tpl="${esc(card.name)}">
+        <div class="pic">${cardPicture(card)}</div><div class="txt"><b>${esc(TEMPLATE_TITLES[card.name] || card.name)}</b>
+        <span>${esc((card.label || '').replace(/^空白：/, ''))}</span><div class="tags">${robotsOf(card) ? `<i>${esc(robotsOf(card))}</i>` : ''}${tags(card)}</div></div></button>`).join('');
+    const words = homeFind.toLowerCase();
+    const shown = home.projects.filter(card => !words || card.name.toLowerCase().includes(words));
+    const RUN = {done: '完成', failed: '失败', stopped: '已停止', running: '训练中', queued: '训练中', stopping: '停止中'};
+    const projects = shown.map(card => {
+      const run = card.run;
+      const said = run ? `${RUN[run.status] || run.status}${run.success != null ? ` · 成功率 ${(100 * run.success).toFixed(0)}%` : ''}` : '';
+      return `<button class="rl-hcard proj${card.current ? ' current' : ''}" data-open="${esc(card.path)}">
+        <div class="pic">${cardPicture(card)}</div><div class="txt"><b>${esc(card.name)}</b>
+        <span>${esc(robotsOf(card) || '没有机器人')}</span>
+        <div class="tags">${said ? `<i class="run ${run.status}">${esc(said)}</i>` : ''}${card.weights ? '<i>带权重</i>' : ''}${card.current ? '<i class="cur">当前</i>' : ''}<em>${whenOf(card.modified)}</em></div></div></button>`;
+    }).join('') || '<div class="rl-rnote">没有项目</div>';
+    $('rl-home').innerHTML = `<div class="rl-hpage">
+      <section class="rl-hnew"><h3>新建项目</h3>
+        <div class="rl-hgrid">${tpl}</div>
+        <div class="rl-hgo"><label><span>名称</span><input id="rl-hm-name" class="rl-text" value="${esc(name)}" spellcheck="false"></label>
+          <span class="grow"></span>${ui && ui.start ? '<button class="rl-btn" data-hm-blank>先看看空白场景</button>' : ''}
+          <button class="rl-btn primary" data-hm-create>${I.plus}<span>创建</span></button></div>
+        <p class="rl-dialog-error" id="rl-hm-error" hidden></p></section>
+      <section class="rl-hlist"><h3>项目<label class="find">${I.search}<input id="rl-hm-find" placeholder="搜索" value="${esc(homeFind)}"></label></h3>
+        <div class="rl-hgrid">${projects}</div></section></div>`;
+  }
+  $('rl-home').addEventListener('click', async event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.tpl) { homeTemplate = button.dataset.tpl; return renderHome(); }
+    if (button.dataset.hmBlank !== undefined) { if (ui) ui.start = false; api('ui/start_done', {}).catch(() => {}); return setMain('scene'); }
+    if (button.dataset.open) {
+      if (button.classList.contains('current')) return setMain(mainTab);
+      try { await api('ui/open_project', {path: button.dataset.open}); enterProject(); }
+      catch (failure) { toast(failure.message, true); }
+      return;
+    }
+    if (button.dataset.hmCreate !== undefined) {
+      const name = $('rl-hm-name').value.trim(), error = $('rl-hm-error');
+      try {
+        await api('ui/new_project', {name, template: homeTemplate === 'map' ? 'blank' : homeTemplate});
+        enterProject();
+        if (homeTemplate === 'map') setTimeout(() => $('rl-import').click(), 600);
+      } catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
+    }
+  });
+  $('rl-home').addEventListener('input', event => {
+    if (event.target.id !== 'rl-hm-find') return;
+    homeFind = event.target.value;
+    const caret = event.target.selectionStart; renderHome();
+    const input = $('rl-hm-find'); input.focus(); input.setSelectionRange(caret, caret);
+  });
+
+  // ------------------------------------------------------------------ the steps
+  // The project's steps in the top bar -- scene, robot, task, policy, training -- are the editor's navigation, on every
+  // page: each ticked as the project stands (ui/guide reads it; nothing is kept apart), the next one to do in blue, the
+  // one being worked on underlined. A step opens what edits it.
+  let guide = null, flashed = {}, stepOn = 'scene';  // flashed: the section a step pointed at, marked for a moment
+  async function loadGuide() {
+    if (loadGuide.at && Date.now() - loadGuide.at < 1500) return;
+    loadGuide.at = Date.now();
+    try { guide = await api('ui/guide'); } catch (error) { return; }
+    renderSteps();
+  }
+  function renderSteps() {
+    const box = $('rl-steps');
+    if (!guide) return;
+    const current = !$('rl-home').hidden ? null : mainTab === 'train' ? 'train' : stepOn;
+    // Three states only: not set (hollow), set (filled, no tick: set is not the same as right), being looked at.
+    const html = guide.steps.map((step, index) => `<button class="rl-nstep${step.done ? ' done' : ''}${step.key === current ? ' on' : ''}"
+        data-step="${step.key}" title="${esc(step.label + (step.done ? '：已有设置' : '：未设置') + (step.detail ? '，' + step.detail : ''))}"><i>${index + 1}</i><b>${esc(step.label)}</b></button>`).join('<s></s>');
+    if (!box.querySelector('.rl-nbar')) box.innerHTML = '<span class="rl-nlist"></span><span class="rl-nbar off"></span>';
+    const list = box.querySelector('.rl-nlist');  // replaced as the project changes; the bar stays, to slide
+    if (list.dataset.html !== html) { list.innerHTML = html; list.dataset.html = html; fitTop(); }
+    placeStepBar();
+  }
+  // The underline slides from step to step (a transition on its place and width), rather than jumping.
+  function placeStepBar() {
+    const box = $('rl-steps'), bar = box.querySelector('.rl-nbar'), on = box.querySelector('.rl-nstep.on');
+    if (!bar) return;
+    bar.classList.toggle('off', !on);
+    if (on) { bar.style.left = (on.offsetLeft + 8) + 'px'; bar.style.width = Math.max(on.offsetWidth - 16, 8) + 'px'; }
+  }
+  new ResizeObserver(() => placeStepBar()).observe($('rl-steps'));
+  // An object's sections: one open at a time, opening one folds the others (to focus). The task and the policy are
+  // read together, so they stay as they are (folding one when the other opens made the panel jump).
+  const TOGETHER = new Set(['task', 'policy']);
+  function openOnly(key, keys = [...document.querySelectorAll('#rl-right .rl-sec')].map(section => section.dataset.sec)) {
+    if (!TOGETHER.has(key)) for (const other of keys) if (!TOGETHER.has(other)) folded.add(other);
+    folded.delete(key);
+  }
+  function focusSection(key) {
+    if ((sides.right || {}).off) toggleSide('right');
+    folded.delete(key);
+    showTab('scene');
+    flashed = {key, until: Date.now() + 1200};
+    renderInspector();
+    const section = document.querySelector(`#rl-right [data-sec="${key}"]`);
+    if (section) section.scrollIntoView({block: 'start', behavior: 'smooth'});
+  }
+  $('rl-steps').addEventListener('click', event => {
+    const step = event.target.closest('[data-step]');
+    if (step) goStep(step.dataset.step);
+  });
+  function goStep(key) {
+    if (key === 'train') return guide && !guide.project ? $('rl-save').click() : setMain('train');  // a new project trains once saved
+    // a second click on the step being worked on (not merely the one shown by default): add to the scene
+    const again = mainTab === 'scene' && $('rl-home').hidden && goStep.last === key;
+    stepOn = goStep.last = key;
+    setMain('scene');
+    const robot = guide && guide.steps.find(step => step.key === 'robot');
+    if (key === 'scene') { if (again) openDrawer(); else showTab('scene'); }  // a second click: add to the scene
+    else if (key === 'robot') {
+      if (robot && robot.target && !again) act('outliner/select', {id: 'entity:' + robot.target}).then(() => showTab('object'));
+      else openDrawer();
+    } else focusSection(key);
+    renderSteps();
   }
 
   // Import: files, a folder or a zip; dropped on the window or chosen. Uploaded file by file (a URDF keeps its
@@ -1117,9 +1224,10 @@
     }
     if (kind === 'taskp') return editTask({index: +a, parameters: {[b]: value}});  // a condition's threshold
     if (kind === 'taskt') return editTask({op: 'task', parameters: {[a]: value}});  // the task's own value
-    if (kind === 'rw') return editTask(a === 'failure' ? {op: 'reward', failure: value}
-      : a === 'success' ? {op: 'reward', success: value} : {op: 'reward', index: +a, weight: value});
+    if (kind === 'rw') return editTask(['alive', 'success', 'failure'].includes(a) ? {op: 'reward', [a]: value}
+      : {op: 'reward', index: +a, weight: value});
     if (kind === 'rwa') return editTask({op: 'reward', index: +a, arg: b, value});  // a reward term's number
+    if (kind === 'rwh') return editTask({op: 'reward', index: +a, half: value});  // a gain's halving distance
     if (kind === 'train') return editTraining({op: 'set', name: a, value});  // a training-page field
     if (kind === 'rand') {  // a range of a domain-randomization row: <row>:<argument>:<low|high>
       const [index, arg, which] = key.split(':').slice(1), row = ((training || {}).randomization || [])[+index];
@@ -1220,7 +1328,7 @@
     for (const f of c.parameters || [])
       rows += `<div class="rl-field"><span class="rl-lbl">${esc(f.label)}</span>${nf(`taskp:${c.index}:${f.name}`, f.value,
         {step: f.unit === 'm' ? .01 : .05, digits: 3, unit: f.unit || ''})}</div>`;
-    return `<div class="rl-comp rl-task">${rows}</div>`;
+    return `<div class="rl-comp rl-task${c.ready ? ' live' : ''}" data-condition="${c.index}">${rows}</div>`;
   }
   function taskCard(s) {
     const k = s.task || {}, conditions = k.conditions || [], many = conditions.length > 1;
@@ -1234,9 +1342,12 @@
     const add = `<button class="rl-btn wide subtle above" data-task-add>${I.plus}<span>添加条件</span></button>`;
     // 达成: true together for the time (leaving restarts the count); 全程: true from the start (leaving fails).
     const tips = {reach: '条件同时成立满这个时长算成功；中途不成立就重新计时', keep: '条件从开始就要一直成立；一旦不成立算失败，成立满这个时长算成功'};
-    let whole = `<div class="rl-field"><span class="rl-lbl">方式</span><div class="rl-seg">${(k.modes || []).map(([key, label]) =>
-      `<button data-task-mode="${key}" class="${k.mode === key ? 'on' : ''}" title="${esc(tips[key] || '')}">${esc(label)}</button>`).join('')}</div></div>`;
-    whole += (k.parameters || []).filter(f => !f.internal).map(f => `<div class="rl-field"><span class="rl-lbl">${esc(f.label)}</span>
+    // 方式 and how long on one row: 达成 / 全程 then the seconds.
+    const shown = (k.parameters || []).filter(f => !f.internal), hold = shown.find(f => f.name === 'hold');
+    let whole = `<div class="rl-field rl-modeline"><span class="rl-lbl">方式</span><div class="rl-seg">${(k.modes || []).map(([key, label]) =>
+      `<button data-task-mode="${key}" class="${k.mode === key ? 'on' : ''}" title="${esc(tips[key] || '')}">${esc(label)}</button>`).join('')}</div>
+      ${hold ? nf('taskt:hold', hold.value, {step: .1, digits: 2, unit: hold.unit || ''}) : ''}</div>`;
+    whole += shown.filter(f => f !== hold).map(f => `<div class="rl-field"><span class="rl-lbl">${esc(f.label)}</span>
       ${nf(`taskt:${f.name}`, f.value, {step: .1, digits: 2, unit: f.unit || ''})}</div>`).join('');
     // Between two conditions a bridge floats on the line joining them: how the one joins the next. A click switches
     // 且 / 或 (然后, a sequence, is supported by task.py but not offered here yet).
@@ -1246,35 +1357,90 @@
     return add + conditions.map((c, i) => conditionCard(c, many) + (i < conditions.length - 1 ? bridge(i) : '')).join('')
       + `<div class="rl-comp rl-task">${whole}</div>` + rewardCard(k.reward);
   }
-  // What the task pays, below it (as the policy's arrow leads to what it drives): each condition's guidance terms, the
-  // terms added here, and the penalty for failing. Weights only; how each term is measured is in task.py.
+  // What the task pays, below it (as the policy's arrow leads to what it drives). Every row is added, with its own
+  // sign: 每秒 存活 and each term (weight × what it measures, or weight × closeness -- full at zero, halving every
+  // ``half``, shared/tasks.py Closeness); 一次 success and failure. Any row can be removed and added back. Each term
+  // says what it measures in the scene now and what that gives; hovering it draws the measurement (ui/reward_show).
+  const UNIT_SAID = {m: '米', rad: '弧度', s: '秒', 'm/s': 'm/s', 'rad/s': 'rad/s', 'N·m': 'N·m', '': '单位'};
+  const signed = v => Math.abs(v) < 5e-3 ? '0' : (v > 0 ? '+' : '−') + (Math.abs(v) >= 10 ? Math.abs(v).toFixed(0) : String(+Math.abs(v).toPrecision(2)));
   function rewardCard(r) {
     if (!r) return '';
     const arrow = `<div class="rl-flow" style="--c:var(--mod)"><svg viewBox="0 0 12 30" width="12" height="30"><path d="M6 2v24"
       stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M1.5 21.5 6 27l4.5-5.5" fill="none" stroke="currentColor"
       stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`;
-    // Each term: what it measures (a catalog kind) on what (its arguments, picked like any slot), and its weight.
-    let rows = (r.terms || []).map((term, i) => {
-      const args = (r.kinds[term.kind] || []).map(a => a.kind === 'number'
-        ? nf(`rwa:${i}:${a.name}`, +term.args[a.name], {step: .05, digits: 3})
-        : dd(r.choices[a.kind] || [], term.args[a.name], value => editTask({op: 'reward', index: i, arg: a.name, value}),
-             {placeholder: a.label})).join(term.kind === 'distance' ? '<span class="to">→</span>' : '');
-      const kind = (r.offered || []).find(o => o.kind === term.kind) || {};
-      return `<div class="rl-term"><div class="rl-field"><span class="rl-lbl">${esc(kind.label || term.label.split(' ')[0])}</span>
-        ${nf(`rw:${i}`, term.weight, {step: term.weight >= 1 ? 1 : .01, digits: 4})}
-        <button class="rl-icon sm" data-reward-remove="${i}" title="去掉">${I.x}</button></div>${args ? `<div class="args">${args}</div>` : ''}</div>`;
+    const preview = r.preview || [], offered = r.offered || [], specs = r.specs || {};
+    const x = (key, tip = '去掉') => `<button class="rl-icon sm" data-reward-remove="${key}" title="${tip}">${I.x}</button>`;
+    const say = (text, field, tail = '分', tip = '') => `<div class="rl-rline"${tip ? ` title="${esc(tip)}"` : ''}><span class="say">${text}</span>${field}<span class="say">${tail}</span></div>`;
+    const basic = (key, label, say_, field, tip) => `<div class="rl-rterm"><div class="hd"><b${tip ? ` title="${esc(tip)}"` : ''}>${label}</b><span class="grow"></span>${x(key)}</div>${say(say_, field)}</div>`;
+    const alive = r.alive || 0, success = r.success && r.success.value, failure = r.failure && r.failure.value;
+    let total = alive;
+    // The same measure more than once (a distance closing in from far and another only near): each named by its scale.
+    const same = term => term.kind + JSON.stringify(term.args);
+    const twice = new Set((r.terms || []).map(same).filter((key, i, all) => all.indexOf(key) !== i));
+    const terms = (r.terms || []).map((term, i) => {
+      const spec = specs[term.kind] || {}, unit = spec.unit ?? '', per = UNIT_SAID[unit] || unit, now = preview[i] || {};
+      const args = (r.kinds[term.kind] || []).filter(a => a.kind !== 'number').map(a =>
+        dd(r.choices[a.kind] || [], term.args[a.name], value => editTask({op: 'reward', index: i, arg: a.name, value}),
+           {placeholder: a.label})).join(['distance', 'approach'].includes(term.kind) ? '<span class="to">→</span>' : '');
+      // a number argument (a joint's target angle, how long a foot must be in the air) on its own line, with its unit
+      const numbers = (r.kinds[term.kind] || []).filter(a => a.kind === 'number').map(a =>
+        say(a.label, nf(`rwa:${i}:${a.name}`, +term.args[a.name], {step: .05, digits: 3}), per)).join('');
+      // small weights (a torque's 1e-5) keep their digits instead of reading 0
+      const w = Math.abs(term.weight), digits = w && w < 1e-3 ? Math.ceil(-Math.log10(w)) + 2 : 4;
+      const close = term.half != null, weight = nf(`rw:${i}`, term.weight, {step: w >= 1 ? 1 : w && w < .01 ? w : .01, digits});
+      if (now.live) total += now.rate;
+      const zero = {outside: '在区域内', distance: '已到达', angle: '已对齐'}[term.kind];
+      const amount = !now.live ? '' : now.value === 0 && zero ? zero
+        : unit === 'rad' ? `${(now.value * 180 / Math.PI).toFixed(0)}°` : `${+now.value.toPrecision(2)} ${per}`;
+      const now_ = now.live ? `<span>开局 ${esc(amount)}</span><b>${signed(now.rate)} 分</b>` : '<span>训练时才有值</span>';
+      const shape = spec.half == null ? '' : `<div class="rl-seg">${[['amount', '按量', '分数 = 系数 × 量'],
+        ['closeness', '贴近', '量为 0 时得满系数，每多“减半”这么多只剩一半']].map(([key, label, tip]) =>
+        `<button data-reward-shape="${i}:${key}" class="${(key === 'closeness') === close ? 'on' : ''}" title="${tip}">${label}</button>`).join('')}</div>`;
+      const rule = close
+        ? say('为 0 时', weight) + say(`每${unit === 'rad' ? '偏' : '远'}`, nf(`rwh:${i}`, term.half, {step: unit === 'rad' ? .05 : .02, digits: 3}), `${per}减半`)
+        : say(`每${unit ? ' 1 ' + esc(per) : ''}`, weight, '分', '正数加分，负数扣分');
+      return `<div class="rl-rterm${now.live ? ' live' : ''}" data-reward-term="${i}">
+        <div class="hd"><b>${esc(spec.label || term.label.split(' ')[0])}</b>${twice.has(same(term)) && close
+          ? `<span class="rl-rsub">${unit === 'rad' ? `${+(term.half * 180 / Math.PI).toFixed(0)}° 内` : `${+term.half.toPrecision(3)} ${esc(per)}内`}</span>` : ''}
+          <span class="grow"></span>${shape}${x(i)}</div>
+        ${args ? `<div class="args">${args}</div>` : ''}${numbers}${rule}
+        <div class="rl-rnow">${now_}</div></div>`;
     }).join('');
-    if (r.failure)
-      rows += `<div class="rl-field"><span class="rl-lbl" title="${esc(r.failure.reasons.join('、'))}">失败扣分</span>
-        ${nf('rw:failure', r.failure.value, {step: 1, digits: 2})}<span class="rl-icon sm"></span></div>`;
-    if (r.success)
-      rows += `<div class="rl-field"><span class="rl-lbl">成功奖励</span>
-        ${nf('rw:success', r.success.value, {step: 10, digits: 1})}<span class="rl-icon sm"></span></div>`;
-    const menu = (r.categories || []).flatMap(c => (r.offered || []).filter(o => o.category === c).map(o => [o.kind, o.label, '', c]));
-    if (menu.length)
-      rows += `<div class="rl-iadd">${dd(menu, null, kind => editTask({op: 'reward', add: kind}), {placeholder: '添加奖励项…', search: false})}</div>`;
-    return arrow + `<div class="rl-comp rl-task rl-reward"><div class="top"><strong>奖励</strong></div>${rows}</div>`;
+    // 存活 / 成功 / 失败 removed pay 0 and wait in the add menu, with the catalog's terms.
+    const missing = [!alive && ['alive', '存活', '', '基本'], r.success && !success && ['success', '成功', '', '基本'],
+      r.failure && !failure && ['failure', '失败', '', '基本']].filter(Boolean);
+    const menu = [...missing, ...(r.categories || []).flatMap(c => offered.filter(o => o.category === c).map(o => [o.kind, o.label, '', c]))];
+    const add = menu.length ? `<div class="rl-iadd">${dd(menu, null, kind => editTask({op: 'reward', add: kind}), {placeholder: '添加奖励项…', search: false})}</div>` : '';
+    const once = [success ? basic('success', '成功', '达成时', nf('rw:success', success, {step: 10, digits: 1})) : '',
+      failure ? basic('failure', '失败', '失败时', nf('rw:failure', failure, {step: 1, digits: 2}), r.failure.reasons.join('、')) : ''].join('');
+    const aliveTip = '每秒都给的分。只有负分项时，提前失败结束反而少扣，策略会学着“早死”；正的存活分抵消这一点';
+    return arrow + `<div class="rl-comp rl-task rl-reward"><div class="top"><strong>奖励</strong><span class="grow"></span>
+        <span class="rl-total" title="开局时每秒的合计">开局每秒 ${signed(total)} 分</span></div>
+      <div class="rl-rgroup"><h5>每秒</h5>${alive ? basic('alive', '存活', '每秒', nf('rw:alive', alive, {step: 1, digits: 1}), aliveTip) : ''}${terms}</div>
+      ${once ? `<div class="rl-rgroup"><h5>一次</h5>${once}</div>` : ''}${add}</div>`;
   }
+  // Hovering a term draws what it measures in the 3D view; leaving takes it away.
+  let rewardShown = null;
+  const showReward = index => { if (index === rewardShown) return; rewardShown = index; api('ui/reward_show', {index}).catch(() => {}); };
+  $('rl-right').addEventListener('mouseover', event => {
+    const row = event.target.closest('[data-reward-term]');
+    if (row && row.classList.contains('live')) showReward(+row.dataset.rewardTerm);
+  });
+  $('rl-right').addEventListener('mouseout', event => {
+    const row = event.target.closest('[data-reward-term]');
+    if (row && !row.contains(event.relatedTarget)) showReward(null);
+  });
+  // A condition the same way: who takes part, what it asks and whether it holds in the scene now.
+  let conditionShown = null;
+  const showCondition = index => { if (index === conditionShown) return; conditionShown = index; api('ui/condition_show', {index}).catch(() => {}); };
+  $('rl-right').addEventListener('mouseover', event => {
+    const card = event.target.closest('[data-condition]');
+    if (card && card.classList.contains('live')) showCondition(+card.dataset.condition);
+  });
+  $('rl-right').addEventListener('mouseout', event => {
+    const card = event.target.closest('[data-condition]');
+    if (card && !card.contains(event.relatedTarget)) showCondition(null);
+  });
   // ------------------------------------------------------------------ the 训练 page (train.yaml)
   // The top bar switches between the scene (3D view and its panels) and the training page: the recipe's steps and
   // rates, and the domain-randomization table. Both write train.yaml on 保存; later the running training tasks and
@@ -1282,12 +1448,16 @@
   let mainTab = (store && store.getItem('rl.main')) || 'scene';
   let training = null;  // ui/training: {revision, fields, randomization, entities, kinds, categories, dirty}
   function setMain(tab) {
+    if (tab === 'home') {  // the home page sits over either tab; it is not kept as the tab to reopen
+      return showHome(true);
+    }
+    if (!$('rl-home').hidden) showHome(false);
     mainTab = tab;
     if (store) store.setItem('rl.main', tab);
     $('rl-app').dataset.main = tab;
     $('rl-train').hidden = tab !== 'train';
-    for (const button of document.querySelectorAll('#rl-mains button')) button.classList.toggle('on', button.dataset.main === tab);
     if (tab === 'train') loadTraining();
+    if (typeof renderSteps === 'function') renderSteps();
   }
   async function loadTraining(force) {
     try {
@@ -1309,7 +1479,7 @@
         <div class="rl-tbool"><span class="rl-toggle${f.value ? ' on' : ''}" data-train-bool="${esc(f.name)}"></span></div></div>`;
       return `<div class="rl-tcell"><span>${esc(f.label)}</span>
         ${f.value === null ? `<input data-train-json="${esc(f.name)}" placeholder="未设置">`
-          : nf(`train:${f.name}`, f.value, {step: f.step, digits: f.integer ? 0 : 4})}</div>`;
+          : nf(`train:${f.name}`, f.value, {step: f.step, digits: f.integer ? 0 : f.step < 1e-3 ? 6 : 4})}</div>`;
     };
     const section = (title, names) => `<div class="rl-tsec"><h5>${title}</h5><div class="rl-tcells">${names.map(field).join('')}</div></div>`;
     const kinds = training.kinds || {};
@@ -1348,7 +1518,27 @@
         ${section('环境', ['total_num_envs', 'max_steps_per_rollout_epoch', 'max_episode_steps'])}
         ${section('训练', ['max_epochs', 'update_epoch', 'save_interval', 'keep_last_checkpoints', 'keep_old_weights'])}
         ${section('学习', ['lr', 'value_lr', 'action_std'])}</section>
+      ${hardwareHtml()}
       <section class="rl-tcard rl-rand"><h4>域随机化</h4>${rows}</section>`;
+  }
+  // 仿真与硬件: the physics engine and renderer the run (and the scene's preview) uses, and the GPUs it runs on -- of
+  // this machine, or of the server chosen in 运行在 once it was checked. All go to train.yaml on 保存.
+  function hardwareHtml() {
+    const sim = training.simulation || {}, hw = training.hardware || {gpus: []};
+    const seg = name => sim[name] ? `<div class="rl-seg">${sim[name].options.map(([key, label, hint]) =>
+      `<button data-sim="${name}:${esc(key)}" class="${key === sim[name].value ? 'on' : ''}" title="${esc(label)}：${esc(hint || '')}">${esc(label.replace(/（.*）/, ''))}</button>`).join('')}</div>` : '';
+    const remote = runAt && serverCheck && serverCheck.name === runAt && serverCheck.gpus;
+    let gpus = remote ? serverCheck.gpus.map((text, index) => {
+      const [name, memory] = String(text).split(',');
+      return {index, name: name.replace(/NVIDIA |GeForce /g, '').trim(), memory: memory ? `${Math.round(parseInt(memory) / 1024)} GB` : ''};
+    }) : runAt ? [] : (hw.available || []);
+    if (!gpus.length) gpus = hw.gpus.map(index => ({index, name: '', memory: ''}));
+    const cards = hw.custom ? `<span class="rl-rnote">${esc(hw.custom)}：各组件分开放置，在 train.yaml 里修改</span>`
+      : gpus.map(g => `<button class="rl-gpu${hw.gpus.includes(g.index) ? ' on' : ''}" data-gpu="${g.index}">
+          <b>GPU ${g.index}</b><span>${esc([g.name, g.memory].filter(Boolean).join(' · ') || (runAt ? '检查服务器后显示型号' : ''))}</span></button>`).join('');
+    const row = (title, body) => body ? `<div class="rl-tsec flat"><h5>${title}</h5><div>${body}</div></div>` : '';
+    return `<section class="rl-tcard rl-hw"><h4>仿真与硬件</h4>${row('物理', seg('physics'))}${row('渲染', seg('renderer'))}
+      ${row('显卡', `<div class="rl-gpus">${cards}</div>`)}</section>`;
   }
   // ------------------------------------------------------------------ training runs (tools/training_jobs.py)
   // The page: a rail on the left (the settings, then this project's runs, newest first) and what is chosen on the
@@ -1356,6 +1546,8 @@
   // when the editor closes); a run shows its phases, progress, curves, result and video, and its log.
   let jobs = null, jobView = (store && store.getItem('rl.jobView')) || 'settings', jobDetail = null;
   let curveGroup = (store && store.getItem('rl.curveGroup')) || 'overview';
+  // Where 开始训练 runs: '' this machine, else a registered server's name (tools/servers.py).
+  let runAt = (store && store.getItem('rl.runAt')) || '', serverCheck = null;
   let smoothing = +((store && store.getItem('rl.smoothing')) || 0.6);
   // What the open run's page looks at: the checkpoint chosen (null: the last) and the curves' step range (null: all).
   let jobLook = {id: null, step: null, zoom: null, wide: new Set()};
@@ -1373,14 +1565,17 @@
   const durationOf = job => job.started ? clockOf((job.ended || Date.now() / 1000) - job.started) : '';
   function showJob(view) {
     jobView = view; if (store) store.setItem('rl.jobView', view);
-    jobDetail = null; renderTraining(); if (view !== 'settings') loadJob(true);
+    jobDetail = null; serverCheck = null; renderTraining(); loadJob(true);
   }
   async function loadJobs() {
     try { jobs = await api('jobs/list'); } catch (error) { jobs = {jobs: [], project: null}; }
-    if (jobView !== 'settings' && !jobs.jobs.some(job => job.id === jobView)) jobView = 'settings';
+    const known = jobView === 'settings' || jobView === 'server:' || jobs.jobs.some(job => job.id === jobView)
+      || (jobs.servers || []).some(item => jobView === 'server:' + item.name);
+    if (!known) jobView = 'settings';
+    if (runAt && !(jobs.servers || []).some(item => item.name === runAt)) runAt = '';
   }
   async function loadJob(force) {
-    if (jobView === 'settings') return;
+    if (jobView === 'settings' || jobView.startsWith('server:')) return;
     const now = Date.now();
     if (!force && jobDetail && jobDetail.id === jobView && (!busyJob(jobDetail) || now - (loadJob.at || 0) < 2500)) return;
     loadJob.at = now;
@@ -1391,7 +1586,7 @@
   }
   async function startTraining() {
     if (ui && ui.dirty) { const saved = await act('ui/save', {}); if (!saved) return; }
-    const job = await act('jobs/start', {});
+    const job = await act('jobs/start', {server: runAt || null});
     if (job && job.id) { await loadJobs(); showJob(job.id); }
   }
   async function testStep(step) {
@@ -1427,17 +1622,22 @@
     const css = getComputedStyle(document.documentElement);
     const accent = css.getPropertyValue('--rl-accent').trim() || '#2e6edc', mute = '#8a919c', line = '#e6e8eb';
     const points = curve.points || [], xs = points.map(p => p[0]), raw = points.map(p => p[1]), ys = smooth(raw, smoothing);
-    const at = step => { let i = 0; while (i < xs.length - 1 && Math.abs(xs[i + 1] - step) <= Math.abs(xs[i] - step)) i++; return i; };
+    // the smoothed value at a step, between the logged points around it (so a mark sits on the line)
+    const on = step => { if (!xs.length) return null; let i = 0; while (i < xs.length - 1 && xs[i + 1] < step) i++;
+      if (i === xs.length - 1 || xs[i] >= step) return ys[i];
+      return ys[i] + (ys[i + 1] - ys[i]) * (step - xs[i]) / (xs[i + 1] - xs[i]); };
     const tests = job.tests || {}, chosen = chosenStep(job), steps = (job.checkpoints || []).map(item => item.step);
-    const all = xs.concat(steps), x0 = all.length ? Math.min(...all) : 0, x1 = all.length ? Math.max(...all) : 1;
+    const all = xs.concat(steps), x0 = Math.min(0, ...all), x1 = all.length ? Math.max(1, ...all) : 1;  // from round 0
     const zoom = jobLook.zoom || [x0, x1];
     return {
       animation: false, textStyle: {fontFamily: 'inherit'},
       grid: {left: 46, right: 12, top: 10, bottom: 24},
       xAxis: {type: 'value', min: x0, max: x1, axisLine: {lineStyle: {color: line}}, axisTick: {show: false},
               axisLabel: {color: mute, fontSize: 10, hideOverlap: true}, splitLine: {show: false}},
-      yAxis: {type: 'value', scale: true, splitNumber: 3, axisLabel: {color: mute, fontSize: 10, formatter: v => Math.abs(v) >= 1e4 || (v && Math.abs(v) < 1e-3) ? v.toExponential(1) : String(+v.toPrecision(3))},
+      yAxis: [{type: 'value', scale: true, splitNumber: 3, axisLabel: {color: mute, fontSize: 10, formatter: v => Math.abs(v) >= 1e4 || (v && Math.abs(v) < 1e-3) ? v.toExponential(1) : String(+v.toPrecision(3))},
               splitLine: {lineStyle: {color: line}}},
+              // the checkpoints' row along the bottom edge: its own fixed axis, not the curve's
+              {type: 'value', min: 0, max: 1, show: false}],
       tooltip: {trigger: 'axis', axisPointer: {type: 'line', lineStyle: {color: mute, type: 'dashed'}},
                 backgroundColor: 'rgba(255,255,255,.96)', borderColor: line, textStyle: {fontSize: 12, color: '#1d2127'},
                 formatter: items => {
@@ -1446,22 +1646,30 @@
                   return `第 ${step} 轮${saved ? ' · 存档' : ''}<br><b>${num(smoothed ? smoothed.value[1] : items[0].value[1])}</b>` +
                     (original && smoothing ? ` <span style="color:${mute}">原始 ${num(original.value[1])}</span>` : '');
                 }},
-      toolbox: {right: 6, top: 0, itemSize: 12, showTitle: false, iconStyle: {borderColor: mute},
+      // the box zoom is started from the chart's header (data-chart-zoom); the toolbox itself is kept out of sight
+      toolbox: {right: -200, top: 0, itemSize: 12, showTitle: false, iconStyle: {borderColor: mute},
                 feature: {dataZoom: {yAxisIndex: 'none', icon: {back: 'none'},
                   brushStyle: {color: 'rgba(46, 110, 220, .16)', borderColor: accent, borderWidth: 1}}}},
       dataZoom: [{type: 'inside', xAxisIndex: 0, filterMode: 'none', startValue: zoom[0], endValue: zoom[1]}],
       series: [
         {id: 'r', type: 'line', data: points, showSymbol: false, silent: true, lineStyle: {width: 1, color: accent, opacity: smoothing ? .22 : 0}},
-        {id: 's', type: 'line', data: xs.map((x, i) => [x, ys[i]]), showSymbol: false, lineStyle: {width: 1.8, color: accent},
+        // a curve of few points (returns logged as episodes end) shows them, else a lone point is invisible
+        {id: 's', type: 'line', data: xs.map((x, i) => [x, ys[i]]), showSymbol: xs.length <= 24, symbolSize: 5,
+         lineStyle: {width: 1.8, color: accent},
          itemStyle: {color: accent},
          markLine: chosen === null ? {data: []} : {symbol: 'none', silent: true, label: {show: false},
            lineStyle: {color: '#e8590c', type: 'solid', width: 1, opacity: .6}, data: [{xAxis: chosen}]}},
-        {id: 'c', type: 'scatter', z: 5, symbolSize: step => 8, cursor: 'pointer',
-         data: xs.length ? steps.map(step => {
-           const done = tests[step] && tests[step].evaluation, on = step === chosen;
-           return {value: [step, ys[at(step)]], itemStyle: {color: on ? '#e8590c' : done ? accent : '#fff',
-                   borderColor: on ? '#e8590c' : accent, borderWidth: 1.5}, symbolSize: on ? 10 : 8};
-         }) : []},
+        // checkpoints: short ticks on the bottom edge (blue once tested, grey not yet, orange the one chosen)
+        {id: 'c', type: 'scatter', yAxisIndex: 1, z: 5, cursor: 'pointer', symbol: 'roundRect', symbolOffset: [0, -4],
+         data: steps.map(step => {
+           const done = tests[step] && tests[step].evaluation, chosenOne = step === chosen;
+           return {value: [step, 0], symbolSize: chosenOne ? [4, 11] : [3, 8],
+                   itemStyle: {color: chosenOne ? '#e8590c' : done ? accent : '#c3c8d0'}};
+         })},
+        // the chosen one's value: one small dot exactly on the line
+        {id: 'p', type: 'scatter', z: 6, silent: true, symbolSize: 7,
+         data: chosen !== null && on(chosen) !== null ? [[chosen, on(chosen)]] : [],
+         itemStyle: {color: '#e8590c', borderColor: '#fff', borderWidth: 1.5}},
       ],
     };
   }
@@ -1499,7 +1707,8 @@
         const el = document.createElement('div');
         el.className = 'rl-chart' + (jobLook.wide.has(curve.tag) ? ' wide' : ''); el.dataset.tag = curve.tag;
         el.innerHTML = `<div class="hd"><span title="${esc(curve.tag)}">${esc(curve.label)}</span><b></b>
-          <button class="rl-icon sm" data-chart-wide="${esc(curve.tag)}" title="放大 / 还原">${I.expand}</button></div><div class="rl-ec"></div>`;
+          <button class="rl-icon sm" data-chart-zoom="${esc(curve.tag)}" title="框选一段放大（双击曲线还原）">${I.search}</button>
+          <button class="rl-icon sm" data-chart-wide="${esc(curve.tag)}" title="加宽 / 还原">${I.expand}</button></div><div class="rl-ec"></div>`;
         const chart = echarts.init(el.querySelector('.rl-ec'), null, {renderer: 'canvas'});
         chart.group = CHART_GROUP;
         chart.on('click', {seriesId: 'c'}, params => { jobLook.step = params.value[0]; renderTraining(); });
@@ -1536,7 +1745,8 @@
                                   Object.keys(jobDetail.tests || {}).filter(step => jobDetail.tests[step].evaluation)]);
       if (entry.key !== key) {
         const option = chartOption(curve, jobDetail);
-        if (entry.key) { delete option.dataZoom; delete option.toolbox; }  // keep the zoom it has and its tools' state
+        // keep the tools' state, and a zoom the user chose; without one the range follows the run as it grows
+        if (entry.key) { delete option.toolbox; if (jobLook.zoom) delete option.dataZoom; }
         entry.chart.setOption(option, {replaceMerge: ['series']});
         entry.key = key;
       }
@@ -1579,17 +1789,23 @@
     const running = testing && testing.step === step;
     const action = !here || busyJob(job) ? ''
       : `<button class="rl-btn" data-test-step="${step}">${test ? '重新测试' : '测试'}</button>`;
-    const head = `<h4>结果${here ? `<span class="rl-psub">第 ${step} 轮${here.full ? '' : ' · 仅权重'}</span>` : ''}
-      ${track}<span class="rl-psub" title="这次运行存下的权重">${points.length ? `${points.length} 个存档 · ${sizeOf(total)}` : ''}</span>${action}</h4>`;
+    const head = `<h4>结果${here ? `<span class="rl-psub">第 ${step} 轮${here.full === false ? ' · 仅权重' : ''}</span>` : ''}
+      ${track}<span class="rl-psub" title="这次运行存下的权重">${points.length ? `${points.length} 个存档 · ${sizeOf(total)}` : ''}</span>${action}${here && !busyJob(job) && !((jobs && jobs.jobs) || []).some(other => busyJob(other))
+        ? `<button class="rl-btn" data-job-from="${step}" title="以这一轮的权重为起点，按项目现在的任务与设置再训练">接着训练</button>` : ''}${here
+        ? `<a class="rl-btn" download href="${API}api/jobs/download?id=${encodeURIComponent(job.id)}&step=${step}" title="这一轮的权重与调用代码（zip，内含 run_policy.py，只需 torch）">下载</a>` : ''}</h4>`;
     let body;
     if (e || video) {
       const big = [['成功率', e && e.success_once, v => `${(100 * v).toFixed(1)}%`], ['失败率', e && e.fail_once, v => `${(100 * v).toFixed(1)}%`],
         ['平均回合步数', e && e.episode_len, v => v.toFixed(0)], ['回合数', e && e.num_trajectories, v => v.toFixed(0)]]
         .filter(([, v]) => v !== undefined && v !== null)
         .map(([label, v, f]) => `<div class="rl-stat"><b>${f(v)}</b><span>${label}</span></div>`).join('');
-      const extra = e ? Object.entries(e).filter(([k]) => k.startsWith('task/'))
-        .map(([k, v]) => `<div class="rl-kv"><span>${esc(k.slice(5))}</span><b>${(+v).toPrecision(3)}</b></div>`).join('') : '';
-      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${extra ? `<div class="rl-kvs">${extra}</div>` : ''}</div>
+      const kv = (label, v, title = '') => `<div class="rl-kv"${title ? ` title="${esc(title)}"` : ''}><span>${esc(label)}</span><b>${(+v).toPrecision(3)}</b></div>`;
+      const extra = e ? Object.entries(e).filter(([k]) => k.startsWith('task/') && !k.startsWith('task/reward/'))
+        .map(([k, v]) => kv(k.slice(5), v)).join('') : '';
+      // what one episode's return is made of, term by term (shared/tasks.py logs each term's points)
+      const paid = e ? Object.entries(e).filter(([k]) => k.startsWith('task/reward/'))
+        .map(([k, v]) => kv((job.reward_labels || {})[k] || k.slice(12), v, '每回合平均得分')).join('') : '';
+      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${extra ? `<div class="rl-kvs">${extra}</div>` : ''}${paid ? `<h5 class="rl-kvh">每回合得分</h5><div class="rl-kvs">${paid}</div>` : ''}</div>
         ${video ? `<video class="rl-video" controls loop muted autoplay preload="metadata" src="${API}api/jobs/video?id=${encodeURIComponent(job.id)}&${video}"></video>` : '<div class="rl-video none">没有录像</div>'}</div>`;
     } else if (running) {
       body = `<div class="rl-rempty">${esc(PHASE_STATUS_TEST[testing.phase] || '准备')}中…</div>`;
@@ -1599,6 +1815,9 @@
     return `<section class="rl-tcard rl-result">${head}${body}</section>`;
   }
   const PHASE_STATUS_TEST = {evaluate: '评估', record: '录像'};
+  // A run that started from another's weights names it: that run's time and the epoch.
+  const startOf = init => { const from = ((jobs && jobs.jobs) || []).find(item => item.id === init.job);
+    return `${from ? whenOf(from.created) : init.job} 第 ${init.step} 轮`; };
   function jobHtml(job) {
     const phases = (jobs && jobs.phases) || [], running = isLive(job.status);
     const steps = phases.filter(([key]) => job.phases[key]).map(([key, label]) => {
@@ -1609,7 +1828,7 @@
       ? `<div class="rl-jprog"><div class="rl-bar"><i style="width:${Math.round(100 * job.progress.step / job.progress.total)}%"></i></div>
           <span>第 ${job.progress.step} / ${job.progress.total} 轮</span></div>` : '';
     const head = `<div class="rl-jhead"><h3>运行 ${whenOf(job.created)}</h3>
-      <span class="rl-badge ${job.status}">${JOB_STATUS[job.status] || job.status}</span><span class="rl-psub">${durationOf(job)}</span>
+      <span class="rl-badge ${job.status}">${JOB_STATUS[job.status] || job.status}</span><span class="rl-psub">${durationOf(job)}${job.server ? ` · ${esc(job.server)}` : ' · 本机'}${job.init ? ` · 起点：${esc(startOf(job.init))}` : ''}</span>
       <span class="grow"></span>
       ${busyJob(job) ? `<button class="rl-btn danger" data-job-stop="${esc(job.id)}">停止</button>` : ''}</div>
       <div class="rl-steps">${steps}</div>${progress}
@@ -1635,6 +1854,37 @@
       const fresh = node.querySelector('.rl-log'); if (fresh && atEnd) fresh.scrollTop = fresh.scrollHeight;
     }
   }
+  // A server: where it is and the workspace there; 检查 reads (over SSH, with the key) whether a run can go there.
+  const SERVER_FIELDS = [['name', '名称', 'lab'], ['host', '地址', '10.0.0.5'], ['port', '端口', '22'], ['user', '用户名', '默认同本机'],
+    ['workspace', '远端工作区', '/data/rlinf-workspace'], ['key', '私钥文件', '默认 ~/.ssh 里的']];
+  function serverHtml(name) {
+    const item = ((jobs && jobs.servers) || []).find(entry => entry.name === name) || {port: 22};
+    const fields = SERVER_FIELDS.map(([key, label, hint]) => `<label class="rl-tcell${key === 'workspace' || key === 'key' ? ' wide' : ''}"><span>${label}</span>
+      <input class="rl-text" data-srv="${key}" value="${esc(item[key] ?? '')}" placeholder="${esc(hint)}" spellcheck="false"></label>`).join('');
+    const check = serverCheck && serverCheck.name === name ? serverCheck : null;
+    const result = !check ? '' : check.pending ? '<div class="rl-srvres"><span class="rl-psub">检查中…</span></div>'
+      : `<div class="rl-srvres ${check.ok ? 'ok' : 'bad'}"><b>${check.ok ? '可以运行' : '还不能运行'}</b>
+        ${check.gpus && check.gpus.length ? `<span>${check.gpus.map(esc).join('，')}</span>` : ''}
+        ${check.commit ? `<span>代码 ${esc(check.commit.slice(0, 8))}</span>` : ''}
+        ${(check.problems || []).map(problem => `<div class="rl-srvprob">${esc(problem)}</div>`).join('')}</div>`;
+    return `<section class="rl-tcard rl-server"><h4>${name ? esc(name) : '添加服务器'}<span class="grow"></span>
+        ${name ? `<button class="rl-btn" data-srv-check>检查</button><button class="rl-btn danger" data-srv-remove>删除</button>` : ''}
+        <button class="rl-btn primary" data-srv-save>${name ? '保存' : '添加'}</button></h4>
+      <div class="rl-tcells">${fields}</div>${result}</section>`;
+  }
+  async function saveServer() {
+    const values = {}; document.querySelectorAll('#rl-train [data-srv]').forEach(input => { values[input.dataset.srv] = input.value.trim(); });
+    const previous = jobView.slice(7);
+    const saved = await act('jobs/server_add', {...values, port: +values.port || 22, previous});
+    if (!saved || !saved.name) return;
+    await loadJobs(); jobView = 'server:' + saved.name; if (store) store.setItem('rl.jobView', jobView);
+    checkServer(saved.name);
+  }
+  async function checkServer(name) {
+    serverCheck = {name, pending: true}; renderTraining();
+    const found = await act('jobs/server_check', {name});
+    serverCheck = {name, ...(found || {ok: false, problems: ['检查失败']})}; renderTraining();
+  }
   function renderTraining() {
     const box = $('rl-train');
     if (mainTab !== 'train' || !training || !training.fields) return;
@@ -1648,22 +1898,35 @@
     const start = active
       ? `<button class="rl-btn primary" data-job-view="${esc(active.id)}" title="这个项目正在训练">训练中…</button>`
       : `<button class="rl-btn primary" data-job-start ${jobs && jobs.project ? '' : 'disabled title="新项目先保存"'}>${I.play}<span>${dirty ? '保存并开始训练' : '开始训练'}</span></button>`;
+    const servers = (jobs && jobs.servers) || [];
+    dropScope('th');
+    const where = servers.length && !active ? `<span class="rl-where"><em>运行在</em>${dd([['', '本机'], ...servers.map(item => [item.name, item.name, item.host])], runAt,
+      value => { runAt = value; if (store) store.setItem('rl.runAt', value); renderTraining(); }, {scope: 'th', search: false})}</span>` : '';
     patch(box.querySelector('.rl-thead'), 'h', `<h3>训练</h3><span class="rl-psub">${esc(training.recipe || 'train.yaml')}</span>
-      <span class="grow"></span>${dirty ? '<span class="rl-pdirty">未保存</span>' : ''}${start}`);
+      <span class="grow"></span>${dirty ? '<span class="rl-pdirty">未保存</span>' : ''}${where}${start}`);
     const rail = `<button class="rl-titem${jobView === 'settings' ? ' on' : ''}" data-job-view="settings">${I.network}<span>训练设置</span></button>
       <div class="rl-tgroup">运行记录</div>` + (list.length ? list.map(job => {
         const progress = job.progress && job.phase === 'train' ? ` · ${job.progress.step}/${job.progress.total}` : '';
         const phase = isLive(job.status) && job.phase ? (jobs.phases.find(([key]) => key === job.phase) || [])[1]
           : job.testing ? '测试中' : JOB_STATUS[job.status];
         return `<button class="rl-titem run${jobView === job.id ? ' on' : ''}" data-job-view="${esc(job.id)}">
-          <i class="rl-dot ${job.testing ? 'running' : job.status}"></i><span>${whenOf(job.created)}</span><em>${esc(phase || '')}${progress}</em></button>`;
-      }).join('') : '<div class="rl-tnone">还没有运行</div>');
+          <i class="rl-dot ${job.testing ? 'running' : job.status}"></i><span>${whenOf(job.created)}</span><em>${esc(phase || '')}${progress}${job.server ? ` · ${esc(job.server)}` : ''}${job.origin === 'terminal' ? ' · 终端' : ''}</em></button>`;
+      }).join('') : '<div class="rl-tnone">还没有运行</div>')
+      + `<div class="rl-tgroup">服务器</div>` + ((jobs && jobs.servers) || []).map(item =>
+        `<button class="rl-titem srv${jobView === 'server:' + item.name ? ' on' : ''}" data-job-view="server:${esc(item.name)}">${I.cube}<span>${esc(item.name)}</span>
+          <em>${esc(item.user ? item.user + '@' : '')}${esc(item.host)}</em></button>`).join('')
+      + `<button class="rl-titem add${jobView === 'server:' ? ' on' : ''}" data-job-view="server:">${I.plus}<span>添加服务器</span></button>`;
     patch(box.querySelector('.rl-trail'), 'r', rail);
     const main = box.querySelector('.rl-tmain');
     if (jobView === 'settings') {
       if (main.dataset.view !== 'settings') { main.innerHTML = ''; main.dataset.view = 'settings'; }
       dropScope('rg');
       patch(main, 's', settingsHtml());
+      return;
+    }
+    if (jobView.startsWith('server:')) {
+      if (main.dataset.view !== jobView) { main.innerHTML = ''; main.dataset.view = jobView; }
+      patch(main, 'v', serverHtml(jobView.slice(7)));
       return;
     }
     if (main.dataset.view !== jobView) { main.innerHTML = ''; main.dataset.view = jobView; }
@@ -1686,12 +1949,24 @@
     const remove = button.dataset.randRemove;
     if (remove !== undefined) return editTraining({op: 'remove', index: +remove});
     if (button.dataset.tier) return editTraining({op: 'tier', name: button.dataset.tier});
+    if (button.dataset.sim) { const [name, value] = button.dataset.sim.split(':'); return editTraining({op: 'simulation', name, value}); }
+    if (button.dataset.gpu !== undefined) {  // at least one stays chosen
+      const gpus = new Set(training.hardware.gpus), gpu = +button.dataset.gpu;
+      gpus.has(gpu) ? gpus.delete(gpu) : gpus.add(gpu);
+      return gpus.size ? editTraining({op: 'gpus', gpus: [...gpus]}) : undefined;
+    }
     if (button.dataset.jobView) return showJob(button.dataset.jobView);
     if (button.dataset.jobStart !== undefined) return startTraining();
     if (button.dataset.jobStop) return confirmStop(button.dataset.jobStop);
     if (button.dataset.testStep) return testStep(+button.dataset.testStep);
+    if (button.dataset.jobFrom) return confirmFrom(jobView, +button.dataset.jobFrom);
     if (button.dataset.ckpt) { jobLook.step = +button.dataset.ckpt; return renderTraining(); }
     if (button.dataset.zoomReset !== undefined) return resetZoom();
+    if (button.dataset.chartZoom) {  // the next drag on that chart draws the range to zoom to
+      const entry = charts.get(button.dataset.chartZoom);
+      if (entry) entry.chart.dispatchAction({type: 'takeGlobalCursor', key: 'dataZoomSelect', dataZoomSelectActive: true});
+      return;
+    }
     if (button.dataset.chartWide) {
       const tag = button.dataset.chartWide, entry = charts.get(tag);
       if (jobLook.wide.has(tag)) jobLook.wide.delete(tag); else jobLook.wide.add(tag);
@@ -1704,20 +1979,41 @@
       jobLook.zoom = null;
       return loadJob(true);
     }
+    if (button.dataset.srvSave !== undefined) return saveServer();
+    if (button.dataset.srvCheck !== undefined) return checkServer(jobView.slice(7));
+    if (button.dataset.srvRemove !== undefined) {
+      const name = jobView.slice(7);
+      return dialog('删除服务器', `<p>只删掉登记（${esc(name)}），服务器上的文件和已拷回的记录都不动。</p>`, [
+        ['取消', '', closeDialog], ['删除', 'danger', async () => { closeDialog(); await act('jobs/server_remove', {name}); await loadJobs(); showJob('settings'); }]]);
+    }
     if (button.dataset.copy) { navigator.clipboard?.writeText(button.dataset.copy).then(() => toast('已复制命令'), () => toast(button.dataset.copy)); }
   });
+  function confirmFrom(id, step) {
+    dialog('接着训练', `<p>以第 ${step} 轮的权重为起点，按项目现在的任务、奖励和训练设置新开一次训练；优化器和轮数从头开始。</p>
+      <p>任务、奖励可以改；策略的输入和动作要和那次一样，否则启动时报错。</p>`, [
+      ['取消', '', closeDialog], ['开始', 'primary', async () => {
+        closeDialog();
+        if (ui && ui.dirty) { const saved = await act('ui/save', {}); if (!saved) return; }
+        const job = await act('jobs/start', {server: runAt || null, from: id, step});
+        if (job && job.id) { await loadJobs(); showJob(job.id); }
+      }]]);
+  }
   function confirmStop(id) {
     dialog('停止训练', '<p>停止后这次运行不会继续，已经存下的检查点保留。</p>', [
       ['取消', '', closeDialog], ['停止', 'danger', async () => { closeDialog(); await act('jobs/stop', {id}); await loadJobs(); loadJob(true); }]]);
   }
-  $('rl-mains').addEventListener('click', event => {
-    const button = event.target.closest('[data-main]');
-    if (button) setMain(button.dataset.main);
-  });
   function sceneSections(s) {
     // The policy as one card: what it reads, then (an arrow) the robots it drives. With two layers the card
     // holds both in order, an arrow between them (its tooltip: what the first hands the second, from policy.py).
     const out = [], layers = s.components, two = layers.length > 1;
+    if (!layers.length) {  // a blank project: no policy until a model is added
+      const ready = (s.robots || []).length > 0;
+      out.push(['policy', `<span class="mod">${I.network}</span>策略`, `<button class="rl-btn wide subtle above" data-act="add_model"${ready ? '' : ' disabled'}
+        title="${ready ? '新建一层策略，用标准网络：读哪些输入在它的卡片里选，驱动场景里的机器人' : '先添加机器人'}">${I.plus}<span>添加模型</span></button>
+        ${ready ? '' : '<div class="rl-hint">先添加机器人，策略才有要控制的对象</div>'}`]);
+      out.push(['task', `<span class="mod">${I.target}</span>任务`, taskCard(s)]);
+      return out;
+    }
     const arrow = dashed => `<svg viewBox="0 0 12 30" width="12" height="30"><path d="M6 2v24" stroke="currentColor" stroke-width="2"
         stroke-linecap="round"${dashed ? ' stroke-dasharray="3 4"' : ''}/><path d="M1.5 21.5 6 27l4.5-5.5" fill="none" stroke="currentColor"
         stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -1764,11 +2060,21 @@
   // A component's inputs as one list: the entities it reads, then what it reads from outside the scene (the
   // simulation, earlier components). Each group unfolds in place to tick its quantities; the arrow opens the
   // entity's own properties. Entities it does not read yet come from "添加".
+  // Inputs added but with nothing ticked yet are kept per project, so a reload does not take them away.
+  const addedKey = () => 'rl.inputs.added.' + ((ui && ui.project) || '');
   const inputsOpen = new Set(JSON.parse((store && store.getItem('rl.inputs')) || '[]')), inputsAdded = new Set();
+  let inputsAddedFor = null;
+  function addedInputs() {
+    if (inputsAddedFor !== addedKey()) {
+      inputsAddedFor = addedKey(); inputsAdded.clear();
+      for (const id of JSON.parse((store && store.getItem(inputsAddedFor)) || '[]')) inputsAdded.add(id);
+    }
+    return inputsAdded;
+  }
   function inputList(c) {
     // What it reads, and what was just added; the rest (unread entities, the simulation's gravity, other
     // components' outputs) waits in 添加输入.
-    const shown = c.inputs.filter(g => g.read || inputsAdded.has(`${c.role}|${g.key}`));
+    const shown = c.inputs.filter(g => g.read || addedInputs().has(`${c.role}|${g.key}`));
     // A layer that reads its own name reads its previous actions: the group is the layer itself, its row says what.
     const groupName = g => g.path ? g.label : g.key === c.role ? `${roleName(g.key)}（自己）` : roleName(g.key);
     const more = c.inputs.filter(g => !shown.includes(g)).map(g => [g.key, g.key === c.role && !g.path ? `${groupName(g)} 上一步的动作` : groupName(g)]);
@@ -1816,10 +2122,9 @@
     if (!c.trained)
       return `<div class="rl-comp rl-model">${head}${rows}</div>`;
     const hidden = (t.hidden_dims || []).join(', ');
-    rows += `<div class="rl-field"><span class="rl-lbl">隐藏层</span>
+    // 高级: the network's size and the generated network's own constants; their defaults work.
+    let advanced = `<div class="rl-field"><span class="rl-lbl" title="每层的宽度（train.yaml actor.model.hidden_dims）">隐藏层</span>
       <input data-network="hidden_dims" value="${esc(hidden)}" placeholder="256, 128" spellcheck="false"></div>`;
-    // 高级: the generated network's own constants and the exploration noise; their defaults work.
-    let advanced = '';
     for (const field of (generated || {}).parameters || []) {
       const value = p.parameters && p.parameters[field.name] !== undefined ? p.parameters[field.name] : field.default;
       advanced += `<div class="rl-field"><span class="rl-lbl">${esc(field.label)}</span>${nf(`preset:${field.name}`, value,
@@ -1862,27 +2167,29 @@
       <p class="rl-hint">可以先复制一份再覆盖；覆盖后仍可用 Ctrl-Z 撤回场景的改动，但 policy.py 需要自己备份。</p>`, [
       ['取消', '', closeDialog], ['覆盖', 'danger', () => { closeDialog(); act('outliner/policy_preset', {name, force: true}); }]]);
   }
-  // The subject picker: the scene's things as the tree lists them, a robot's joints folded under it.
+  // The subject picker: the scene's things as the tree lists them, a robot's frames (its tcp: where an arm works) and
+  // joints folded under it -- open from the start for a robot fixed to its base, whose base never moves.
   function openSubject(button) {
     const k = (inspector.scene || {}).task || {}, index = +button.dataset.subject, groups = k.groups || [];
     const subject = ((k.conditions || [])[index] || {}).subject || {};
     const pop = $('rl-pop'), rect = button.getBoundingClientRect(), widened = new Set();
     for (const group of groups)
-      if ((group.joints || []).some(joint => joint.key === subject.value)) widened.add(group.key);
+      if (group.fixed || [...(group.points || []), ...(group.joints || [])].some(child => child.key === subject.value)) widened.add(group.key);
     const search = groups.length > 8;
     const draw = words => {
       const hit = (text, key) => !words || `${text} ${key}`.toLowerCase().includes(words);
       const html = [];
       for (const group of groups) {
-        const joints = group.joints || [], open = widened.has(group.key) || (words && joints.some(j => hit(j.label, j.key)));
+        const joints = [...(group.points || []).map(point => ({...point, point: true})), ...(group.joints || [])];
+        const open = widened.has(group.key) || (words && joints.some(j => hit(j.label, j.key)));
         const shown = joints.filter(joint => hit(joint.label, joint.key));
         if (!hit(group.label, group.key) && !shown.length) continue;
-        html.push(`<div class="rl-srow${group.key === subject.value ? ' on' : ''}" data-key="${esc(group.key)}">
+        html.push(`<div class="rl-srow${group.key === subject.value ? ' on' : ''}" data-key="${esc(group.key)}"${group.fixed ? ' title="底座固定：它本身不会移动，选下面的末端（tcp）"' : ''}>
           ${joints.length ? `<span class="caret${open ? ' open' : ''}" data-fold="${esc(group.key)}">${I.caret}</span>` : '<span class="caret none"></span>'}
           <span class="ico">${svg(ICON[group.icon] || ICON.box)}</span><span class="nm">${esc(group.label)}</span></div>`);
         if (open)
           html.push(...shown.map(joint => `<div class="rl-srow sub${joint.key === subject.value ? ' on' : ''}" data-key="${esc(joint.key)}">
-            <span class="caret none"></span><span class="ico">${svg(joint.prismatic ? ICON.slide : ICON.joint)}</span>
+            <span class="caret none"></span><span class="ico">${joint.point ? I.target : svg(joint.prismatic ? ICON.slide : ICON.joint)}</span>
             <span class="nm">${esc(joint.label)}</span></div>`));
       }
       return html.join('') || '<div class="none">没有匹配项</div>';
@@ -1926,7 +2233,7 @@
       ['取消', '', closeDialog], ['覆盖', 'danger', () => { closeDialog(); act('outliner/task', {...body, force: true}); }]]);
     return r;
   }
-  const saveInputs = () => store && store.setItem('rl.inputs', JSON.stringify([...inputsOpen]));
+  const saveInputs = () => { if (store) { store.setItem('rl.inputs', JSON.stringify([...inputsOpen])); store.setItem(addedKey(), JSON.stringify([...inputsAdded])); } };
   const withFrames = (shape, frames) => shape ? shape.replace(/^B×/, `B×${frames}×`) : `B×${frames}×…`;
   // A quantity outside the scene's entities, named for what it is to this component.
   function extraLabel(q, role) {
@@ -1941,6 +2248,9 @@
     if (d.scale) transform += vec3('缩放', 'scale', d.scale, {step: .01, digits: 3});
     if (d.kind === 'entity') transform += parentLines(d);
     out.push(['transform', '变换', transform]);
+    if (d.map) out.push(['map', '地图', `<div class="rl-field"><span class="rl-lbl">显示</span><div class="rl-seg">${d.map.choices.map(([k, l]) =>
+      `<button data-map="${k}" class="${k === d.map.display ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+      <div class="rl-field"><span class="rl-lbl">碰撞</span><span class="rl-note">${esc(d.map.collision)}</span></div>`]);
     if (d.camera) out.push(['view', '画面', `<div class="rl-cam" style="aspect-ratio:${d.camera.width} / ${d.camera.height}" title="编辑器示意渲染：位姿与内参同 scene.yaml，不是仿真传感器图像">
       <img id="rl-cam" alt="">${d.camera.error ? `<span class="err">${esc(d.camera.error)}</span>` : ''}<button class="rl-icon" data-act="camera" title="重新渲染">${I.rotate}</button></div>
       <button class="rl-btn wide" data-act="camera_view" title="相机移到当前 3D 视图的位置并朝同一方向看；装在连杆上的相机保持安装，记录相对连杆的位姿">${I.focus}<span>对准当前视角</span></button>`]);
@@ -1976,7 +2286,7 @@
     if (d.shape) out.push(['shape', '形状', `<div class="rl-seg">${[['point', '点'], ['direction', '方向'], ['rectangle', '矩形'], ['box', '长方体']].map(([k, label]) =>
         `<button data-shape="${k}" class="${d.shape.shape === k ? 'on' : ''}">${label}</button>`).join('')}</div>` +
       (d.shape.size.length ? `<div class="rl-row3"><span>尺寸</span>${d.shape.size.map((v, i) => nf(`size:${i}`, v, {step: .01, digits: 3, axis: 'xyz'[i]})).join('')}</div>` : '')]);
-    if (d.reset) out.push(['reset', '复位', resetBody(d.reset)]);
+    if (d.reset) out.push(['reset', '生成位置', resetBody(d.reset)]);
     if (d.motion && !d.motion.blocked) out.push(['motion', '运动', motionBody(d.motion)]);
     return out;
   }
@@ -2087,12 +2397,30 @@
       });
   }
   const deg = r => Math.round(r * 1800 / Math.PI) / 10;
+  // Where the entity is put each episode, as the task card asks it: fixed or random, then (random) in which area, its
+  // heading fixed or random over a range, and for an abstract entity how often it is moved mid-episode. The view
+  // draws the area and the range of headings (_draw_reset).
+  const FULL_TURN = [-Math.PI, Math.PI];
   function resetBody(reset) {
-    const options = [['', '固定位置'], ...reset.areas.map(a => [a, '随机放进 ' + baseName(a)])];
-    return `<div class="rl-field"><span class="rl-lbl">每回合</span>${dd(options, reset.region || '', region =>
-        act('ui/reset', {region: region || null, yaw: inspector.reset.yaw, interval: inspector.reset.interval}))}</div>` +
-      (reset.region ? `<div class="rl-field"><span class="rl-lbl">朝向</span>${nf('yaw:0', deg(reset.yaw[0]), {step: 5, digits: 1, unit: '°'})}${nf('yaw:1', deg(reset.yaw[1]), {step: 5, digits: 1, unit: '°'})}</div>` +
-        (reset.abstract ? `<div class="rl-field"><span class="rl-lbl">重采样</span>${nf('interval', reset.interval || 0, {step: .5, digits: 2, unit: 's'})}</div>` : '') : '');
+    const seg = (attr, items, on) => `<div class="rl-seg">${items.map(([key, label, hint]) =>
+      `<button data-${attr}="${key}" class="${key === on ? 'on' : ''}"${hint ? ` title="${esc(hint)}"` : ''}>${label}</button>`).join('')}</div>`;
+    const random = !!reset.region;
+    let body = `<div class="rl-field"><span class="rl-lbl">位置</span>${seg('rpos', [['fixed', '固定', '每回合都在现在的位置'],
+      ['random', '随机', '每回合在一个区域里随机取位置']], random ? 'random' : 'fixed')}</div>`;
+    if (!random) return body;
+    const areas = reset.areas.map(area => [area, baseName(area)]);
+    body += `<div class="rl-field"><span class="rl-lbl">区域</span>${dd([...areas, ['__new__', '新建区域…']], reset.region, value =>
+      value === '__new__' ? act('ui/reset_area', {yaw: reset.yaw, interval: reset.interval})
+        : act('ui/reset', {region: value, yaw: reset.yaw, interval: reset.interval}))}</div>`;
+    const turning = Math.abs(reset.yaw[1] - reset.yaw[0]) > 1e-6;
+    body += `<div class="rl-field"><span class="rl-lbl">朝向</span>${seg('ryaw', [['fixed', '固定', '朝向不变'],
+      ['random', '随机', '绕竖直轴随机转一个角度']], turning ? 'random' : 'fixed')}</div>`;
+    if (turning) body += `<div class="rl-field"><span class="rl-lbl" title="在它现在的朝向上，绕竖直轴（Z）再转这么多度；俯视逆时针为正。视图里黑色箭头是 0°，橙色扇形是范围">转动</span>
+      ${nf('yaw:0', deg(reset.yaw[0]), {step: 5, digits: 1, unit: '°'})}<i class="rl-to">到</i>${nf('yaw:1', deg(reset.yaw[1]), {step: 5, digits: 1, unit: '°'})}</div>
+      <div class="rl-note" style="padding: 0 0 4px 62px">0° 为现在朝向（黑箭头），绕 Z 轴转，俯视逆时针为正</div>`;
+    if (reset.abstract) body += `<div class="rl-field"><span class="rl-lbl" title="回合中途每隔这么久换一个新的随机位置；0 表示只在回合开始时随机">换位</span>
+      ${nf('interval', reset.interval || 0, {step: .5, digits: 2, unit: 's'})}<span class="rl-note">${reset.interval ? '回合中途也换' : '只在回合开始'}</span></div>`;
+    return body;
   }
   function motionBody(motion) {
     const m = motion.draft || {}, kind = m.type || '';
@@ -2174,7 +2502,7 @@
     }
     list.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
     const scroll = box.scrollTop;
-    box.innerHTML = head + list.map(([key, title, body]) => `<section class="rl-sec${folded.has(key) ? ' folded' : ''}" data-sec="${key}">
+    box.innerHTML = head + list.map(([key, title, body]) => `<section class="rl-sec${folded.has(key) ? ' folded' : ''}${flashed.key === key && Date.now() < flashed.until ? ' flash' : ''}" data-sec="${key}">
       <h4 draggable="true">${title}<span class="chev">${I.chev}</span></h4><div class="body">${body}</div></section>`).join('');
     box.scrollTop = scroll;
     shownCamera = null; showCamera();
@@ -2183,7 +2511,7 @@
   right.addEventListener('click', event => {
     const t = event.target, d = inspector;
     const head = t.closest('.rl-sec > h4');
-    if (head) { const key = head.parentElement.dataset.sec; folded.has(key) ? folded.delete(key) : folded.add(key); saveSections(); renderInspector(); return; }
+    if (head) { const key = head.parentElement.dataset.sec; folded.has(key) ? openOnly(key) : folded.add(key); saveSections(); renderInspector(); return; }
     const tab = t.closest('[data-tab]');
     if (tab) return tab.disabled ? undefined : showTab(tab.dataset.tab);
     const a = t.closest('[data-act]')?.dataset.act;
@@ -2195,6 +2523,18 @@
     if (a === 'pick') return setPicking(!(ui && ui.picking));
     if (a === 'camera') return act('ui/camera', {});
     if (a === 'camera_view') return act('ui/camera_view', {});
+    if (a === 'add_model') return act('ui/add_model', {});
+    const rpos = t.closest('[data-rpos]'), ryaw = t.closest('[data-ryaw]');
+    if (rpos && d.reset) {
+      if (rpos.dataset.rpos === 'fixed') return act('ui/reset', {region: null});
+      if (d.reset.region) return;
+      return d.reset.areas.length ? act('ui/reset', {region: d.reset.areas[0], yaw: d.reset.yaw, interval: d.reset.interval})
+        : act('ui/reset_area', {yaw: d.reset.yaw, interval: d.reset.interval});
+    }
+    if (ryaw && d.reset && d.reset.region)
+      return act('ui/reset', {region: d.reset.region, yaw: ryaw.dataset.ryaw === 'random' ? FULL_TURN : [0, 0], interval: d.reset.interval});
+    const mapMode = t.closest('[data-map]');
+    if (mapMode) return act('ui/map_display', {mode: mapMode.dataset.map});
     if (a === 'split_policy') return splitDialog();
     if (t.closest('[data-advanced]')) { advancedOpen = !advancedOpen; return renderInspector(); }
     const pickSubject = t.closest('[data-subject]');
@@ -2202,14 +2542,25 @@
     const taskNew = t.closest('[data-task-new]');
     if (taskNew) { const [index, slot] = taskNew.dataset.taskNew.split(':'); return act('outliner/task_entity', {index: +index, slot}); }
     if (t.closest('[data-task-add]')) return editTask({op: 'add'});
-    if (t.closest('[data-task-replace]')) return editTask({op: 'start'});
+    if (t.closest('[data-task-replace]')) {
+      return dialog('用任务卡重写', '<p>设置好任务后，task.py 会被<b>替换</b>，原文件留作 task.py.bak。</p>', [
+        ['取消', '', closeDialog], ['重写', 'danger', () => { closeDialog(); editTask({op: 'start'}); }]]);
+    }
     const taskLink = t.closest('[data-tlink]');
     if (taskLink) {
       const [index, value] = taskLink.dataset.tlink.split(':');
       return editTask({op: 'link', index: +index, value});
     }
     const rewardRemove = t.closest('[data-reward-remove]');
-    if (rewardRemove) return editTask({op: 'reward', remove: +rewardRemove.dataset.rewardRemove});
+    if (rewardRemove) {
+      const key = rewardRemove.dataset.rewardRemove;
+      return editTask({op: 'reward', remove: /^\d+$/.test(key) ? +key : key});
+    }
+    const rewardShape = t.closest('[data-reward-shape]');
+    if (rewardShape && !rewardShape.classList.contains('on')) {
+      const [index, key] = rewardShape.dataset.rewardShape.split(':');
+      return editTask({op: 'reward', index: +index, shape: key});
+    }
     const taskMode = t.closest('[data-task-mode]');
     if (taskMode && !taskMode.classList.contains('on')) return editTask({op: 'task', parameters: {mode: taskMode.dataset.taskMode}});
     const taskRemove = t.closest('[data-task-remove]');
@@ -2359,7 +2710,8 @@
     for (;;) {
       try {
         ui = await api('ui/state'); renderTop();
-        if (ui.start && !startShown) startDialog();
+        if (ui.start && !startShown) { startShown = true; showHome(true); }
+        await loadGuide();
         await loadTree();
         const data = await api('ui/inspector' + (inspector.revision === null ? '' : `?revision=${inspector.revision}`));
         if (data.owner !== undefined) { if (!interacting) { inspector = data; renderInspector(); } } else inspector.revision = data.revision;

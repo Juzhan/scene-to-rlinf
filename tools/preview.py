@@ -97,6 +97,10 @@ def preview(cfg, options, *, recording):
         raise ValueError("view/record require an Isaac task configuration or registered environment")
     if not recording and not os.environ.get("DISPLAY"):
         raise RuntimeError("No DISPLAY: use record or launch view from a desktop terminal")
+    if recording:
+        # Recording needs no window: without DISPLAY pyglet renders offscreen (EGL). Through a window of the desktop
+        # (what a DISPLAY makes it use) the frames are black once the screen is locked or off.
+        os.environ.pop("DISPLAY", None)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     destination = Path(cfg.runner.logger.log_path) / "previews" / timestamp
     destination.mkdir(parents=True, exist_ok=False)
@@ -265,8 +269,8 @@ def preview(cfg, options, *, recording):
                 report["truncated"] += int(truncated.sum())
                 if options.camera and not recording:
                     native.show_image(native.camera_image(options.camera))
-                elif options.camera_render and not recording:
-                    native.show_preview()
+                elif hasattr(native, "show_preview") and not recording:
+                    native.show_preview()  # explicit --camera-render, or the backend chose it (a Gaussian map)
                 if writer is not None:
                     frame = camera_frame() if options.camera else native.render()
                     if frame is None or not frame.size or (frame.std() <= 1 and not options.camera):

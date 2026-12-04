@@ -19,10 +19,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import servers as _servers  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 JOBS = ROOT / 'outputs' / 'jobs'
@@ -30,6 +35,7 @@ PHASES = ('check', 'train', 'evaluate', 'record')
 PHASE_LABELS = {'check': '检查', 'train': '训练', 'evaluate': '评估', 'record': '录像'}
 RECORD_STEPS = 300
 RUNNING = ('queued', 'running', 'stopping')
+JOB_LABELS = {'queued': '排队中', 'running': '训练中', 'stopping': '停止中', 'done': '完成', 'failed': '失败', 'stopped': '已停止'}
 _REEXEC_MARKER = 'RLINF_GROUP_INTERPRETER'  # shared/assembly/runtimes.py: set in a re-executed run.py
 _ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
@@ -89,7 +95,9 @@ def _settled(job):
 
 
 def jobs(project=None):
-    """Every job (newest first), or a project's."""
+    """Every job (newest first), or a project's (with its runs started from the terminal, ``adopt``)."""
+    if project is not None:
+        adopt(project)
     if not JOBS.is_dir():
         return []
     found = []
@@ -103,6 +111,52 @@ def jobs(project=None):
     return sorted(found, key=lambda job: job['created'], reverse=True)
 
 
+def adopt(project, settle=120.0):
+    """Training runs of ``project`` started from the terminal (``run.py train``; they have no job): recorded as jobs
+    too, so the training page lists them and can test and download them. ``done`` when the last checkpoint is the
+    recipe's last epoch, else ``stopped``. A run whose files changed in the last ``settle`` seconds may still be
+    training: it is left for a later call."""
+    runs = ROOT / 'outputs' / project / 'runs'
+    if not runs.is_dir():
+        return
+    known = set()
+    for folder in JOBS.iterdir() if JOBS.is_dir() else ():
+        try:
+            job = _load(folder.name)
+        except (KeyError, ValueError, OSError):
+            continue
+        if job.get('project') == project:
+            for path in (job.get('run'), job.get('snapshot') and str(Path(job['snapshot']).parent)):
+                if path:
+                    known.add(str(Path(path).resolve()))
+    for run in sorted(runs.iterdir()):
+        snapshot = run / 'snapshot'
+        if not snapshot.is_dir() or str(run.resolve()) in known:
+            continue
+        checkpoint = _latest_checkpoint(run)
+        if not checkpoint:
+            continue
+        newest = max((path.stat().st_mtime for path in run.rglob('*') if path.is_file()), default=0.0)
+        if time.time() - newest < settle:
+            continue
+        try:
+            from omegaconf import OmegaConf
+            epochs = OmegaConf.select(OmegaConf.load(snapshot / 'train.yaml'), 'runner.max_epochs')
+        except Exception:  # noqa: BLE001 - a snapshot without a readable recipe: done if it has weights at all
+            epochs = None
+        status = 'done' if epochs is None or _step_of(checkpoint) >= int(epochs) else 'stopped'
+        created = snapshot.stat().st_mtime
+        job_id = f'{datetime.fromtimestamp(created).strftime("%Y%m%d_%H%M%S")}_{project}_{run.name[-6:]}'
+        if _path(job_id).is_file():
+            continue
+        _path(job_id).parent.mkdir(parents=True, exist_ok=True)
+        _save({'id': job_id, 'project': project, 'server': None, 'created': created, 'started': created,
+               'ended': newest, 'status': status, 'phase': None, 'error': None, 'pid': None, 'origin': 'terminal',
+               'phases': {'train': {'status': status, 'started': created, 'ended': newest, 'exit_code': 0}},
+               'run': str(run), 'snapshot': str(snapshot), 'checkpoint': checkpoint, 'evaluation': None, 'video': None,
+               'progress': None, 'tests': {}, 'camera': None})
+
+
 def command(job, phase, checkpoint=None):
     """The run.py command of a phase, as a person would type it (``run.sh`` picks the interpreter the same way);
     evaluate and record use ``checkpoint`` (default: the training's last)."""
@@ -110,36 +164,64 @@ def command(job, phase, checkpoint=None):
     if phase == 'check':
         return ['bash', 'run.sh', 'check', project]
     if phase == 'train':
-        return ['bash', 'run.sh', 'train', project]
+        start = job.get('init') or {}
+        if not start.get('checkpoint'):
+            return ['bash', 'run.sh', 'train', project]
+        weights = start['checkpoint']
+        entry = _server(job)
+        if entry:
+            weights = _servers.remote_path(entry, weights)
+        # Initialized from those weights, the project as it is now (task and rewards may have changed; the policy's
+        # inputs and actions may not: run.py checks them against that run's snapshot). Optimizer and epochs start anew.
+        return ['bash', 'run.sh', 'train', project, '--allow-scene-change', f'+actor.model.initial_checkpoint={weights}']
     snapshot, checkpoint = job.get('snapshot'), checkpoint or job.get('checkpoint')
     if not snapshot or not checkpoint:
         raise ValueError(f'{PHASE_LABELS[phase]}需要训练产生的快照和检查点')
+    entry = _server(job)
+    if entry:  # the records are copies of the server's: the command names the server's own files
+        snapshot, checkpoint = _servers.remote_path(entry, snapshot), _servers.remote_path(entry, checkpoint)
     if phase == 'evaluate':
         return ['bash', 'run.sh', 'evaluate', project, '--snapshot', snapshot, f'runner.ckpt_path={checkpoint}']
+    view = job.get('camera') or {}
+    camera = [*('--camera-eye', *(f'{float(value):.3f}' for value in view['eye'])),
+              *('--camera-target', *(f'{float(value):.3f}' for value in view['target']))] if view.get('eye') else []
     return ['bash', 'run.sh', 'record', project, '--snapshot', snapshot, '--actions', 'policy',
-            '--checkpoint', checkpoint, '--steps', str(RECORD_STEPS)]
+            '--checkpoint', checkpoint, '--steps', str(RECORD_STEPS), *camera]
 
 
 # ------------------------------------------------------------------------------------------------------------ start
-def start(project, phases=PHASES):
-    """Start a job for ``project`` (a folder of projects/) in the background; returns its record. One job per project
-    runs at a time."""
+def start(project, phases=PHASES, server=None, camera=None, init=None):
+    """Start a job for ``project`` (a folder of projects/) in the background, here or on registered ``server``;
+    returns its record. One job per project runs at a time. ``camera`` ``{'eye', 'target'}``: the viewpoint the
+    videos are recorded from (the editor's view when it was started; default: the backend's own). ``init``
+    ``{'job', 'step'}``: start from the weights a run of this project saved at that epoch (not a resume: the
+    optimizer, the learning-rate schedule and the epoch count start anew)."""
     if not (ROOT / 'projects' / project / 'train.yaml').is_file():
         raise ValueError(f'projects/{project} 没有 train.yaml，不能训练')
+    if server:
+        _servers.server(server)
     busy = _busy(project)
     if busy:
         raise ValueError(f'{project} 有训练或测试在进行（{busy}）；等它结束或先停止')
     phases = [phase for phase in PHASES if phase in phases]
+    if init:
+        source = _load(init['job'])
+        if source['project'] != project:
+            raise ValueError('只能从这个项目自己的存档接着训练')
+        if (source.get('server') or None) != (server or None):
+            raise ValueError(f'那次训练的存档在{source.get("server") or "本机"}：接着训练要在同一台机器上')
+        init = {'job': source['id'], 'step': int(init['step']), 'checkpoint': _checkpoint_of(source, init['step'])}
     created = time.time()
     job_id = f'{datetime.fromtimestamp(created).strftime("%Y%m%d_%H%M%S")}_{project}'
     folder = JOBS / job_id
     folder.mkdir(parents=True)
-    job = {'id': job_id, 'project': project, 'created': created, 'started': None, 'ended': None,
+    job = {'id': job_id, 'project': project, 'server': server or None, 'created': created, 'started': None, 'ended': None,
            'status': 'queued', 'phase': None, 'error': None, 'pid': None,
            'phases': {phase: {'status': 'pending', 'started': None, 'ended': None, 'exit_code': None}
                       for phase in phases},
            'run': None, 'snapshot': None, 'checkpoint': None, 'evaluation': None, 'video': None, 'progress': None,
-           'tests': {}}
+           'tests': {}, 'camera': camera if camera and camera.get('eye') and camera.get('target') else None,
+           'init': init or None}
     job['status'] = 'running'
     _save(job)
     _spawn(job)
@@ -161,8 +243,9 @@ def checkpoints(job):
     for folder in Path(run).glob('*/checkpoints/global_step_*') if run else ():
         if (folder / 'actor' / 'model_state_dict' / 'full_weights.pt').is_file():
             size = sum(item.stat().st_size for item in folder.rglob('*') if item.is_file())
-            found.append({'step': int(folder.name.rpartition('_')[2]), 'size': size,
-                          'full': (folder / 'actor' / 'dcp_checkpoint').is_dir()})
+            # a server's run copies only the weights here; whether resuming is possible there is not known here
+            full = None if job.get('server') else (folder / 'actor' / 'dcp_checkpoint').is_dir()
+            found.append({'step': int(folder.name.rpartition('_')[2]), 'size': size, 'full': full})
     return sorted(found, key=lambda item: item['step'])
 
 
@@ -224,9 +307,27 @@ def stop(job_id):
     for test in testing:
         test['status'] = 'stopping'
     _save(job)
+    if _server(job):
+        _remote_kill(job)
     for pid in [job['pid']] * (job['status'] == 'stopping') + [test['pid'] for test in testing]:
         _kill_group(pid)
     return _settled(_load(job_id))
+
+
+def _remote_kill(job):
+    """End what the job runs on its server: each command there leads its own process group, its id in a pid file."""
+    folder = f'outputs/jobs/{job["id"]}'
+    # the groups are read once: a command's wrapper removes its pid file as soon as the leader exits, while workers
+    # it started (Ray's) may still be there for the second, harder signal
+    script = (f'groups=$(cat {folder}/*.pid 2>/dev/null); for g in $groups; do kill -TERM -- -$g 2>/dev/null; done; '
+              'for i in $(seq 50); do alive=; for g in $groups; do kill -0 -- -$g 2>/dev/null && alive=1; done; '
+              '[ -z "$alive" ] && break; sleep .1; done; '
+              'for g in $groups; do kill -KILL -- -$g 2>/dev/null; done; '
+              f'rm -f {folder}/*.pid; true')
+    try:
+        _servers.run(_servers.ssh(_server(job), script), timeout=30)
+    except Exception:  # unreachable: the local side still stops; the record says so
+        pass
 
 
 def _kill_group(pid):
@@ -256,6 +357,12 @@ def _latest_checkpoint(run):
     return str(best[1]) if best else None
 
 
+def _here(job, path):
+    """A path a command printed, as the path here (on a server it is the copy in this workspace)."""
+    entry = _server(job) if job else None
+    return _servers.local_path(entry, path) if entry else path
+
+
 def _trained(job):
     """``(snapshot, checkpoint)`` the training left, also for a run stopped part way (its train log names the run;
     the last checkpoint saved before the stop is tested)."""
@@ -264,7 +371,7 @@ def _trained(job):
         log = _phase_log(job['id'], 'train')
         frozen = re.search(r'Frozen project: (\S+)', _ANSI.sub('', log.read_text(errors='replace'))) \
             if log.is_file() else None
-        snapshot = frozen.group(1) if frozen else None
+        snapshot = _here(job, frozen.group(1)) if frozen else None
     return snapshot, (_latest_checkpoint(Path(snapshot).parent) if snapshot else None)
 
 
@@ -280,8 +387,47 @@ def _evaluation(text):
     return found or None
 
 
-def _execute(arguments, log_path):
-    """Run one command into its log; ``(exit code, the log's text)``."""
+def _server(job):
+    return _servers.server(job['server']) if job.get('server') else None
+
+
+def _remote(job, arguments, key):
+    """``arguments`` as run on the job's server: in its workspace, leading its own process group (pid file
+    ``outputs/jobs/<id>/<key>.pid`` there, for ``stop``), without a display or run.py's re-exec marker."""
+    folder = f'outputs/jobs/{job["id"]}'
+    inner = f'echo $$ > {folder}/{key}.pid; exec env -u DISPLAY -u {_REEXEC_MARKER} {shlex.join(arguments)}'
+    return _servers.ssh(_server(job), f'mkdir -p {folder} && setsid --wait bash -c {shlex.quote(inner)}; '
+                                      f'code=$?; rm -f {folder}/{key}.pid; exit $code')
+
+
+def push(job, log):
+    """Copy the project folder to the server (what is saved here is what trains there)."""
+    entry, project = _server(job), job['project']
+    arguments = _servers.rsync(entry, f'{ROOT / "projects" / project}/', f':projects/{project}/', '--delete',
+                               '--exclude=__pycache__/', '--exclude=.*.editing', '--exclude=.*.save')
+    log.write(('$ ' + shlex.join(arguments) + '\n').encode())
+    log.flush()
+    made = subprocess.call(_servers.ssh(entry, f'mkdir -p projects/{shlex.quote(project)}'), stdin=subprocess.DEVNULL,
+                           stdout=log, stderr=subprocess.STDOUT)
+    return made or subprocess.call(arguments, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+
+def pull(job):
+    """Copy the run's records from the server (curves, snapshot, results, videos and every checkpoint's policy
+    weights; not the optimizer state, which only resuming there needs)."""
+    entry, run = _server(job), job.get('run')
+    if not entry or not run:
+        return
+    relative = Path(run).relative_to(ROOT).as_posix()
+    Path(run).mkdir(parents=True, exist_ok=True)
+    subprocess.call(_servers.rsync(entry, f':{relative}/', f'{run}/', '--exclude=dcp_checkpoint/'),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _execute(arguments, log_path, job=None, key=None):
+    """Run one command into its log (on the job's server if it has one); ``(exit code, the log's text)``."""
+    if job is not None and _server(job):
+        arguments = _remote(job, arguments, key)
     with open(log_path, 'ab') as log:
         log.write(('$ ' + ' '.join(arguments) + '\n').encode())
         log.flush()
@@ -295,9 +441,10 @@ def _execute(arguments, log_path):
     return code, _ANSI.sub('', log_path.read_text(errors='replace'))
 
 
-def _video(text):
+def _video(text, job=None):
     ready = re.findall(r'Preview ready: .*output=(\S+)', text)
-    video = Path(ready[-1]) / 'preview.mp4' if ready else None
+    folder = _here(job, ready[-1]) if ready else None
+    video = Path(folder) / 'preview.mp4' if folder else None
     return str(video) if video and video.is_file() else None
 
 
@@ -307,8 +454,23 @@ def _run_phase(job, phase):
     entry.update(status='running', started=time.time())
     job['phase'] = job['last_phase'] = phase
     _save(job)
-    code, text = _execute(command(job, phase), log_path)
+    if phase == 'check' and _server(job):
+        with open(log_path, 'ab') as log:
+            pushed = push(job, log)
+        if pushed:
+            entry.update(exit_code=pushed, ended=time.time(), status='failed')
+            job['error'] = f'没能把项目复制到服务器 {job["server"]}（rsync 退出码 {pushed}）'
+            _save(job)
+            return job, False
+    syncing = _keep_pulling(job) if phase == 'train' and _server(job) else None
+    code, text = _execute(command(job, phase), log_path, job, phase)
+    if syncing:
+        syncing.set()
     job = _load(job['id'])
+    if _server(job) and phase != 'check':
+        if not job.get('run') and _trained(job)[0]:
+            job['run'] = str(Path(_trained(job)[0]).parent)
+        pull(job)
     entry = job['phases'][phase]
     entry.update(exit_code=code, ended=time.time(), status='done' if code == 0 else 'failed')
     if phase == 'train':
@@ -321,7 +483,7 @@ def _run_phase(job, phase):
     elif phase == 'evaluate':
         job['evaluation'] = _evaluation(text)
     elif phase == 'record':
-        job['video'] = _video(text)
+        job['video'] = _video(text, job)
     if phase in ('evaluate', 'record') and job.get('checkpoint'):  # the last checkpoint's test is this one
         step = _step_of(job['checkpoint'])
         test = job.setdefault('tests', {}).setdefault(str(step), {
@@ -330,6 +492,21 @@ def _run_phase(job, phase):
         test.update(evaluation=job['evaluation'], video=job['video'], ended=entry['ended'])
     _save(job)
     return job, entry['status'] == 'done'
+
+
+def _keep_pulling(job, every=20):
+    """While a server trains: copy its records here every ``every`` seconds, so curves and checkpoints show live."""
+    done = threading.Event()
+
+    def loop():
+        while not done.wait(every):
+            current = _load(job['id'])
+            if not current.get('run') and _trained(current)[0]:
+                current['run'] = str(Path(_trained(current)[0]).parent)
+            pull(current)
+
+    threading.Thread(target=loop, daemon=True).start()
+    return done
 
 
 def drive_test(job_id, step):
@@ -341,15 +518,20 @@ def drive_test(job_id, step):
         job = _load(job_id)
         job['tests'][key].update(phase=phase, pid=os.getpid())
         _save(job)
-        code, text = _execute(command(job, phase, checkpoint), _test_log(job_id, key, phase))
+        code, text = _execute(command(job, phase, checkpoint), _test_log(job_id, key, phase), job, f'test_{key}_{phase}')
         job = _load(job_id)
+        pull(job)
         test = job['tests'][key]
+        if test['status'] == 'stopping':
+            test.update(status='stopped', phase=None, ended=time.time())
+            _save(job)
+            return 1
         if phase == 'evaluate':
             test['evaluation'] = _evaluation(text)
             if code or not test['evaluation']:
                 test['error'] = f'评估失败（退出码 {code}）'
         else:
-            test['video'] = _video(text)
+            test['video'] = _video(text, job)
             if code or not test['video']:
                 test['error'] = test['error'] or f'录像失败（退出码 {code}）'
         _save(job)
@@ -376,6 +558,11 @@ def drive(job_id):
             _save(job)
             continue
         job, ok = _run_phase(job, phase)
+        if job['status'] == 'stopping':  # stop() ended the command (on a server it ends first, before this process)
+            job['phases'][phase]['status'] = 'stopped'
+            job.update(status='stopped', ended=time.time(), error=job.get('error') or '已停止')
+            _save(job)
+            return 1
         if not ok and phase in ('check', 'train'):
             job.update(status='failed', ended=time.time(),
                        error=job.get('error') or f'{PHASE_LABELS[phase]}失败（退出码 {job["phases"][phase]["exit_code"]}）')
@@ -420,7 +607,7 @@ def _progress(job):
 
 
 # The groups of the curves card. 概览 is the episode outcome; the rest are every scalar the run logged, by prefix.
-CURVE_GROUPS = (('overview', '概览'), ('task', '任务'), ('train', '训练'), ('rollout', '采样'), ('time', '耗时'))
+CURVE_GROUPS = (('overview', '概览'), ('reward', '奖励'), ('task', '任务'), ('train', '训练'), ('rollout', '采样'), ('time', '耗时'))
 OVERVIEW = (('env/success_once', '成功率'), ('env/return', '回报'), ('env/fail_once', '失败率'),
             ('env/episode_len', '回合长度'), ('env/reward', '每步奖励'))
 LABELS = dict(OVERVIEW) | {
@@ -436,6 +623,8 @@ _EVENTS = {}
 def _group_of(tag):
     if tag in dict(OVERVIEW):
         return 'overview'
+    if tag.startswith('env/task/reward/'):
+        return 'reward'
     if tag.startswith('env/task/'):
         return 'task'
     if tag == 'env/num_trajectories' or tag.startswith('rollout/'):
@@ -457,6 +646,25 @@ def _scalars(run):
     return _EVENTS[folder]
 
 
+def _reward_label(tag):
+    """``env/task/reward/distance_h0.25`` -> ``距离 · 0.25 m 减半``: one term's points per episode (shared/tasks.py
+    ``_reward_name``; ``_2`` numbers a name that comes twice)."""
+    if not tag.startswith('env/task/reward/'):
+        return None
+    from shared.presets.rewards import KINDS
+    name = tag[len('env/task/reward/'):]
+    own = {'alive': '存活', 'success': '成功', 'failure': '失败'}
+    if name in own:
+        return own[name]
+    kind = next((key for key in sorted(KINDS, key=len, reverse=True) if name == key or name.startswith(key + '_')), None)
+    if kind is None:
+        return name
+    half = re.search(r'_h([\d.e-]+)', name[len(kind):])
+    count = re.search(r'_(\d+)$', name[len(kind):])
+    unit = {'m': ' m', 'rad': ' rad'}.get(KINDS[kind]['unit'], '')
+    return KINDS[kind]['label'] + (f' · {half.group(1)}{unit} 减半' if half else '') + (f' ({count.group(1)})' if count else '')
+
+
 def curves(job, group='overview', limit=300):
     """``{groups: [[key, label, count]], group, items: [{tag, label, points: [[step, value]]}]}`` of the run's
     TensorBoard scalars in one group (read in place; ``limit`` points per curve, the last one always kept)."""
@@ -468,9 +676,11 @@ def curves(job, group='overview', limit=300):
         if _group_of(tag):
             grouped[_group_of(tag)].append(tag)
     grouped['overview'] = [tag for tag, _ in OVERVIEW if tag in grouped['overview']]
-    for key in ('task', 'train', 'rollout', 'time'):
+    if not grouped['overview']:  # no episode has ended yet (short runs): the sampled reward says how it goes
+        grouped['overview'] = [tag for tag in ('rollout/rewards', 'rollout/returns_mean') if tag in tags]
+    for key in ('reward', 'task', 'train', 'rollout', 'time'):
         grouped[key].sort(key=lambda tag: (tag not in LABELS, tag))
-    group = group if group in grouped else 'overview'
+    group = group if grouped.get(group) else next((key for key, _ in CURVE_GROUPS if grouped[key]), 'overview')
     items = []
     for tag in grouped[group]:
         points = [(event.step, event.value) for event in events.Scalars(tag)]
@@ -478,7 +688,7 @@ def curves(job, group='overview', limit=300):
         kept = points[::stride]
         if points and kept[-1] != points[-1]:
             kept.append(points[-1])
-        label = LABELS.get(tag) or tag.split('/', 1)[1].replace('task/', '', 1)
+        label = LABELS.get(tag) or _reward_label(tag) or tag.split('/', 1)[1].replace('task/', '', 1)
         items.append({'tag': tag, 'label': label, 'points': [[step, round(value, 6)] for step, value in kept]})
     return {'groups': [[key, label, len(grouped[key])] for key, label in CURVE_GROUPS if grouped[key]],
             'group': group, 'items': items}
@@ -488,6 +698,9 @@ def detail(job_id, log_lines=60, group='overview'):
     """A job with what the page shows: training progress, one group of curves and the current (or last) phase's log
     tail."""
     job = _settled(_load(job_id))
+    found = [job.get('evaluation') or {}, *((test.get('evaluation') or {}) for test in job.get('tests', {}).values())]
+    job['reward_labels'] = {key: _reward_label('env/' + key) for result in found for key in result
+                            if key.startswith('task/reward/')}
     if not job.get('run') and _trained(job)[0]:  # still training: the run folder is named in its log already
         job['run'] = str(Path(_trained(job)[0]).parent)
     running = next((test for test in job.get('tests', {}).values() if test['status'] in ('running', 'stopping')), None)
@@ -567,13 +780,14 @@ def main(arguments=None):
     parser.add_argument('action', choices=('start', 'run', 'run-test', 'stop', 'list', 'test', 'tensorboard'))
     parser.add_argument('target', nargs='?')
     parser.add_argument('step', nargs='?', help='test / run-test: the checkpoint (training step); default the last')
+    parser.add_argument('--server', help='start: a registered server (tools/servers.py) instead of this machine')
     args = parser.parse_args(arguments)
     if args.action == 'run':
         return drive(args.target)
     if args.action == 'run-test':
         return drive_test(args.target, args.step)
     if args.action == 'start':
-        print(json.dumps(start(args.target), indent=2, ensure_ascii=False))
+        print(json.dumps(start(args.target, server=args.server), indent=2, ensure_ascii=False))
     elif args.action == 'test':
         print(json.dumps(test(args.target, args.step), indent=2, ensure_ascii=False))
     elif args.action == 'tensorboard':

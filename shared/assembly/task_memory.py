@@ -43,6 +43,17 @@ class TaskMemory:
         seen.fill_(1)
         return result
 
+    def state(self, name, like, shape=None):
+        """A tensor of ``like``'s dtype and device (``shape``, default ``like``'s), zero when an episode begins, that
+        the caller updates in place: what a term remembers between steps."""
+        return self._get(name, like, shape)
+
+    def total(self, name, value):
+        """Running sum [B] of ``value`` since the episode began (this step included)."""
+        result = self._get(name, value)
+        result.add_(value)
+        return result.clone()
+
     def stage(self, name, holds, dt):
         """Index [B] (long) of the first stage of a sequence not reached yet: ``holds`` [B, S] says which stages hold
         now; the index moves to the next stage once the current one holds, never back, until a reset. It stays at the

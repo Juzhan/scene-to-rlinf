@@ -50,6 +50,7 @@ def smoke_project(cfg, module, steps=16):
     try:
         with torch.inference_mode():
             observations, _ = environment.reset()
+            rays = ray_summary(observations)
             for _ in range(steps):
                 actions = model(schema.Obs({key: value.to(environment.device) if torch.is_tensor(value) else value
                                             for key, value in observations.items()}))
@@ -62,10 +63,31 @@ def smoke_project(cfg, module, steps=16):
             report = {"task": parameters.id, "num_envs": count, "steps": steps,
                       "device": str(environment.device), "action_shape": list(actions.shape),
                       "resets": reset_count, "contract_passed": True, "task_success_evaluated": False}
+            if rays:
+                report["rays"] = rays
     finally:
         environment.close()
     report["clean_exit"] = True
     return write_report(cfg, report)
+
+
+def ray_summary(observations):
+    """Per ray sensor at reset: the share of rays that hit something and the heights they hit (m). A scanner whose
+    targets leave out the floor the robot stands on reads misses or the wrong height without any error."""
+    summary = {}
+    for key, value in observations.items():
+        if isinstance(value, dict):
+            summary.update(ray_summary(value))
+            continue
+        if not (str(key).endswith("ray_hit_positions") and torch.is_tensor(value)):
+            continue
+        hits = value.reshape(-1, 3).float()
+        finite = torch.isfinite(hits).all(-1)
+        heights = hits[finite, 2]
+        summary[key] = {"hit_share": round(float(finite.float().mean()), 4),
+                        "height_min": round(float(heights.min()), 3) if len(heights) else None,
+                        "height_max": round(float(heights.max()), 3) if len(heights) else None}
+    return summary
 
 
 def smoke(cfg, module=None):
@@ -85,6 +107,7 @@ def smoke(cfg, module=None):
         model.to(environment.device)
         with torch.inference_mode():
             observations, _ = environment.reset()
+            rays = ray_summary(observations)
             for _ in range(16):
                 actions, _ = model.predict_action_batch(observations, mode="eval")
                 obs_list, rewards, terminated, truncated, infos = environment.chunk_step(actions)
@@ -98,6 +121,8 @@ def smoke(cfg, module=None):
             report = {"task": cfg.env.train.init_params.id, "num_envs": count, "steps": 16,
                       "device": str(environment.device), "action_shape": list(actions.shape),
                       "resets": reset_count, "contract_passed": True, "task_success_evaluated": False}
+            if rays:
+                report["rays"] = rays
     finally:
         environment.close()
     report["clean_exit"] = True

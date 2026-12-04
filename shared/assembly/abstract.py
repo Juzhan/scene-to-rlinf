@@ -243,7 +243,39 @@ def commanded_entity(settings, node):
             'motion': None if node.motion is None else check(node.name, node.motion,
                                                              reset_region=node.reset.region if node.reset else None,
                                                              has_reset=node.reset is not None),
-            'mount': None if node.mount is None else entity_key(settings, node.mount.entity)}
+            'mount': None if node.mount is None else entity_key(settings, node.mount.entity),
+            **followed_abstract(settings, node)}
+
+
+def followed_abstract(settings, node):
+    """What a command term needs to follow another abstract entity: ``mount_abstract`` (read the followed one's own
+    command term) or, for a reset region (a constant area, no term), ``mount_static`` (its pose). Empty otherwise."""
+    from dataclasses import asdict
+    if node.mount is None:
+        return {}
+    others = abstract_entities(settings)
+    followed = others.get(node.mount.entity.rpartition('/')[2])
+    if followed is None:
+        return {}
+    if followed.name in region_sources(settings):
+        return {'mount_static': asdict(followed.pose)}
+    return {'mount_abstract': True}
+
+
+def follow_order(nodes):
+    """Abstract entities with each one after the abstract entity it follows (command terms update in this order)."""
+    nodes, ordered, placed = list(nodes), [], set()
+    names = {node.name for node in nodes}
+    while nodes:
+        ready = [node for node in nodes if node.mount is None or node.mount.entity.rpartition('/')[2] not in names
+                 or node.mount.entity.rpartition('/')[2] in placed]
+        if not ready:
+            raise ValueError('Abstract entities follow each other in a loop: ' + ', '.join(node.name for node in nodes))
+        for node in ready:
+            ordered.append(node)
+            placed.add(node.name)
+            nodes.remove(node)
+    return ordered
 
 
 class AbstractState:

@@ -559,7 +559,13 @@ def _map_entry(directory, record, label=None):
     counts, collision, alignment = record['counts'], record['collision'], record.get('alignment') or {}
     what = f'{counts.get("gaussians", counts["points"]):,} 个高斯（SH {counts.get("sh_degree", 0)} 阶）' \
         if record['format'] == 'gaussian' else f'{counts["points"]:,} 个点'
-    note = f'扫描地图：{what}' + (f'；地面已校平（原来倾斜 {alignment["tilt"]}°），地面高度 0' if alignment else '') \
+    tilt = float(alignment.get('tilt') or 0)
+    levelled = '' if not alignment else '；地面本来就水平' if tilt < 0.05 else \
+        '；原来侧着存放（上方向不是 Z），已转正' if abs(tilt - 90) < 0.05 else f'；地面已校平（原来倾斜 {tilt:g}°）'
+    unit = float(alignment.get('scale') or 1.0)
+    note = f'扫描地图：{what}' + (f'{levelled}，地面高度 0' if alignment else '') \
+        + (f'；文件单位 {unit:g} m（{"英尺" if abs(unit - 0.3048) < 1e-4 else "厘米" if unit == 0.01 else "毫米" if unit == 0.001 else "已换算"}），已换成米'
+           if abs(unit - 1.0) > 1e-9 else '') \
         + f'；碰撞 {"不参与（只有外观）" if collision["mode"] == "none" else collision["mode"]}' \
         + (f'（{collision["triangles"]:,} 个三角面）' if collision.get('triangles') else '') \
         + (f'；格子 {collision["cell"]} m，覆盖 {collision["coverage"]:.0%}，补了 {collision["holes_filled"]} 个空格'
@@ -570,7 +576,7 @@ def _map_entry(directory, record, label=None):
     if record['format'] != 'gaussian' and collision['mode'] == 'none':
         note += '；点云没有表面，显示由重建网格给出'
     return {'id': Path(directory).name, 'label': label or Path(directory).name, 'factory': 'usd_object',
-            'parameters': {'usd_path': record['usd']}, 'category': 'terrain', 'note': note}
+            'parameters': {'usd_path': record['usd']}, 'category': 'terrain', 'note': note, 'map': True}
 
 
 def register(entry, library=None):

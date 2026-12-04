@@ -189,4 +189,18 @@ def navigation_primitives(n):
             'robot.default_joint_position': torch.zeros(n,12), 'robot.default_joint_velocity': torch.zeros(n,12),
             'height_scanner.position': torch.zeros(n,3), 'height_scanner.ray_hit_positions': torch.zeros(n,187,3)}
 
+def test_previews_draw_the_targets_but_not_the_spawn_areas_unless_listed():
+    """Without visualization.abstract the videos show the points and directions a task is about, not the regions
+    things are placed in; a written list, even empty, is kept."""
+    from shared.assembly.targets import visualization
+    pose = {'position': [0., 0., 0.], 'orientation': [1., 0., 0., 0.]}
+    settings = {'name': 'world', 'entities': [
+        {'name': 'area', 'kind': 'abstract', 'shape': 'rectangle', 'size': [2., 2.], 'pose': pose},
+        {'name': 'target', 'kind': 'abstract', 'shape': 'point', 'pose': pose, 'reset': {'region': 'world/area'}},
+        {'name': 'heading', 'kind': 'abstract', 'shape': 'direction', 'pose': pose, 'mount': {'entity': 'world/target'}}]}
+    assert visualization(settings) == ['target', 'heading']
+    assert visualization({**settings, 'visualization': {'abstract': []}}) == []
+    assert visualization({**settings, 'visualization': {'abstract': ['area']}}) == ['area']
+
+
 pytestmark = pytest.mark.group_isaaclab3  # runs in the [isaaclab3] dependency group

@@ -48,11 +48,21 @@ def _config_type():
 
         @property
         def command(self):
-            if self.cfg.entity['mount'] is None:
+            entity = self.cfg.entity
+            if entity['mount'] is None:
                 return self.state.pose
-            data = self._env.scene[self.cfg.entity['mount']].data
-            return mounted_pose(data.root_link_pos_w - self._env.scene.env_origins, data.root_link_quat_w,
-                                self.cfg.entity['pose'])
+            if entity.get('mount_static'):  # a reset region: its constant pose
+                import torch
+                pose = entity['mount_static']
+                position = torch.tensor(pose['position'], device=self.device).expand(self.num_envs, 3)
+                orientation = torch.tensor(pose['orientation'], device=self.device).expand(self.num_envs, 4)
+            elif entity.get('mount_abstract'):  # another abstract entity: its own command term
+                followed = self._env.command_manager.get_command(term_name(entity['mount']))
+                position, orientation = followed[:, :3], followed[:, 3:7]
+            else:
+                data = self._env.scene[entity['mount']].data
+                position, orientation = data.root_link_pos_w - self._env.scene.env_origins, data.root_link_quat_w
+            return mounted_pose(position, orientation, entity['pose'])
 
         def _resample_command(self, env_ids):
             if self.cfg.entity['mount'] is None:
@@ -98,15 +108,25 @@ def term_name(name):
 
 def attach_abstract(commands, settings, *, visualize=False):
     """Command terms for commanded abstract entities and, with ``visualize``, shown ones."""
-    from shared.assembly.abstract import abstract_entities, commanded, commanded_entity, reset_areas
+    from shared.assembly.abstract import abstract_entities, commanded, commanded_entity, follow_order, reset_areas, region_sources
     from shared.assembly.targets import visualization
     shown, areas = set(visualization(settings)) if visualize else set(), reset_areas(settings)
-    held = commanded(settings)
-    moving = [node.name for node in abstract_entities(settings).values() if node.motion is not None]
+    held, nodes = commanded(settings), abstract_entities(settings)
+    moving = [node.name for node in nodes.values() if node.motion is not None]
     if moving:
         raise NotImplementedError(f'Abstract entities {moving}: scene motion is only bound on isaaclab3')
-    for node in abstract_entities(settings).values():
-        if node.name not in held and node.name not in shown:
+    # A term reads the term of an abstract entity it follows: that one needs a term too, and comes first.
+    wanted, regions = set(held) | shown, region_sources(settings)
+    for name in list(wanted):
+        node = nodes[name]
+        while node.mount is not None and node.mount.entity.rpartition('/')[2] in nodes:
+            followed = node.mount.entity.rpartition('/')[2]
+            if followed in regions:
+                break
+            wanted.add(followed)
+            node = nodes[followed]
+    for node in follow_order(nodes.values()):
+        if node.name not in wanted:
             continue
         key = term_name(node.name)
         if key in commands:

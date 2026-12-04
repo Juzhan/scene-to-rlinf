@@ -183,6 +183,28 @@ def test_mounted_reading_composes_root_pose_per_environment():
     torch.testing.assert_close(read("axis.orientation"), orientation)
 
 
+def test_an_abstract_entity_can_follow_another(tmp_path):
+    goal = {"name": "goal", "kind": "abstract", "shape": "point", "reset": {"region": "world/area"}}
+    face = {"name": "face", "kind": "abstract", "shape": "direction", "mount": {"entity": "world/goal"},
+            "pose": {"position": [0., 0., .5]}}
+    world(area(), goal, face, tmp_path=tmp_path)  # a heading that goes with a randomly placed target
+    with pytest.raises(ValueError, match="loops back"):
+        world({key: value for key, value in goal.items() if key != "reset"} | {"mount": {"entity": "world/face"}}, face,
+              tmp_path=tmp_path)
+    settings = scene(area(), goal, face)
+    # The follower's readings are the followed one's, wherever those come from (here, the sampled goal's command).
+    sampled = torch.tensor([[1., 2., 3., sqrt(.5), 0., 0., sqrt(.5)]])
+    env = SimpleNamespace(device="cpu", num_envs=1)
+    read = lambda path: bind_common(env, settings, path, bind_physical=None,
+                                    bind_sampled_target=lambda value: lambda: tensor_field(sampled, value["field"]))()
+    torch.testing.assert_close(read("face.position"), torch.tensor([[1., 2., 3.5]]))
+    torch.testing.assert_close(read("face.direction"), torch.tensor([[0., 1., 0.]]))
+    from shared.assembly.catalog import describe_scene
+    observations = {item["id"]: item for item in describe_scene(settings, directory=tmp_path)["observations"]}
+    assert observations["face.direction"]["available"]
+    assert commanded_entity(settings, abstract_entities(settings)["face"])["mount_abstract"]
+
+
 def test_rotated_rectangle_sampling_is_seeded_and_stays_in_its_plane():
     # 90-degree rotation about world Y turns local rectangle X into world -Z.
     region = {"shape": "rectangle", "size": [4, 2],

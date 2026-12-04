@@ -96,11 +96,24 @@ def _config_type():
             if self.cfg.entity['mount'] is None:
                 self.state.resample(env_ids)
 
+        def _followed(self):
+            """Environment-local position and wxyz of what this entity follows: an asset's root, another abstract
+            entity's command (updated before this one, attach_abstract), or a reset region's constant pose."""
+            import torch
+            entity = self.cfg.entity
+            if entity.get('mount_static'):
+                pose = entity['mount_static']
+                return (torch.tensor(pose['position'], device=self.device).expand(self.num_envs, 3),
+                        torch.tensor(pose['orientation'], device=self.device).expand(self.num_envs, 4))
+            if entity.get('mount_abstract'):
+                command = self._env.command_manager.get_command(term_name(entity['mount']))
+                return command[:, :3], command[:, 3:7]
+            data = self._env.scene[entity['mount']].data
+            return data.root_link_pos_w.torch - self._env.scene.env_origins, wxyz(data.root_link_quat_w.torch)
+
         def _update_command(self):
             if self.cfg.entity['mount'] is not None:
-                data = self._env.scene[self.cfg.entity['mount']].data
-                self.state.pose[:] = mounted_pose(data.root_link_pos_w.torch - self._env.scene.env_origins,
-                                                  wxyz(data.root_link_quat_w.torch), self.cfg.entity['pose'])
+                self.state.pose[:] = mounted_pose(*self._followed(), self.cfg.entity['pose'])
                 return
             from .python_task import task_set
             self.state.advance(self._env.step_dt, task_set(self._env, self.cfg.entity['name']))
@@ -140,12 +153,22 @@ def _config_type():
 
 def attach_abstract(commands, settings, *, visualize=False, package=None):
     """Command terms for commanded abstract entities and, with ``visualize``, shown ones."""
-    from shared.assembly.abstract import abstract_entities, commanded, commanded_entity, reset_areas
+    from shared.assembly.abstract import abstract_entities, commanded, commanded_entity, follow_order, reset_areas, region_sources
     from shared.assembly.targets import visualization
     shown, areas = set(visualization(settings)) if visualize else set(), reset_areas(settings)
-    held = commanded(settings)
-    for node in abstract_entities(settings).values():
-        if node.name not in held and node.name not in shown:
+    held, nodes = commanded(settings), abstract_entities(settings)
+    # A term reads the term of an abstract entity it follows: that one needs a term too, and comes first.
+    wanted, regions = set(held) | shown, region_sources(settings)
+    for name in list(wanted):
+        node = nodes[name]
+        while node.mount is not None and node.mount.entity.rpartition('/')[2] in nodes:
+            followed = node.mount.entity.rpartition('/')[2]
+            if followed in regions:
+                break
+            wanted.add(followed)
+            node = nodes[followed]
+    for node in follow_order(nodes.values()):
+        if node.name not in wanted:
             continue
         key = term_name(node.name)
         if key in commands:

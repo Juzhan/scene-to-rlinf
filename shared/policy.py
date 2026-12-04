@@ -118,24 +118,43 @@ class ImageEncoder(nn.Module):
         return self.net(image.permute(0, 3, 1, 2))
 
 
+POSITIONS = ('position', 'positions')  # a field read in the environment frame: a point (or points, [..., 3])
+VECTORS = ('linear_velocity', 'angular_velocity', 'direction')  # a free vector in the environment frame
+DOWN = (0., 0., -1.)
+
+
 class ObsNet(nn.Module):
     """The network a layer gets without writing one: every input of its observation type, each by its kind.
 
     Numbers (joint positions, velocities, a target's position) are flattened and joined, orientations as six
     continuous numbers; every camera image goes through its own ``ImageEncoder``. The joined features then pass
-    ``hidden`` fully connected layers to ``outputs`` numbers. ``ObsNet(PolicyObs, config.hidden_dims, actions)``."""
+    ``hidden`` fully connected layers to ``outputs`` numbers. ``ObsNet(PolicyObs, config.hidden_dims, actions)``.
 
-    def __init__(self, obs_type, hidden, outputs, image_features=128):
+    ``body`` (an entity, e.g. the robot the layer drives) reads the scene as that body sees it: other things'
+    positions relative to it and every velocity and direction in its frame, its own orientation as the gravity
+    direction it feels (its own position and heading in the scene are dropped). A walking robot does not have to
+    learn the coordinate transform first; it needs ``<body>.position`` and ``<body>.orientation`` among the inputs."""
+
+    def __init__(self, obs_type, hidden, outputs, image_features=128, body=None):
         super().__init__()
         self.paths = field_paths(obs_type)
         if not self.paths:
             raise ValueError(f'{getattr(obs_type, "__name__", obs_type)} 没有输入：先在 scene.yaml 里给这一层选输入')
+        self.body = body
+        if body is not None:
+            missing = [f'{body}.{field}' for field in ('position', 'orientation') if f'{body}.{field}' not in self.paths]
+            if missing:
+                raise ValueError(f'以 {body} 为参照（ObsNet body）：输入里还要选 {"、".join(missing)}')
         self.images = nn.ModuleDict({path.replace('.', '__'): ImageEncoder(image_features)
                                      for path in self.paths if input_kind(path.rsplit('.', 1)[-1]) == 'image'})
         self.head = mlp(*hidden, outputs)
 
     def forward(self, obs):
         pieces = []
+        frame = None
+        if self.body is not None:
+            seen = getattr(obs, self.body)
+            frame = (seen.position, seen.orientation)
         for path in self.paths:
             value = obs
             for part in path.split('.'):
@@ -144,9 +163,38 @@ class ObsNet(nn.Module):
             if key in self.images:
                 pieces.append(self.images[key](value))
             elif isinstance(value, torch.Tensor):
-                number = _rotation_columns(value) if _orientation(path.rsplit('.', 1)[-1]) and value.shape[-1] == 4 else value
+                entity, _, name = path.rpartition('.')
+                number = _seen_from(frame, entity == self.body, name, value) if frame is not None else None
+                if number is None:
+                    number = _rotation_columns(value) if _orientation(name) and value.shape[-1] == 4 else value
                 pieces.append(number.flatten(1) if number.is_floating_point() else number.flatten(1).float())
         return self.head(torch.cat(pieces, -1))
+
+
+def _seen_from(frame, own, name, value):
+    """An input as the reference body sees it (``frame``: its position and wxyz orientation), or None to keep it.
+    ``own``: a field of the body itself. A time axis (history) is broadcast over."""
+    position, orientation = frame
+    if value.ndim == 3 and value.shape[-1] in (3, 4) and name not in ('frame_positions',):
+        position, orientation = position[:, None], orientation[:, None]  # [B, T or N, ...]
+    if name in POSITIONS and value.shape[-1] == 3:
+        if own:
+            return value[..., :0]  # its place in the scene says nothing it can act on: dropped
+        return inverse_rotate(value - position, orientation)
+    if name in VECTORS and value.shape[-1] == 3:
+        return inverse_rotate(value, orientation)
+    if _orientation(name) and value.shape[-1] == 4:
+        if own:  # the gravity direction it feels: its tilt, without its heading in the scene
+            return inverse_rotate(value.new_tensor(DOWN).expand(value.shape[:-1] + (3,)), value)
+        conjugate = orientation * orientation.new_tensor((1., -1., -1., -1.))
+        return _rotation_columns(quaternion_multiply(conjugate, value))
+    return None
+
+
+def quaternion_multiply(a, b):
+    """``a * b`` of wxyz quaternions (broadcasting)."""
+    aw, av, bw, bv = a[..., :1], a[..., 1:], b[..., :1], b[..., 1:]
+    return torch.cat((aw * bw - (av * bv).sum(-1, keepdim=True), aw * bv + bw * av + torch.linalg.cross(av, bv, dim=-1)), -1)
 
 
 def _rotation_columns(quaternion):

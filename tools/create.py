@@ -19,12 +19,13 @@ PROJECTS = Path(__file__).resolve().parents[1] / "projects"
 # A template must name its backend, so a new project never runs on an implicit default.
 # planner_executor: a Go2 walking to a goal (train the executor); piper_pick: a Piper X arm picking a cube
 # (train the planner over a pretrained executor in weights/).
-MAINTAINED_TEMPLATES = ("blank", "go2_goal", "go2_reach", "piper_pick", "planner_executor")
+MAINTAINED_TEMPLATES = ("blank", "go2_reach", "piper_pick", "go2_piper_wholebody", "go2_goal", "planner_executor")
 TEMPLATE_LABELS = {"blank": "空白：只有地面和灯光，自己添加机器人与物体",
                    "go2_goal": "四足机器狗走到目标点（一层策略，从头训练）",
                    "go2_reach": "四足机器狗走到目标点（带已训练的行走权重，微调即可成功）",
                    "piper_pick": "Piper X 机械臂抓方块（一层策略，带已训练的权重）",
-                   "planner_executor": "四足机器狗走到目标点（两层：planner 定目标、executor 行走）"}
+                   "planner_executor": "四足机器狗走到目标点（两层：planner 定目标、executor 行走）",
+                   "go2_piper_wholebody": "四足机器狗背机械臂：全身控制末端到目标（带已训练的权重）"}
 
 
 def _assembly_registration_names(source, name):
@@ -98,7 +99,8 @@ def _rewrite_config_values(value, names):
     return value
 
 
-# "blank": go2_goal's recipe and entry files with an empty scene (ground and light) and a policy left to write.
+# "blank": go2_goal's recipe and entry files with an empty scene (ground and light) and no policy yet: the editor's
+# 添加模型 adds its layer and writes the standard network into policy.py.
 BLANK_SCENE = """schema_version: 1
 name: world
 simulation:
@@ -113,13 +115,6 @@ entities:
   scope: global
   factory: clear_sky
   prim_name: skyLight
-policy:
-  layers:
-    policy:
-      model: .policy:Policy
-      period: 0.02
-      inputs: []
-  decode: .policy:decode_action
 """
 BLANK_POLICY = '''"""The policy: a PyTorch module that reads ``obs`` and returns actions (scene.yaml ``policy``).
 

@@ -94,7 +94,7 @@
   与物体同等地添加、选中、编辑、删除和选作观察（`<名>.position/orientation`，另有 size 或 direction），
   只是没有模型和物理。没有 goal/随机区域类型，含义由 Task 或模型代码决定；不再有 `regions:` 段。
   抽象体可用 `reset`（region/yaw_range/interval）随机放置；任何实体的 `reset.region` 引用静态矩形/长方体
-  抽象体的场景路径 `world/<名>`。`mount` 只让抽象体读数跟随实体根部，不是物理约束，且不能再随机复位。
+  抽象体的场景路径 `world/<名>`。`mount` 只让抽象体读数跟随实体根部或另一个抽象体（如方向跟随随机放置的目标点；不能循环跟随），不是物理约束，且不能再随机复位。
   相对量在模型或 Task 代码计算；仿真显示开关为 `visualization.abstract: [名称]`，两后端形状尺寸共用一份规格，仅在项目预览 view/record 画出（显式 --backend 的物理查看器不画）。
   回合内移动分两种来源，经同一后端写入口：场景本身的运动（宠物游走、车沿路径、移动的木箱）写成实体的
   `motion`（`wander` 区域内游走 / `path` 沿路径 / `custom` 调用项目函数，如 NPC 避障；`shared/assembly/motion.py`，编辑器“运动”栏可设，前两种可预览），
@@ -236,7 +236,7 @@
 - mjlab 已接通原生 GPU 环境及原生 RLinf PPO，支持 check/smoke/train/evaluate/view/record（view 用 MuJoCo 被动窗口显示 env 0）；已验证短 rollout、部分复位、终止观察和参数更新。显式 --backend mjlab 的 view 仍仅查看物理场景，不运行策略。
 - `.venv-mjlab` 为增量验证环境，不升级现有 Isaac 依赖；Go2 两后端共用 `assets/go2/`（USD 与其转换 MJCF，来源见 `source/SOURCE.json`）。
 - 新机器人/物体资产用 `run.py asset convert` 同时备好 USD 与 MJCF，记录 ASSET.json 并通过对齐检查；不手写转换器，不在转换文件里写执行器增益，对齐不通过时不静默修正。
-  用户自带文件经编辑器“导入”或 `run.py asset import --project <项目>` 进该项目的 `projects/<项目>/assets/<名>/`，登记在项目自己的 `assets/library.json`，项目自己管理；不带 `--project` 时进工作区 `assets/imported/<名>/` 与 `assets/library.json`，仅用于维护者扩展公共资产（`shared/asset_import.py`）：URDF/MJCF 仍走 convert（ROS `.urdf.xacro` 先按上传里的 package.xml 展开；网格缺失时停止并要求导入整个文件夹，只缺碰撞网格时用外观网格并写明；URDF 无关节增益，一律给默认 PD），USD 直接用，网格（OBJ/STL/glTF/FBX 等）写成 USD 并估算质量；原文件保留在 source/；物体用封闭凸包碰撞并写明质心与惯量。导入机器人的关节增益写在实体参数 `usd_object.actuators`（不写进转换文件），USD 无驱动刚度时导入给默认 PD；编辑器向已有策略的项目添加机器人时默认 `modes: none`。
+  用户自带文件经编辑器“导入”或 `run.py asset import --project <项目>` 进该项目的 `projects/<项目>/assets/<名>/`，登记在项目自己的 `assets/library.json`，项目自己管理；不带 `--project` 时进工作区 `assets/imported/<名>/` 与 `assets/library.json`，仅用于维护者扩展公共资产（`shared/asset_import.py`）：URDF/MJCF 仍走 convert（ROS `.urdf.xacro` 先按上传里的 package.xml 展开；网格缺失时停止并要求导入整个文件夹，只缺碰撞网格时用外观网格并写明；URDF 无关节增益，一律给默认 PD），USD 直接用，网格（OBJ/STL/glTF/FBX 等）写成 USD 并估算质量；原文件保留在 source/；物体用封闭凸包碰撞并写明质心与惯量。导入机器人的关节增益写在实体参数 `usd_object.actuators`（不写进转换文件），USD 无驱动刚度时导入给默认 PD；编辑器向已有受控机器人的项目再添加机器人时默认 `modes: none`（项目的第一台机器人保持受控）。
 - 后续按 `docs/SCENE_BACKENDS.md` 扩展传感器和连接，不把短训练参数更新当作学会任务；关节顺序以 ASSET.json `joint_order`（= Isaac 顺序）为准，由各后端读数换序；同名资产仍不保证动力学/权重兼容。
 
 ## 域随机化与多条件评估

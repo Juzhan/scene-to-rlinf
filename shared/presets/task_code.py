@@ -9,8 +9,10 @@ What the card works with (``read``'s ``conditions`` / ``parameters`` / ``reward`
 - a condition ``{'name': <presets/tasks module>, 'slots': {'subject': key, ...}, 'parameters': {...}}``; a subject key
   is ``entity:<name>``, ``frame:<name>`` or ``joint:<robot>:<joint name>``, other slots name an abstract entity;
 - ``parameters``: ``mode`` (``reach`` / ``keep``), ``hold``, ``links`` (between consecutive conditions: ``and``,
-  ``or``, ``then``), and the less often changed ``speed``, ``fall``, ``floor``;
-- ``reward``: ``terms`` (presets/rewards.py entries; absent: the conditions' own) and ``failure`` (the penalty).
+  ``or``, ``then``), and the less often changed ``speed`` (``alive``: points every second), ``fall``, ``floor``;
+- ``reward``: ``terms`` (presets/rewards.py entries, signed weights; absent: the conditions' own), ``success`` and
+  ``failure`` (signed points paid once). The older ``rewards=`` (costs), ``penalty``, ``bonus`` and ``speed`` are read
+  and converted to these.
 """
 import ast
 from pathlib import Path
@@ -19,8 +21,8 @@ from . import rewards
 
 MODULE = 'shared.tasks'
 HEADER = '"""任务：任务卡读写下面的 Task = compose(...)，也可以直接改它。"""\n'
-DEFAULTS = {'hold': 0.5, 'speed': 10.0, 'penalty': 5.0, 'bonus': 100.0, 'fall': 0.5, 'floor': -0.05}
-THING_KINDS = {'subject', 'thing', 'oriented', 'moving', 'robot', 'joint'}  # entity:<name> keys; others are names
+DEFAULTS = {'hold': 0.5, 'speed': 10.0, 'failure': -5.0, 'success': 100.0, 'fall': 0.5, 'floor': -0.05}
+THING_KINDS = {'subject', 'thing', 'oriented', 'moving', 'spinning', 'contact', 'robot', 'joint'}  # entity:<name> keys; others are names
 
 
 class Unreadable(ValueError):
@@ -44,11 +46,14 @@ def thing(key):
     if kind == 'joint':
         robot, _, joint = rest.partition(':')
         return f'Joint({robot!r}, {joint!r})'
+    if kind == 'point':  # a frame a robot carries: 'arm.tcp'
+        robot, _, frame = rest.partition(':')
+        return repr(f'{robot}.{frame}')
     return repr(str(key))
 
 
 def _number(value):
-    return f'{float(value):g}'
+    return f'{float(value) + 0.0:g}'  # + 0.0: -0 reads as 0
 
 
 def _call(name, args, keywords=()):
@@ -69,7 +74,10 @@ def term_code(term, role='policy'):
             for name, _, what in spec['args']]
     if term['kind'] == 'action' and role != 'policy':
         args = [repr(role)]
-    return f'{_number(term["weight"])} * {_call(spec["class"], args)}'
+    call = _call(spec['class'], args)
+    if term.get('half') is not None:
+        call = f'Closeness({call}, half={_number(term["half"])})'
+    return f'{_number(term["weight"])} * {call}'
 
 
 def goal_code(conditions, links, indent='    '):
@@ -107,6 +115,8 @@ def failures_for(conditions, contexts, parameters):
         _, slots, _ = check_condition(condition)
         who = subject_of(slots)
         category = (context or {}).get('category')
+        if category == 'robot' and (context or {}).get('fixed'):
+            continue  # a robot fixed to its base does not tip over
         if category == 'robot' and (who['native'], 'tipped') not in seen:
             seen.add((who['native'], 'tipped'))
             found.append({'kind': 'tipped', 'thing': f'entity:{who["native"]}'})
@@ -144,16 +154,16 @@ def statement(conditions, parameters=None, contexts=None, reward=None):
              f'    hold={_number(parameters.get("hold", DEFAULTS["hold"]))},']
     if reward.get('terms') is not None:
         terms = [term_code(term, reward.get('role') or 'policy') for term in reward['terms']]
-        one = f'    rewards=[{", ".join(terms)}],'
-        lines.append(one if len(one) <= 110 else '    rewards=[\n' + ''.join(f'        {term},\n' for term in terms) + '    ],')
+        one = f'    terms=[{", ".join(terms)}],'
+        lines.append(one if len(one) <= 110 else '    terms=[\n' + ''.join(f'        {term},\n' for term in terms) + '    ],')
     if failures:
         lines.append(f'    failures=[{", ".join(_failure_code(item, parameters) for item in failures)}],')
     if failures or mode == 'keep':
-        lines.append(f'    penalty={_number(reward.get("failure", DEFAULTS["penalty"]))},')
-    if mode == 'reach' and float(reward.get('success', DEFAULTS['bonus'])) != DEFAULTS['bonus']:
-        lines.append(f'    bonus={_number(reward["success"])},')
+        lines.append(f'    on_failure={_number(reward.get("failure", DEFAULTS["failure"]))},')
+    if mode == 'reach' and float(reward.get('success', DEFAULTS['success'])) != DEFAULTS['success']:
+        lines.append(f'    on_success={_number(reward["success"])},')
     if float(parameters.get('speed', DEFAULTS['speed'])) != DEFAULTS['speed']:
-        lines.append(f'    speed={_number(parameters["speed"])},')
+        lines.append(f'    alive={_number(parameters["speed"])},')
     return 'Task = compose(\n' + '\n'.join(lines) + '\n)\n'
 
 
@@ -166,7 +176,7 @@ def _imports(code, keep=()):
 
 
 def _exported():
-    return {'compose', 'Then', 'Frame', 'Joint', 'Tipped', 'Dropped', *(module.CLASS for module in _condition_modules().values()),
+    return {'compose', 'Then', 'Frame', 'Joint', 'Tipped', 'Dropped', 'Closeness', *(module.CLASS for module in _condition_modules().values()),
             *(spec['class'] for spec in rewards.KINDS.values())}
 
 
@@ -214,6 +224,9 @@ def _value(node, what='name'):
             and isinstance(node.operand.value, (int, float)):
         return -float(node.operand.value)
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if what in THING_KINDS and '.' in node.value:
+            robot, _, frame = node.value.partition('.')
+            return f'point:{robot}:{frame}'
         return f'entity:{node.value}' if what in THING_KINDS else node.value
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords \
             and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args):
@@ -270,11 +283,18 @@ def _stage(node):
     return conditions, links
 
 
-def _term(node):
+def _term(node, sign=1.0):
+    """A ``weight * Term(...)`` of ``terms`` (``sign`` -1: of the older ``rewards``, costs) as a signed card term."""
     if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
         raise Unreadable(f'奖励项须写成 权重 * 项：{ast.unparse(node)}')
     weight, call = (node.left, node.right) if isinstance(node.right, ast.Call) else (node.right, node.left)
-    by_class = {spec['class']: kind for kind, spec in rewards.KINDS.items()}
+    half = None
+    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'Closeness':
+        given = _arguments(call, ['term', 'half'])
+        if 'term' not in given or 'half' not in given:
+            raise Unreadable(f'Closeness 须写成 Closeness(项, half=数值)：{ast.unparse(node)}')
+        call, half = given['term'], _value(given['half'])
+    by_class = {spec['class']: kind for kind, spec in rewards.KINDS.items()} | {'Approach': 'approach'}
     if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in by_class):
         raise Unreadable(f'认不出奖励项 {ast.unparse(node)}')
     kind = by_class[call.func.id]
@@ -286,7 +306,9 @@ def _term(node):
         whats = {name: what for name, _, what in spec['args']}
         args = {name: _value(value, whats[name]) for name, value in given.items()}
     try:
-        return rewards.check({'kind': kind, 'args': args, 'weight': _value(weight)})
+        if call.func.id == 'Approach':  # speed away: the opposite of Towards
+            sign = -sign
+        return rewards.check({'kind': kind, 'args': args, 'weight': sign * _value(weight), 'half': half})
     except (TypeError, ValueError) as error:
         raise Unreadable(str(error)) from None
 
@@ -328,16 +350,17 @@ def _compose(call):
             if not (isinstance(value, ast.Constant) and value.value in ('reach', 'keep')):
                 raise Unreadable("mode 须为 'reach' 或 'keep'")
             parameters['mode'] = value.value
-        elif name in ('hold', 'speed'):
-            parameters[name] = _value(value)
-        elif name == 'penalty':
-            reward['failure'] = _value(value)
-        elif name == 'bonus':
+        elif name in ('hold', 'speed', 'alive'):
+            parameters['speed' if name == 'alive' else name] = _value(value)
+        elif name in ('penalty', 'on_failure'):
+            reward['failure'] = _value(value) * (-1 if name == 'penalty' else 1)
+        elif name in ('bonus', 'on_success'):
             reward['success'] = _value(value)
-        elif name == 'rewards':
+        elif name in ('terms', 'rewards'):
             if not isinstance(value, ast.List):
-                raise Unreadable('rewards 须为列表')
-            reward['terms'] = [_term(item) for item in value.elts]
+                raise Unreadable(f'{name} 须为列表')
+            reward['terms'] = reward.get('terms', []) + [_term(item, -1.0 if name == 'rewards' else 1.0)
+                                                         for item in value.elts]
         elif name == 'failures':
             if not isinstance(value, (ast.List, ast.Tuple)):
                 raise Unreadable('failures 须为列表')
@@ -363,10 +386,23 @@ def summary(tree):
     return {'reads': reads, 'uses': uses}
 
 
+def _empty_stub(tree):
+    """True for a module that only documents, imports and defines ``evaluate`` returning ``{}`` (what a new project
+    starts with): nothing in it for the card to lose."""
+    body = [node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))
+            and not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))]
+    if len(body) != 1 or not isinstance(body[0], ast.FunctionDef) or body[0].name != 'evaluate':
+        return False
+    steps = [node for node in body[0].body if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))]
+    return (len(steps) == 1 and isinstance(steps[0], ast.Return) and isinstance(steps[0].value, ast.Dict)
+            and not steps[0].value.keys)
+
+
 def read(path):
     """``{'kind': 'task', 'state', ...}``: ``card`` (``Task = compose(...)`` read into ``conditions``, ``parameters``,
-    ``reward`` and its line ``span``), ``legacy`` (an old generated file, read from its marker), ``readonly`` (anything
-    else; ``reason`` and a ``summary``) or ``missing``."""
+    ``reward`` and its line ``span``), ``legacy`` (an old generated file, read from its marker), ``empty`` (a new
+    project's stub: an ``evaluate`` that returns ``{}``, the card's to write over), ``readonly`` (anything else;
+    ``reason`` and a ``summary``) or ``missing``."""
     path = Path(path)
     if not path.is_file():
         return {'kind': 'task', 'state': 'missing'}
@@ -380,6 +416,8 @@ def read(path):
         tree = ast.parse(text)
     except SyntaxError as error:
         return {'kind': 'task', 'state': 'readonly', 'reason': f'语法错误：第 {error.lineno} 行', 'summary': {}}
+    if _empty_stub(tree):
+        return {'kind': 'task', 'state': 'empty'}
     try:
         assigned = [node for node in tree.body if isinstance(node, ast.Assign)
                     and any(isinstance(target, ast.Name) and target.id == 'Task' for target in node.targets)]

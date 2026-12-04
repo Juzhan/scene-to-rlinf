@@ -228,10 +228,9 @@ def test_blank_template_is_a_scene_to_fill_in(tmp_path):
     target, files = create_project('empty_start', 'blank', destination=tmp_path)
     scene = yaml.safe_load((target / 'scene.yaml').read_text())
     assert [entity['factory'] for entity in scene['entities']] == ['ground_plane', 'clear_sky']
-    assert scene['policy']['layers']['policy']['inputs'] == []
+    assert 'policy' not in scene  # no policy until 添加模型 in the editor
     assert 'NotImplementedError' in (target / 'policy.py').read_text()
     assert (target / 'observation.py').is_file() and 'empty_start' in (target / 'README.md').read_text()
-    assert control_from_policy(scene['policy'])['components']['policy']['observations'] == []  # filled in the editor
 
 
 def test_models_asking_for_config_get_the_recipe_model_section():

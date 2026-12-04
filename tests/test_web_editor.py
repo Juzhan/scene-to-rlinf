@@ -185,6 +185,138 @@ def test_leaving_an_unsaved_environment_removes_its_temporary_directory(tmp_path
     assert project.is_dir() and not copy.exists()  # a saved project keeps its own directory
 
 
+def test_a_project_card_says_what_the_project_has(tmp_path, monkeypatch):
+    """The home page's card: robots (an imported one by its name), trained weights, layers, and the newest recorded frame."""
+    import tools.web_editor as W
+
+    monkeypatch.setattr(W, 'ROOT', tmp_path)
+    project = tmp_path / 'projects' / 'demo'
+    (project / 'weights').mkdir(parents=True)
+    (project / 'weights' / 'actor.pt').write_bytes(b'w')
+    (project / 'scene.yaml').write_text("""entities:
+- {name: ground, factory: ground_plane}
+- {name: dog, factory: go2, kind: robot}
+- {name: arm, factory: usd_object, kind: robot}
+policy: {layers: {planner: {}, executor: {}}}
+""")
+    (project / 'train.yaml').write_text('runner: {logger: {experiment_name: demo_exp}}\n')
+    card = W.project_card(project)
+    assert (card['robots'], card['weights'], card['layers'], card['thumbnail']) == (['go2', 'arm'], True, 2, False)
+    frame = tmp_path / 'outputs' / 'demo_exp' / 'runs' / 'r1' / 'previews' / 'p1' / 'first_frame.png'
+    frame.parent.mkdir(parents=True)
+    frame.write_bytes(b'png')
+    assert W.project_thumbnail(project) == frame and W.project_card(project)['thumbnail']
+
+
+def test_the_guide_reads_each_step_from_the_project(tmp_path):
+    """The guide keeps nothing of its own: robot, task, policy and training are read from the project as it stands."""
+    project = tmp_path / 'reach'
+    shutil.copytree(ROOT / 'projects/go2_reach', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from tools.web_editor import Editor
+editor = Editor({str(project / 'scene.yaml')!r}, port=0, native_preview=False)
+steps = {{step['key']: step for step in editor.ui_get('guide', {{}})['steps']}}
+assert [steps[key]['done'] for key in ('scene', 'robot', 'task', 'policy', 'train')] == [True, True, True, True, False], steps
+assert steps['task']['detail'] == '2 个条件' and steps['policy']['detail'] == '1 层', steps
+(editor.task_file()).write_text(open({str(ROOT / 'tools' / 'create.py')!r}).read().split("BLANK_TASK = \'\'\'")[1].split("\'\'\'")[0])
+steps = {{step['key']: step for step in editor.ui_get('guide', {{}})['steps']}}
+assert not steps['task']['done'], steps  # the blank task returns nothing: not a task yet
+editor.server.stop()
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+
+def test_a_reward_term_says_what_it_measures_now_and_draws_it(tmp_path):
+    """The reward card reads 4 on 距离 as points a second per metre: it shows the metres now and draws them in the view."""
+    project = tmp_path / 'reach'
+    shutil.copytree(ROOT / 'projects/go2_reach', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import numpy as np
+from tools.web_editor import Editor
+editor = Editor({str(project / 'scene.yaml')!r}, port=0, native_preview=False)
+reward = editor.task_state()['reward']
+distance = next(i for i, term in enumerate(reward['terms']) if term['kind'] == 'distance')
+now = reward['preview'][distance]
+head, goal = editor._task_point('frame:head'), editor._task_point('destination')
+assert now['live'] and abs(now['value'] - np.linalg.norm(goal - head)) < 1e-3, now
+assert abs(now['rate'] - reward['terms'][distance]['weight'] * now['value']) < 1e-3 and reward['alive'] > 0, now
+editor._ui_reward_show({{'index': distance}})
+assert len(editor.reward_marker) >= 3, editor.reward_marker
+editor._ui_reward_show({{'index': None}})
+assert editor.reward_marker == []
+editor.edit_task({{'op': 'reward', 'index': distance, 'shape': 'closeness', 'weight': 6}})
+reward = editor.task_state()['reward']
+close, now = reward['terms'][distance], reward['preview'][distance]
+assert close['half'] == 0.1 and abs(now['rate'] - 6 * 2 ** (-now['value'] / 0.1)) < 1e-3, (close, now)
+assert 'Closeness(Distance(' in open({str(project / 'task.py')!r}).read()
+editor.edit_task({{'op': 'reward', 'remove': 'alive'}})
+assert editor.task_state()['reward']['alive'] == 0 and 'alive=0' in open({str(project / 'task.py')!r}).read()
+editor.edit_task({{'op': 'reward', 'add': 'alive'}})
+editor.edit_task({{'op': 'reward', 'failure': 7}})
+state = editor.task_state()['reward']
+assert state['alive'] == 10 and state['failure']['value'] == 7, state
+editor.server.stop()
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+
+def test_a_condition_shows_who_takes_part_and_whether_it_holds(tmp_path):
+    """Hovering a condition: its subject and target labelled in the view, the sphere it must reach, held or not."""
+    project = tmp_path / 'dog'
+    shutil.copytree(ROOT / 'projects/my_scene_4', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import numpy as np
+from tools.web_editor import Editor
+editor = Editor({str(project / 'scene.yaml')!r}, port=0, native_preview=False)
+rows = editor.task_state()['conditions']
+near = next(row for row in rows if row['name'] == 'reach_point')
+facing = next(row for row in rows if row['name'] == 'facing')
+shown = editor.condition_geometry(near)
+dog, target = editor._task_point('entity:anymal_c'), editor._task_point('target')
+assert [part[1:] for part in shown['parts']] == [['主体', 'anymal_c'], ['目标', 'target']], shown['parts']
+assert abs(shown['value'] - np.linalg.norm(target - dog)) < 1e-6 and shown['limit'] == 0.4 and not shown['holds'], shown
+assert shown['arcs'] and all(abs(np.linalg.norm(np.asarray(a) - target) - 0.4) < 1e-6 for a, _ in shown['arcs'])
+turned = editor.condition_geometry(facing)
+assert [part[1] for part in turned['parts']] == ['主体', '方向'] and turned['unit'] == 'rad' and len(turned['arrows']) == 2
+editor._ui_condition_show({{'index': near['index']}})
+assert len(editor.condition_marker) >= 5, editor.condition_marker
+editor._ui_condition_show({{'index': None}})
+assert editor.condition_marker == []
+editor.server.stop()
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+
+def test_gait_terms_are_offered_with_the_feet_and_start_where_the_robot_stands(tmp_path):
+    """迈步 fills its feet from the contact sensor (not a task subject); 机身高度差 starts at the body's height now."""
+    project = tmp_path / 'dog'
+    shutil.copytree(ROOT / 'projects/my_scene_4', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from tools.web_editor import Editor
+editor = Editor({str(project / 'scene.yaml')!r}, port=0, native_preview=False)
+assert editor.reward_choices()['contact'] == [['entity:feet', 'feet']]
+editor.edit_task({{'op': 'reward', 'add': 'height'}})
+height = editor.task_state()['reward']['terms'][-1]
+assert abs(height['args']['height'] - editor._task_point('entity:anymal_c')[2]) < 1e-3, height
+code = open({str(project / 'task.py')!r}).read()
+assert "AirTime('feet', 'anymal_c', 0.5)" in code and 'BodyHeight(' in code, code
+editor.server.stop()
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+
 def test_an_empty_scene_says_what_to_add():
     """A blank project is a room with nothing in it: the load message must not leave the empty view unexplained."""
     from types import SimpleNamespace
@@ -299,6 +431,7 @@ np.savez_compressed(asset / 'preview' / 'tiny.npz', points=points, colors=colour
                     rotations=np.tile(np.array([0, 0, 0, 1], np.float32), (len(points), 1)),
                     opacities=np.full(len(points), .9, np.float32))
 
+W.MAP_SPLATS_FIRST = 100  # the rest of the map's splats follow per browser
 editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
 info = editor.info['world/map']
 appearance = [node for node in info['meshes'] if node.mode == 'appearance']
@@ -312,8 +445,15 @@ assert np.allclose(shape['covariances'], np.transpose(shape['covariances'], (0, 
 assert all(node.shape['type'] == 'mesh' for node in collision)
 # One display at a time: the scan is drawn, the colliders are in the tree but not in the view.
 assert editor._node_shown(appearance[0]) and not any(editor._node_shown(node) for node in collision)
+class Sent:  # what a browser was sent past the first splats
+    removed = False
+    def remove(self):
+        Sent.removed = True
+assert len(editor.splat_rest) == 1
+next(iter(editor.splat_rest.values()))['sent'].append(Sent())
 editor._set_map_display('world/map', 'collision')
 assert not editor._node_shown(appearance[0]) and all(editor._node_shown(node) for node in collision)
+assert Sent.removed and not editor.splat_rest  # no splats left behind in the browsers
 assert appearance[0].handle is None and collision[0].handle is not None  # switching redraws (emit)
 # 外观 + 碰撞: both drawn, the colliders see-through, to check that they line up with the scan.
 editor._set_map_display('world/map', 'both')
@@ -323,6 +463,12 @@ assert type(appearance[0].handle).__name__ == 'GaussianSplatHandle' and collisio
 hits = dict(editor.hits((0.0, 0.0, 3.0), (0.0, 0.0, -1.0)))
 assert hits.get(('entity', 'world/map')) == 2, hits
 assert editor._is_map('world/map') and not editor._is_map('world/robot')
+# A native export of the map (the editor exports every USD entity) does not replace the scan with its meshes.
+exported = Path({str(tmp_path)!r}) / 'map.mesh.json.gz'
+exported.write_bytes(b'')
+editor.manifest['world/map'] = {{'path': str(exported), 'preview_version': 1}}
+editor._build_tree()
+assert [node.mode for node in editor.info['world/map']['meshes']].count('appearance') == 1
 editor.server.stop()
 '''
     result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=180)
@@ -503,10 +649,19 @@ cube = ('entity', 'world/sunk')
 assert not editor._body_draggable('world/sunk')
 editor.select(cube)
 level = editor.gizmo.position[2]
+shown, draw = [], editor._update_frame
+def spy(node, *args, **kwargs):  # every pose of the cube the view is sent
+    if node is editor._node_of(cube):
+        shown.append(float(node.world()[2, 3]))
+    return draw(node, *args, **kwargs)
+editor._update_frame = spy
 for phase in ('update', 'update', 'end'):
     editor.gizmo.position = (0.5, 0.35, level)
     editor._gizmo_moved(SimpleNamespace(phase=phase))
+editor._update_frame = draw
 assert abs(editor._world_points('world/sunk')[:, 2].min() - (top + W.REST_CLEARANCE)) < 1e-3
+# Dragged with snapping, it is only ever shown on the surface, never back at the height the gizmo stays at.
+assert shown and all(abs(z - level) > 1e-3 for z in shown), (level, shown)
 editor.ui_post('pose', {{'position': [0.5, 0.35, 0.8], 'rotation': [0, 0, 0]}})
 editor.ui_post('drop', {{}})
 assert abs(editor._world_points('world/sunk')[:, 2].min() - (top + W.REST_CLEARANCE)) < 1e-3
@@ -572,8 +727,8 @@ editor._delete('world/ground')
 handles['删除'].value = True
 entities = {{item['path']: item for item in SceneDocument(editor.scene).snapshot()['entities']}}
 assert 'world/ground' not in entities and entities['world/height_scanner']['meshes'] == [], entities
-# Saved, but the project's isaaclab3 backend has no global ground for the rays: the page says so.
-assert 'scope: global' in editor.backend_problem and 'scope: global' in editor.status.content, editor.backend_problem
+# Saved, but the scanner has nothing to cast rays at: the page says so.
+assert 'needs meshes' in editor.backend_problem and 'needs meshes' in editor.status.content, editor.backend_problem
 editor.select('world/height_scanner')
 editor.pending['meshes']['world/height_scanner'] = ['world/robot']
 editor.save()
@@ -1340,7 +1495,7 @@ try:
     assert written['written'] is True and f"JointAt(Joint('robot', '{{joint['label']}}'), angle=0.8" in task_py.read_text()
     editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'entity:robot'}})  # the state no longer fits
     row = editor.ui_scene()['task']['conditions'][0]
-    assert row['name'] == '' and [item[0] for item in row['states']] == ['inside_region', 'orientation', 'reach_point']
+    assert row['name'] == '' and [item[0] for item in row['states']] == ['facing', 'inside_region', 'orientation', 'reach_point']
     # A second condition: reach a point that does not exist yet -- nothing written until + makes it.
     editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'name': 'orientation'}})
     editor.outliner_post('task', {{'op': 'add'}})
@@ -1371,36 +1526,42 @@ try:
     assert "Near('robot', 'destination', within=0.4)," in task_py.read_text()
     # The reward card: the condition's term (an ordinary catalog entry), an added one, a weight, an argument.
     card = editor.ui_scene()['task']['reward']
-    assert [term['kind'] for term in card['terms']] == ['distance'] and 'rewards=' not in task_py.read_text()
+    assert [term['kind'] for term in card['terms']] == ['distance'] and 'terms=' not in task_py.read_text()
     assert {{item['kind']: item['category'] for item in card['offered']}}['action'] == '机器人'
     assert 'destination' in [key for key, _ in card['choices']['target']]
     editor.outliner_post('task', {{'op': 'reward', 'add': 'action'}})
-    editor.outliner_post('task', {{'op': 'reward', 'index': 0, 'weight': 6}})
+    editor.outliner_post('task', {{'op': 'reward', 'index': 0, 'weight': -6}})
     text = task_py.read_text()
-    assert "rewards=[6 * Distance('robot', 'destination'), 0.01 * ActionChange()]," in text, text
+    assert "terms=[-6 * Distance('robot', 'destination'), -0.01 * ActionChange()]," in text, text
     editor.outliner_post('task', {{'op': 'reward', 'remove': 0}})
-    assert 'rewards=[0.01 * ActionChange()],' in task_py.read_text()
+    assert 'terms=[-0.01 * ActionChange()],' in task_py.read_text()
     assert [term['kind'] for term in editor.ui_scene()['task']['reward']['terms']] == ['action']
-    editor.outliner_post('task', {{'op': 'reward', 'failure': 3}})
-    assert 'penalty=3,' in task_py.read_text()
+    editor.outliner_post('task', {{'op': 'reward', 'failure': -3}})
+    assert 'on_failure=-3,' in task_py.read_text()
     # 达成 pays a success bonus once (success ends the episode); the card shows it and writes it when changed.
     assert editor.ui_scene()['task']['reward']['success'] is None  # 全程: no bonus, holding is the point
     editor.outliner_post('task', {{'op': 'task', 'parameters': {{'mode': 'reach'}}}})
     assert editor.ui_scene()['task']['reward']['success'] == {{'value': 100.0}}
     editor.outliner_post('task', {{'op': 'reward', 'success': 50}})
-    assert 'bonus=50,' in task_py.read_text() and editor.ui_scene()['task']['reward']['success'] == {{'value': 50.0}}
+    assert 'on_success=50,' in task_py.read_text() and editor.ui_scene()['task']['reward']['success'] == {{'value': 50.0}}
     # A number changed in task.py is what the card shows; a form it cannot read is shown read-only, not written over.
     task_py.write_text(task_py.read_text().replace('within=0.4', 'within=0.6'))
     assert editor.ui_scene()['task']['conditions'][0]['parameters'][0]['value'] == 0.6
-    task_py.write_text(task_py.read_text().replace('0.01 * ActionChange()', 'my_term()'))
+    task_py.write_text(task_py.read_text().replace('-0.01 * ActionChange()', 'my_term()'))
     task = editor.ui_scene()['task']
     assert task['state'] == 'readonly' and 'my_term()' in task['reason'] and not task['ready'], task
-    editor.outliner_post('task', {{'op': 'start'}})  # 用任务卡重写: an empty card, the file untouched until confirmed
-    assert editor.ui_scene()['task']['state'] == 'readonly' and 'my_term()' in task_py.read_text()
+    # Without 用任务卡重写 an edit does not write over it; after it (confirmed on the page) the card's task replaces
+    # the file once complete, the old one kept as task.py.bak.
     refused = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'entity:robot', 'name': 'reach_point'}})
     assert refused['written'] is False and refused['state'] == 'readonly', refused
-    forced = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'force': True}})
-    assert forced['written'] and 'my_term()' in (project / 'task.py.bak').read_text()
+    taken = editor.outliner_post('task', {{'op': 'start'}})  # the refused choices are complete: written now
+    assert taken['written'] and 'my_term()' in (project / 'task.py.bak').read_text(), taken
+    # A new project's stub (evaluate returning {{}}) is the card's to write: no confirmation, no .bak.
+    task_py.write_text('def evaluate(obs):' + chr(10) + '    return {{}}' + chr(10))
+    (project / 'task.py.bak').unlink()
+    assert editor.ui_scene()['task']['state'] == 'empty'
+    fresh = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'entity:robot', 'name': 'reach_point'}})
+    assert fresh['written'] and not (project / 'task.py.bak').exists(), fresh
 finally:
     editor.server.stop()
 
@@ -1412,6 +1573,12 @@ try:
     editor.outliner_post('task', {{'op': 'start'}})
     groups = editor.ui_scene()['task']['groups']
     assert {{group['key']: group['readings'] for group in groups}}['frame:tcp_frame'] == ['position']
+    # The arm is bolted down: its tcp is offered as a subject, and a new target goes within its reach.
+    arm = next(group for group in groups if group['key'] == 'entity:piper')
+    assert arm['fixed'] and [point['key'] for point in arm['points']] == ['point:piper:tcp'], arm
+    tcp = editor._task_point('point:piper:tcp')
+    target = editor._task_default_position(subject='point:piper:tcp')
+    assert tcp is not None and sum((a - b) ** 2 for a, b in zip(target, tcp)) ** .5 < 0.35, (tcp, target)
     joint = editor.driven_joint_rows('world/piper')[1]
     editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'world/piper#' + joint['name']}})
     assert editor.ui_scene()['task']['conditions'][0]['subject']['value'] == f"joint:piper:{{joint['name']}}"
@@ -1455,9 +1622,9 @@ try:
     # A starting point fills the numbers (pending until 保存); one number away from it reads 自定义.
     page = editor.outliner_post('training', {{'op': 'tier', 'name': 'quick'}})
     numbers = {{field['name']: field['value'] for field in page['fields']}}
-    assert (numbers['total_num_envs'], numbers['max_epochs'], numbers['save_interval']) == (16, 20, 10)
+    assert (numbers['total_num_envs'], numbers['max_epochs'], numbers['save_interval']) == (64, 40, 20)
     assert page['tier'] == 'quick' and page['dirty'] and editor.ui_state()['dirty']
-    page = editor.outliner_post('training', {{'op': 'set', 'name': 'max_epochs', 'value': 30}})
+    page = editor.outliner_post('training', {{'op': 'set', 'name': 'max_epochs', 'value': 30}})  # quick has 40
     assert page['tier'] == 'custom' and {{field['name']: field['value'] for field in page['fields']}}['max_epochs'] == 30
     # The randomization table: a row per property of an entity, its arguments editable, added and removed.
     page = editor.outliner_post('training', {{'op': 'add', 'kind': 'mass', 'entity': 'robot'}})
@@ -1482,7 +1649,7 @@ try:
     recipe = project / 'train.yaml'
     editor.save()
     text = recipe.read_text()
-    assert 'max_epochs: 30' in text and 'total_num_envs: 16' in text
+    assert 'max_epochs: 30' in text and 'total_num_envs: 64' in text
     block = text[text.index('      randomization:'):text.index('  # evaluate')]
     assert [line.strip() for line in block.splitlines()] == [
         'randomization:', 'ground:', 'mass:', 'abs: [0.9, 1.1]',

@@ -19,10 +19,15 @@ def bind_common(env, settings, path, *, bind_physical, bind_sampled_target, robo
         if isinstance(value, dict) and value['commanded']:
             return bind_sampled_target(value)
         if isinstance(value, dict):
-            # A mounted abstract entity follows its entity's root; this is a
-            # reading only, composed from the backend's physical root readers.
-            position = bind_physical(value['mount'] + '.position')
-            orientation = bind_physical(value['mount'] + '.orientation')
+            # A mounted abstract entity follows its entity's root, or another abstract entity (read the same way,
+            # wherever its pose comes from); a reading only, composed from the backend's physical root readers.
+            def followed(field):
+                key = value['mount'] + '.' + field
+                if key in targets:
+                    return bind_common(env, settings, key, bind_physical=bind_physical,
+                                       bind_sampled_target=bind_sampled_target, robots=robots)
+                return bind_physical(key)
+            position, orientation = followed('position'), followed('orientation')
             return lambda: tensor_field(mounted_pose(position(), orientation(), value['pose']), value['field'])
         return lambda: torch.tensor(value, device=env.device, dtype=torch.float32).expand(env.num_envs, -1)
     if path == 'simulation.step_dt':

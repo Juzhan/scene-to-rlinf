@@ -11,6 +11,7 @@ physical constraints; only "physical" attachments write connections/mounts.
   .venv-il3/bin/python tools/web_editor.py --scene projects/x/scene.yaml
 """
 import argparse
+import ast
 import atexit
 import collections
 import contextlib
@@ -66,7 +67,9 @@ COLORS = {'mesh': (178, 189, 201), 'terrain': (89, 110, 128), 'dex_cube': (217, 
           'proxy': (89, 140, 217), 'selected': (255, 170, 40), 'abstract': (51, 230, 102),
           'light': (255, 220, 120), 'sensor': (60, 60, 60), 'collision': (226, 120, 96)}
 # A scanned map's points are a decimetre apart at most: drawn this large so the room reads as a surface, not dust.
-MAP_POINT_SIZE = .01
+MAP_POINT_SIZE, MAP_POINT_LARGEST = .01, .3
+MAP_SPLATS_FIRST = 200_000  # splats of a map every browser gets at once; the rest follow per browser
+MAP_FLOOR_DROP = .05  # m the ground is drawn below a scanned map's floor (_floor_drop)
 NONE = '（未选择）'
 ROOT_BODY = '根部'
 FREE = '（不安装，固定在世界中）'
@@ -734,9 +737,26 @@ def map_parts(item):
             scale = parameters.get('scale', 1.)
             display, collision = scan_map.scale_display(display, scale), scan_map.scale_display(collision, scale)
             if display.get('kind') == 'gaussian':
+                # Most visible first (opacity times the area of the two largest axes): the first MAP_SPLATS_FIRST
+                # are what a browser gets at once, the rest follow (Editor._draw_shape).
+                axes = np.sort(np.asarray(display['scales'], np.float32), axis=1)
+                order = np.argsort(-np.asarray(display['opacities'], np.float32).reshape(-1) * axes[:, 1] * axes[:, 2])
+                display = {key: (value[order] if isinstance(value, np.ndarray) and len(value) == len(order) else value)
+                           for key, value in display.items()}
                 display['covariances'] = _rotated_scales(display['rotations'], display['scales'])
         _MAP_DISPLAY[signature] = (display, collision)
     return _MAP_DISPLAY[signature]
+
+
+def _map_point_size(points):
+    """Point size (m) of a thinned point-cloud map: about its spacing over the footprint, so a sparse scan still
+    reads as a surface; at most MAP_POINT_LARGEST, since the points face the camera and would hide a robot."""
+    points = np.asarray(points, float).reshape(-1, 3)
+    if len(points) < 2:
+        return MAP_POINT_SIZE
+    low, high = np.percentile(points[:, :2], [1, 99], axis=0)
+    area = float(np.prod(np.maximum(high - low, 1e-3)))
+    return float(np.clip((area / len(points)) ** .5, MAP_POINT_SIZE, MAP_POINT_LARGEST))
 
 
 def _rotated_scales(rotations, scales):
@@ -948,6 +968,92 @@ def action(method):
     return wrapper
 
 
+
+def _scanned_map_usd(usd_path):
+    """Whether ``usd_path`` is an imported scanned map (its IMPORT.json, beside usd/, says kind map)."""
+    if not usd_path:
+        return False
+    record = (ROOT / str(usd_path)).parent.parent / 'IMPORT.json'
+    try:
+        return json.loads(record.read_text()).get('kind') == 'map'
+    except (OSError, ValueError):
+        return False
+
+
+_GPUS = None
+
+
+def local_gpus():
+    """This machine's GPUs, ``[{'index', 'name', 'memory'}]`` (nvidia-smi; read once)."""
+    global _GPUS
+    if _GPUS is None:
+        try:
+            out = subprocess.run(['nvidia-smi', '--query-gpu=index,name,memory.total', '--format=csv,noheader,nounits'],
+                                 capture_output=True, text=True, timeout=10).stdout
+            _GPUS = [{'index': int(index), 'name': name.strip().replace('NVIDIA ', '').replace('GeForce ', ''),
+                      'memory': f'{round(int(memory) / 1024)} GB'}
+                     for index, name, memory in (line.split(',') for line in out.strip().splitlines() if line.count(',') == 2)]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            _GPUS = []
+    return _GPUS
+
+
+def _map_collision_summary(item, pieces):
+    """One line on how a scanned map collides, from its import record: method, cell, how much of it was scanned."""
+    record = (ROOT / str((item.get('parameters') or {}).get('usd_path', ''))).parent.parent / 'IMPORT.json'
+    try:
+        collision = json.loads(record.read_text()).get('collision') or {}
+    except (OSError, ValueError):
+        collision = {}
+    mode = collision.get('mode')
+    if not pieces:
+        return '没有碰撞'
+    parts = [{'heightfield': '高度场', 'mesh': '重建网格', 'provided': '自带网格'}.get(mode, mode or '网格')]
+    if collision.get('cell'):
+        parts.append(f"{round(collision['cell'] * 100)} cm 格")
+    if collision.get('coverage') is not None:
+        parts.append(f"扫到 {round(collision['coverage'] * 100)}%，其余补平")
+    parts.append(f'{pieces} 块')
+    return ' · '.join(parts)
+
+
+def _is_map(library_item):
+    """A shelf library item that is a scanned map (shared/asset_import.py _map_entry; older entries by their note)."""
+    item = library_item or {}
+    return bool(item.get('map')) or str(item.get('note') or '').startswith('扫描地图')
+
+
+def project_card(folder):
+    """What a project card shows, read from its files only: its robots (entities of ``kind: robot``), whether it
+    brings weights, how many policy layers, and the newest frame a recorded run left (``thumbnail``)."""
+    from ruamel.yaml import YAML, YAMLError
+    folder = Path(folder)
+    card = {'name': folder.name, 'robots': [], 'weights': False, 'layers': 0, 'thumbnail': False}
+    try:
+        scene = YAML(typ='safe').load((folder / 'scene.yaml').read_text()) or {}
+    except (OSError, YAMLError):
+        return card
+    card['robots'] = [entity['factory'] if entity.get('factory') not in (None, 'usd_object') else entity.get('name')
+                      for entity in scene.get('entities') or []
+                      if isinstance(entity, dict) and entity.get('kind') == 'robot']
+    card['layers'] = len(((scene.get('policy') or {}).get('layers') or {}))
+    card['weights'] = any(path.suffix in ('.pt', '.pth') for path in (folder / 'weights').glob('*'))
+    card['thumbnail'] = project_thumbnail(folder) is not None
+    return card
+
+
+def project_thumbnail(folder):
+    """The first frame of the newest video a run of the project recorded (outputs/<experiment>/runs/*/previews)."""
+    from ruamel.yaml import YAML, YAMLError
+    experiment = Path(folder).name
+    try:
+        recipe = YAML(typ='safe').load((Path(folder) / 'train.yaml').read_text()) or {}
+        experiment = ((recipe.get('runner') or {}).get('logger') or {}).get('experiment_name') or experiment
+    except (OSError, YAMLError):
+        pass
+    frames = list((ROOT / 'outputs' / str(experiment) / 'runs').glob('*/previews/*/first_frame.png'))
+    return max(frames, key=lambda path: path.stat().st_mtime) if frames else None
+
 class Editor:
     def __init__(self, scene, *, host='127.0.0.1', port=8080, native_preview=True, library_port=None):
         import viser
@@ -982,6 +1088,7 @@ class Editor:
         self.outliner_page, self.outliner_revision, self.tree_changed = False, 0, set()
         self.lens, self.lens_role, self.tints, self.selected_joint, self.panel_revision = 'scene', None, {}, None, 0
         self.task_draft = None  # the task card's conditions while one is incomplete (task.py is written once all are)
+        self.task_takeover = False  # 用任务卡重写 confirmed: the card writes over a task.py it cannot read
         self.last_status = {'id': 0, 'text': '', 'error': False}
         # Every report, kept for the page's message list (ui/log): ids count up, the last error is marked.
         self.messages, self.message_count, self.last_error = collections.deque(maxlen=200), 0, 0
@@ -997,10 +1104,12 @@ class Editor:
         self.last_hit = None  # entity and link of the last click in the view
         self.motion_preview, self.path_marker, self.motion_drafts = None, None, {}
         self.sensor_marker = []  # what the selected sensor measures, drawn in the view (_draw_sensor)
+        self.reset_marker = []  # where the selection is put each episode: its area and its heading range (_draw_reset)
         # Objects of an imported scene (shared/assembly/composition.py): the one selected, and those hidden here.
         self.selected_object, self.hidden_objects = None, set()
         self.split_objects = {}  # entity -> scene objects drawn on their own to be moved
         self.map_display = {}  # scanned map entity -> 'appearance' (the scan itself) or 'collision'
+        self.splat_rest = {}  # viser name of a map's splats -> (node, handle) whose splats past the first follow
         self.also_selected = []  # multi-selection beyond self.selected (Ctrl/Shift-click in the outliner)
         self.show_textures = True  # draw exported textures and surface colours (surface_glb)
         self.style, self.style_handles = 'newton', []  # view style: 'newton' or viser's 'default' (_apply_style)
@@ -1068,6 +1177,7 @@ class Editor:
             self.discard_copy()  # the previous environment's copy
         self.target, self.scene, self.saved_text = target, working, text
         self.task_draft = None  # another project's task does not apply here
+        self.task_takeover = False
 
     def discard_copy(self, drop_draft=False):
         """Delete the working copy. ``drop_draft`` also removes a new environment's throwaway directory
@@ -1094,7 +1204,7 @@ class Editor:
             self.preview_restore = None  # Previews refer to the nodes being replaced.
             self.pending = {'actions': {}, 'resets': {}, 'meshes': {}, 'shapes': {}, 'kinematic': {}, 'shown': None,
                             'components': {}, 'motion': {}, 'visible': {}, 'simulation': {}, 'selectable': {},
-                            'modes': {}, 'training': {}, 'randomization': None}
+                            'modes': {}, 'training': {}, 'randomization': None, 'hardware': None}
             self.motion_drafts = {}  # motions being edited, not yet complete (e.g. a path of one point)
             self._show_command()
             self._show_simulation()
@@ -1178,8 +1288,8 @@ class Editor:
         return self.initial_display(path).get('body_names', []) or list(self.info[path]['bodies'])
 
     def _needs_native(self):
-        return any(item.get('factory') and item['category'] in ('robot', 'object', 'terrain')
-                   and self.visual(item)[0] is None or self.visual(item)[1]
+        return any((item['category'] in ('robot', 'object', 'terrain') and self.visual(item)[0] is None
+                    or self.visual(item)[1]) and map_parts(item)[0] is None
                    for item in self.snapshot['entities'] if item.get('factory'))
 
     def _build_tree(self):
@@ -1198,7 +1308,7 @@ class Editor:
             self.info[item['path']] = info
             if item.get('factory') == 'ground_plane':  # an infinite plane: drawn as Newton's viewer draws it
                 node.shape = {'type': 'checker', 'size': FLOOR_SIZE}
-            elif record and record.get('path'):
+            elif record and record.get('path') and map_parts(item)[0] is None:  # a map draws its scan instead
                 self._attach_mesh(item, info, record, stale)
             else:
                 self._proxy(item, node)
@@ -1325,7 +1435,7 @@ class Editor:
                                                           (len(display["points"]), 1))),
                   "opacities": display["opacities"]} if gaussian else
                  {"type": "points", "points": display["points"], "colors": display.get("colors"),
-                  "point_size": MAP_POINT_SIZE})
+                  "point_size": _map_point_size(display["points"])})
         node = self._node(f"{item['path']}@appearance", None, info["node"], owner=("entity", item["path"]), shape=shape)
         node.mode = "appearance"
         info["meshes"].append(node)
@@ -1378,8 +1488,6 @@ class Editor:
                                                     'color': tuple(round(255 * c) for c in color) if color else COLORS['proxy']}))
         elif factory == 'terrain':
             node.shape = {'type': 'grid', 'size': 4.0}
-        elif map_parts(item)[0] is not None:  # a scanned map: the scan itself, or the meshes that collide
-            self._attach_map(item)
         elif usd_placeholder(item) is not None:  # an imported USD: a box of its authored extent
             low, high = usd_placeholder(item)
             box(tuple(np.maximum(high - low, .005)), tuple((low + high) / 2))
@@ -1564,6 +1672,7 @@ class Editor:
             if info.get('objects'):
                 self._show_objects(path)  # removed (exclude) and editor-hidden scene objects
         self._sync_floor_grid()
+        self._sweep_splats()
         # Deepest first: a parent's removal already takes its children.
         for name in sorted(previous, key=len, reverse=True):
             if previous[name]['frame'] is None:
@@ -1589,6 +1698,11 @@ class Editor:
         """What a scanned map's node is drawn for; a node of any other entity has no display."""
         return self.map_display.get(node.owner[1] if node.owner else None) if getattr(node, 'mode', None) else None
 
+    def _floor_drop(self):
+        """How far the drawn ground sits below z = 0 (display only): a scanned map's floor is at z = 0 too, and its
+        splats, depth-tested by their centres, would be half hidden by an opaque plane there."""
+        return MAP_FLOOR_DROP if any(self._is_map(path) for path in self.items) else 0.0
+
     def _sync_floor_grid(self):
         """The faint reference grid at z = 0 shows only while no ground plane is shown: it is not a surface,
         and the ground plane entity (selectable, hideable) draws the floor itself."""
@@ -1596,6 +1710,9 @@ class Editor:
         visible = all(('entity', path) in self.hidden for path in grounds)
         if self.floor_grid.visible != visible:
             self.floor_grid.visible = visible
+        position = (0.0, 0.0, -self._floor_drop())
+        if tuple(self.floor_grid.position) != position:
+            self.floor_grid.position = position
 
     def _draw_batches(self):
         """Batched meshes of models with several copies (``_Batch``), under their entity's frame; one of an
@@ -1694,15 +1811,26 @@ class Editor:
                 handle.color = color
         elif kind == 'mesh':
             overlay = getattr(node, 'mode', None) == 'collision' and self._map_display_of(node) == 'both'
+            # Over the scan, the colliders are a wireframe: see-through faces stack up to opaque along a wall.
             handle = scene.add_mesh_simple(name, shape['vertices'], shape['faces'], color=color, side='double',
-                                           **({'opacity': .35} if overlay else {}), **faint)
+                                           **({'wireframe': True} if overlay else {}), **faint)
         elif kind == 'gaussians':  # a scanned map's appearance, as the splats the simulator renders
-            handle = scene.add_gaussian_splats(name, shape['centers'], shape['covariances'], shape['colors'],
-                                               shape['opacities'][:, None])
+            # The most visible ones go to every browser at once; the rest follow to each, as a child node, once
+            # those are drawn (a million splats are tens of MB: a browser on the network would show nothing until
+            # all of it arrived).
+            first = MAP_SPLATS_FIRST
+            handle = scene.add_gaussian_splats(name, shape['centers'][:first], shape['covariances'][:first],
+                                               shape['colors'][:first], shape['opacities'][:first, None])
+            if len(shape['centers']) > first:
+                # a redraw keeps what browsers were sent, to remove it should the map go
+                self.splat_rest[name] = {'node': node.name, 'handle': handle, 'shape': shape,
+                                         'sent': (self.splat_rest.get(name) or {}).get('sent', [])}
+                for client in self.server.get_clients().values():
+                    self._send_rest_later(client, name)
         elif kind == 'points':  # a point-cloud map: its points, thinned for the browser
             handle = scene.add_point_cloud(name, shape['points'], colors=shape['colors'],
                                            point_size=shape['point_size'], precision='float32',
-                                           point_shading='flat', **faint)
+                                           point_shading='flat', point_shape='circle', **faint)
         elif kind == 'box' and shape.get('region'):
             # Abstract rectangle/box: a translucent body plus screen-width edges, so it
             # stays visible inside robots or on the ground. A flat rectangle is lifted
@@ -1734,6 +1862,8 @@ class Editor:
                                               wxyz=_wxyz(GL_TO_CV))
         elif kind == 'checker':  # not tinted when selected: the outline shows it
             (light, faces), (dark, dark_faces) = checker_floor(shape['size'])
+            drop = np.array([0., 0., self._floor_drop()], np.float32)
+            light, dark = light - drop, dark - drop
             handle = scene.add_mesh_simple(name, light, faces, color=NEWTON_FLOOR[0], cast_shadow=False,
                                            receive_shadow=True, **faint)
             scene.add_mesh_simple(name + '/dark', dark, dark_faces, color=NEWTON_FLOOR[1], cast_shadow=False,
@@ -1798,7 +1928,38 @@ class Editor:
             elif shaped.shape['type'] != 'checker':  # the ground's ~1 MB floor is not resent on selection
                 self._draw_shape(shaped, highlight=on)
 
+    def _send_rest_later(self, client, name, delay=1.0):
+        """Send ``client`` the splats of map node ``name`` past the first MAP_SPLATS_FIRST, after ``delay`` s (the
+        first ones are queued before), unless the node was redrawn or removed meanwhile."""
+        def send():
+            time.sleep(delay)
+            entry = self.splat_rest.get(name)
+            if entry is None or not self._splats_current(entry):
+                return
+            shape, first = entry['shape'], MAP_SPLATS_FIRST
+            with contextlib.suppress(Exception):  # the browser may have gone
+                entry['sent'].append(client.scene.add_gaussian_splats(
+                    name + '/rest', shape['centers'][first:], shape['covariances'][first:], shape['colors'][first:],
+                    shape['opacities'][first:, None]))
+        threading.Thread(target=send, daemon=True).start()
+
+    def _splats_current(self, entry):
+        """Whether a map's first splats are still drawn (its entity not deleted, its display not switched)."""
+        return (getattr(self, 'emitted', {}).get(entry['node']) or {}).get('shape') is entry['handle']
+
+    def _sweep_splats(self):
+        """Remove the per-browser rest of splats whose map is gone: they are not children the view removes."""
+        for name, entry in list(self.splat_rest.items()):
+            if self._splats_current(entry):
+                continue
+            for handle in entry['sent']:
+                with contextlib.suppress(Exception):
+                    handle.remove()
+            del self.splat_rest[name]
+
     def _client_connected(self, client):
+        for name in list(self.splat_rest):
+            self._send_rest_later(client, name)
         self._frame_camera(client)
         client.camera.on_update(self._draw_axes)
         self._draw_axes(client.camera)
@@ -1988,6 +2149,7 @@ class Editor:
         self._style_tree()
         self._draw_motion_path()
         self._draw_sensor()
+        self._draw_reset()
         self.panel_revision += 1
         # A newly selected camera is rendered; a reload selecting it again (an edit) keeps its last view.
         camera = self.selected[1] if self._camera_selected() else None
@@ -2097,13 +2259,18 @@ class Editor:
                 self.syncing -= 1
 
     # -------------------------------------------------- outliner toggles (scene_outliner.html)
+    def _shown_abstract(self, snapshot=None):
+        """Abstract entities the previews draw, as the backends read it (written, or by default all but the regions
+        things are placed in; SceneDocument.snapshot works it out)."""
+        snapshot = snapshot if snapshot is not None else self.snapshot
+        return list(snapshot.get('shown_abstract', snapshot.get('visualization', {}).get('abstract', [])))
+
     def render_visible(self, path):
         """Whether an entity appears in rendered images: ``visible`` for assets, ``visualization.abstract``
         for abstract entities (drawn only in previews)."""
         item = self.items[path]
         if item['category'] == 'abstract':
-            shown = self.pending['shown'] if self.pending['shown'] is not None else \
-                self.snapshot.get('visualization', {}).get('abstract', [])
+            shown = self.pending['shown'] if self.pending['shown'] is not None else self._shown_abstract()
             return item['name'] in shown
         return self.pending['visible'].get(path, item.get('visible', True))
 
@@ -2357,8 +2524,7 @@ class Editor:
         self.checkpoint()
         shown = not self.render_visible(path)
         if item['category'] == 'abstract':
-            current = self.pending['shown'] if self.pending['shown'] is not None else \
-                list(self.snapshot.get('visualization', {}).get('abstract', []))
+            current = self.pending['shown'] if self.pending['shown'] is not None else self._shown_abstract()
             self.pending['shown'] = [n for n in current if n != item['name']] + ([item['name']] if shown else [])
         else:
             if item.get('instance_component') is not None:
@@ -2386,8 +2552,11 @@ class Editor:
             return
         item, info, node = self.items[path], self.info[path], self.info[path]['node']
         target_item = self.items[target]
-        if target_item['category'] in ('abstract', 'sensor', 'light'):
-            raise ValueError(f'{target_item["label"]} 不能做父物体（{target_item["category_label"]}）')
+        # An abstract entity can follow another (a heading that goes with its target point); a body cannot be put on
+        # an abstract entity, which has no physics to carry it.
+        if target_item['category'] in ('sensor', 'light') or (target_item['category'] == 'abstract'
+                                                               and self.items[path].get('category') != 'abstract'):
+            raise ValueError(f'{target_item["label"]} 不能做{self.items[path]["label"]}的父物体（{target_item["category_label"]}）')
         if info['fixed']:
             raise ValueError(f'{item["label"]} 已物理固定在别的物体上；在“父物体”栏修改')
         if info['grouped'] and not info['layout_parent']:
@@ -2918,7 +3087,7 @@ class Editor:
                                    if name in training}}
         single = len((self.snapshot.get('control') or {}).get('components', {})) == 1
         return {'preset': described, 'presets': presets.catalog('policy') if single else [],
-                'state': (described or {}).get('state') or ('handwritten' if self.policy_file().is_file() else 'missing'),
+                'state': (described or {}).get('state') or presets.state(self.policy_file()),
                 'training': training, 'layered': not single}
 
     def _reload_policy(self):
@@ -2948,7 +3117,7 @@ class Editor:
             robots.append((key, mode, [float(positions.get(row['name'], 0.)) if mode == 'joint_position' else 0.
                                        for row in rows]))
         from shared.assembly.layers import type_name
-        return {'robots': robots, 'obs_type': f'{type_name(self.train_role)}Obs'}
+        return {'robots': robots, 'obs_type': f'{type_name(self.train_role or "policy")}Obs'}  # a blank project's first layer: policy
 
     @action
     def apply_policy_preset(self, name=None, force=False, parameters=None):
@@ -3148,8 +3317,31 @@ class Editor:
                 'tier': tier_of({field['name']: field['value'] for field in fields}),
                 'kinds': {name: {'label': spec['label'], 'category': spec['category'], 'args': list(spec['args'])}
                           for name, spec in KINDS.items()},
-                'categories': list(CATEGORIES),
-                'dirty': bool(pending) or self.pending.get('randomization') is not None, 'recipe': shown}
+                'categories': list(CATEGORIES), 'hardware': self._hardware_state(), 'simulation': self._simulation_choices(),
+                'dirty': bool(pending) or self.pending.get('randomization') is not None
+                or self.pending.get('hardware') is not None or bool(self.pending.get('simulation')), 'recipe': shown}
+
+    def _simulation_choices(self):
+        """The physics engine and renderer train.yaml names (pending choices first), with the backend's options."""
+        from shared.assembly.editing import simulation_settings
+        try:
+            _, choices, current = simulation_settings(self.target)
+        except Exception:  # noqa: BLE001 - a scene without a readable recipe has no engine choice
+            return {}
+        return {name: {'value': self.pending['simulation'].get(name, current[name]),
+                       'options': [[key, label, hint] for key, (label, hint) in options.items()]}
+                for name, options in choices.items()}
+
+    def _hardware_state(self):
+        """The GPUs a run uses (pending choice first) and this machine's GPUs."""
+        from shared.assembly.editing import hardware_settings
+        try:
+            hardware = hardware_settings(self.scene)
+        except Exception as error:  # noqa: BLE001 - shown instead of the choice
+            return {'gpus': [], 'custom': None, 'available': local_gpus(), 'error': str(error)}
+        if self.pending.get('hardware') is not None:
+            hardware['gpus'] = list(self.pending['hardware'])
+        return {**hardware, 'available': local_gpus()}
 
     def _randomization_checked(self, rows):
         """The table's rows checked against the scene the way a training run reads them (``randomization.resolve``)."""
@@ -3192,6 +3384,19 @@ class Editor:
                 else:
                     self.pending['training'][name] = value
             self.checkpoint(('training', 'tier'))
+            self.panel_revision += 1
+            return self.training_state()
+        if op == 'gpus':  # the GPUs every component runs on; 保存 writes cluster.component_placement
+            from shared.assembly.editing import hardware_settings
+            gpus = sorted({int(gpu) for gpu in request.get('gpus') or []})
+            if not gpus or gpus[0] < 0:
+                raise ValueError('至少选一块显卡')
+            self.checkpoint(('training', 'gpus'))
+            self.pending['hardware'] = None if gpus == hardware_settings(self.scene)['gpus'] else gpus
+            self.panel_revision += 1
+            return self.training_state()
+        if op == 'simulation':
+            self._ui_simulation(request)
             self.panel_revision += 1
             return self.training_state()
         if op == 'set':
@@ -3270,14 +3475,24 @@ class Editor:
         from tools import training_jobs
         if name == 'list':
             project = query.get('project') or self.project_name()
+            from tools import servers
             return {'project': project, 'phases': [[key, training_jobs.PHASE_LABELS[key]] for key in training_jobs.PHASES],
-                    'jobs': [{key: job.get(key) for key in ('id', 'project', 'created', 'started', 'ended', 'status',
-                                                             'phase', 'error')} | {'progress': training_jobs._progress(job),
+                    'servers': servers.servers(),
+                    'jobs': [{key: job.get(key) for key in ('id', 'project', 'server', 'created', 'started', 'ended', 'status',
+                                                             'phase', 'error', 'origin', 'init')} | {'progress': training_jobs._progress(job),
                                 'testing': any(test['status'] == 'running' for test in job.get('tests', {}).values())}
-                             for job in training_jobs.jobs(project)]}
+                             for job in (training_jobs.jobs(project) if project else [])]}
         if name == 'detail':
             return training_jobs.detail(query.get('id', ''), group=query.get('group') or 'overview')
         raise KeyError(f'未知的训练任务请求 {name}')
+
+    def _view_camera(self):
+        """The 3D view's viewpoint ``{'eye', 'target'}`` (None without a viewer): what a training's videos show."""
+        clients = list(self.server.get_clients().values())
+        if not clients or not clients[0].camera.image_height:
+            return None
+        camera = clients[0].camera
+        return {'eye': [float(v) for v in camera.position], 'target': [float(v) for v in camera.look_at]}
 
     def jobs_post(self, name, request):
         """``start`` this project's job (saved project only: a run trains what is on disk), ``stop`` job ``id``,
@@ -3290,13 +3505,25 @@ class Editor:
             with self.lock:
                 if self.unsaved():
                     raise ValueError('有未保存的修改：训练用的是磁盘上的项目，先保存')
-            job = training_jobs.start(project)
-            self.report(f'{project}：开始训练（{job["id"]}）')
+            init = {'job': request['from'], 'step': request['step']} if request.get('from') else None
+            job = training_jobs.start(project, server=request.get('server') or None, camera=self._view_camera(), init=init)
+            self.report(f'{project}：开始训练（{job["id"]}{"，" + job["server"] if job.get("server") else ""}）')
             return job
         if name == 'test':
             job = training_jobs.test(request.get('id', ''), request.get('step'))
             self.report(f'{job["project"]}：测试第 {request.get("step") or "最后"} 轮的存档')
             return job
+        if name in ('server_add', 'server_remove', 'server_check'):  # the servers runs can go to (tools/servers.py)
+            from tools import servers
+            if name == 'server_add':
+                if request.get('previous') and request['previous'] != request.get('name'):
+                    servers.remove(request['previous'])
+                return servers.add(request.get('name', ''), request.get('host', ''), request.get('workspace', ''),
+                                   request.get('user', ''), request.get('port') or 22, request.get('key', ''))
+            if name == 'server_remove':
+                servers.remove(request.get('name', ''))
+                return {'removed': request.get('name')}
+            return servers.check(request.get('name', ''))
         if name == 'tensorboard':
             return training_jobs.tensorboard(request.get('id', ''), getattr(self, 'library_host', '127.0.0.1'))
         if name == 'stop':
@@ -3309,22 +3536,32 @@ class Editor:
         from tools import training_jobs
         return training_jobs.video(job_id, step).read_bytes()
 
+    def job_download(self, job_id, step):
+        from tools import policy_export
+        return policy_export.bundle(job_id, step)
+
     # ------------------------------------------------------------------ the task (task.py)
     def task_file(self):
         return Path(self.target).parent / 'task.py'
 
     def task_entities(self, kind):
-        """What fills a condition's slot of ``kind``: ``[[key, label]]``. A condition reads one abstract entity
-        (``point``, ``region`` or ``direction``) besides its subject; a direction can also be the vertical."""
-        chosen = [['up', '竖直向上']] if kind == 'direction' else []
+        """What fills a condition's slot of ``kind``: ``[[key, label]]``. ``region`` and ``direction`` are abstract
+        entities (a direction can also be the vertical); a ``point`` to get near is anything with a position: a point
+        or a direction (where it stands), or a robot or object (to follow it)."""
+        chosen, bodies = [['up', '竖直向上']] if kind == 'direction' else [], []
+        readings = self._task_readings() if kind == 'point' else {}
         for path, item in self.items.items():
             key = item.get('native_key')
             shape = self.abstract_geometry(path)[0] if item.get('category') == 'abstract' else None
-            ok = {'point': shape == 'point', 'region': shape in ('rectangle', 'box'),
-                  'direction': shape == 'direction'}.get(kind, False)
+            ok = {'point': shape in ('point', 'direction'), 'region': shape in ('rectangle', 'box'),
+                  'direction': shape == 'direction', 'heading': shape == 'direction'}.get(kind, False)
+            label = (self.labels.get(path) or item['label'] or key or '').strip() or key
             if ok and key:
-                chosen.append([key, (self.labels.get(path) or item['label'] or key).strip() or key])
-        return chosen
+                chosen.append([key, label])
+            elif kind == 'point' and key and item.get('category') in ('robot', 'object') \
+                    and 'position' in readings.get(key, ()):
+                bodies.append([key, label])
+        return chosen + bodies
 
     def _task_readings(self):
         """native key -> the readings its entity has (``position``, ``orientation``, ``frame_positions``,
@@ -3360,6 +3597,10 @@ class Editor:
                 entry['joints'] = [{'key': f'joint:{key}:{row["name"]}', 'label': row['name'],
                                     'prismatic': row.get('type') == 'prismatic'}
                                    for row in self.driven_joint_rows(path) if row.get('index') is not None]
+            # Frames the robot carries (its asset's tcp ...): a point with an orientation, where an arm does its work.
+            entry['points'] = [{'key': f'point:{key}:{field[:-9]}', 'label': field[:-9]}
+                               for field in sorted(fields) if field.endswith('.position') and field.count('.') == 1]
+            entry['fixed'] = item.get('category') == 'robot' and bool(self.parameter_values(item).get('fix_root_link'))
             groups.append(entry)
         return groups
 
@@ -3388,9 +3629,12 @@ class Editor:
         groups = self.task_subjects()
         readings = {group['key']: group['readings'] for group in groups}
         readings.update({joint['key']: ['joint'] for group in groups for joint in group['joints']})
+        readings.update({point['key']: ['position', 'orientation'] for group in groups for point in group['points']})
         labels = {group['key']: group['label'] for group in groups}
         labels.update({joint['key']: f"{group['label']} · {joint['label']}" for group in groups
                        for joint in group['joints']})
+        labels.update({point['key']: f"{group['label']} · {point['label']}" for group in groups
+                       for point in group['points']})
         return groups, readings, labels
 
     def task_state(self):
@@ -3417,12 +3661,14 @@ class Editor:
                 for slot in entry['slots']:
                     if slot['name'] == 'subject':
                         continue
-                    options = self.task_entities(slot.get('kind'))
+                    own = subject.partition(':')[2]  # not a target of itself
+                    options = [option for option in self.task_entities(slot.get('kind')) if option[0] != own]
                     keys = [option[0] for option in options]
                     value = condition['slots'].get(slot['name']) or ''
-                    if value not in keys:  # the default when the scene has it, else the only candidate
+                    if value not in keys:  # the default when the scene has it, else the only abstract candidate
                         value = slot.get('default') if slot.get('default') in keys else ''
-                        value = value or (keys[0] if len(keys) == 1 else '')
+                        abstract = [key for key in keys if (self.items.get(self.native_path(key) or '') or {}).get('category') == 'abstract']
+                        value = value or (keys[0] if len(keys) == 1 and keys == abstract else '')
                     row['slots'].append({'name': slot['name'], 'label': slot['label'], 'value': value,
                                          'options': options, 'missing': not value,
                                          'path': self.native_path(value) if value else None,
@@ -3438,6 +3684,9 @@ class Editor:
             try:
                 reward = presets.task_reward(*self._task_chosen(conditions, values, current))
                 reward.update(self.reward_catalog())
+                from shared.presets.task_code import DEFAULTS as task_defaults
+                reward['alive'] = float(values.get('speed', task_defaults['speed']))
+                reward['preview'] = [self.reward_measure(term) for term in reward['terms']]
             except ValueError as error:
                 reward = {'terms': [], 'failure': None, 'error': str(error)}
         links = list(values.get('links') or [])[:len(conditions) - 1]
@@ -3462,6 +3711,357 @@ class Editor:
                   'names': {key: label for kind in self.reward_choices().values() for key, label in kind}}
         return chosen, parameters, contexts, reward
 
+    # ----------------------------------------------- the reward card's terms, measured on the scene as it stands
+    # Each term is ``weight × what it measures`` taken off every second. The card shows what that is now (the scene's
+    # initial state: how far the ball starts outside its zone) and draws it in the 3D view, so 20 reads as
+    # "20 points a second for each metre outside", with the metre in front of you.
+    def _task_point(self, key):
+        """World position of what a reward argument names: ``entity:<x>`` / ``<x>`` (an entity or abstract), or
+        ``frame:<x>`` (a frame sensor's target point on its body)."""
+        if str(key or '').startswith('point:') or (isinstance(key, str) and '.' in key and ':' not in key):
+            return self._carried_point(key)
+        kind, _, name = str(key or '').rpartition(':')
+        path = self.native_path(name)
+        if path is None or path not in self.info:
+            return None
+        item = self.items[path]
+        if kind == 'frame' or item.get('factory') == 'frame_transformer':
+            mount, values = item.get('mount') or {}, self.parameter_values(item)
+            target = _resolve(path, mount['entity']) if mount.get('entity') else None
+            body = self.info[target]['bodies'].get(values.get('target_body') or '') if target in self.info else None
+            if body is not None:
+                return np.asarray(_xyz(body.world()), float) + body.world()[:3, :3] @ np.asarray(
+                    values.get('target_position') or (0, 0, 0), float)
+        return np.asarray(_xyz(self.info[path]['node'].world()), float)
+
+    def _carried_point(self, key):
+        """World position of a frame a robot carries (``point:arm:tcp`` or ``arm.tcp``): its body's pose and the
+        frame's offset, from the asset's defaults (shared/assembly/robot.py ASSET_FRAMES) or the entity's ``frames``."""
+        from shared.assembly.robot import ASSET_FRAMES
+        robot, frame = (str(key).split(':')[1:] if str(key).startswith('point:') else str(key).split('.', 1))
+        path = self.native_path(robot)
+        if path is None or path not in self.info:
+            return None
+        item = self.items[path]
+        frames = dict(ASSET_FRAMES.get(item.get('factory'), {}))
+        for entry in item.get('frames') or []:
+            pose = entry.get('pose') or {}
+            frames[entry['name']] = (entry['body'], (pose.get('position', (0, 0, 0)), pose.get('orientation', (1, 0, 0, 0))))
+        if frame not in frames:
+            return None
+        body_name, (offset, _) = frames[frame]
+        body = self.info[path]['bodies'].get(body_name)
+        if body is None:
+            return None
+        world = body.world()
+        return np.asarray(_xyz(world), float) + world[:3, :3] @ np.asarray(offset, float)
+
+    def _task_axis(self, key):
+        """A direction: ``up`` or an abstract direction (its arrow, local +x), as a world unit vector."""
+        if key in ('up', None, ''):
+            return np.array([0.0, 0.0, 1.0])
+        path = self.native_path(str(key).rpartition(':')[2])
+        if path is None or path not in self.info:
+            return None
+        return self.info[path]['node'].world()[:3, 0] / max(np.linalg.norm(self.info[path]['node'].world()[:3, 0]), 1e-9)
+
+    def _task_region(self, key):
+        """``(world matrix, half extents)`` of an abstract rectangle (infinite height) or box."""
+        path = self.native_path(str(key).rpartition(':')[2])
+        if path is None or path not in self.info or self.items[path].get('category') != 'abstract':
+            return None
+        shape, size = self.abstract_geometry(path)
+        half = np.asarray(list(size) + [np.inf] * (3 - len(size)), float)[:3] / 2
+        return self.info[path]['node'].world(), half
+
+    def reward_geometry(self, term):
+        """What a term measures in the scene now: ``{'value', 'segments', 'points', 'label_at', 'region', 'arrows'}``,
+        or None when it needs the robot moving (velocities, efforts, the action) or a reading the editor has not."""
+        kind, args = term['kind'], term.get('args') or {}
+        if kind in ('distance', 'approach'):
+            start, end = self._task_point(args.get('from') or args.get('of')), self._task_point(args.get('to'))
+            if start is None or end is None:
+                return None
+            value = float(np.linalg.norm(end - start)) if kind == 'distance' else 0.0
+            return {'value': value, 'segments': [[start, end]], 'points': [start, end], 'label_at': (start + end) / 2}
+        if kind in ('outside', 'centre'):
+            start, region = self._task_point(args.get('from')), self._task_region(args.get('region'))
+            if start is None or region is None:
+                return None
+            world, half = region
+            local = np.linalg.inv(world) @ np.append(start, 1.0)
+            if kind == 'centre':
+                end = world[:3, 3]
+            else:
+                end = (world @ np.append(np.clip(local[:3], -half, half), 1.0))[:3]
+            value = float(np.linalg.norm(end - start))
+            return {'value': value, 'segments': [[start, end]] if value > 1e-6 else [], 'points': [start, end],
+                    'label_at': (start + end) / 2, 'region': (world, half)}
+        if kind == 'angle':
+            path = self.native_path(str(args.get('of') or '').rpartition(':')[2])
+            axis = self._task_axis(args.get('axis'))
+            if path is None or path not in self.info or axis is None:
+                return None
+            world = self.info[path]['node'].world()
+            up, origin = world[:3, 2] / max(np.linalg.norm(world[:3, 2]), 1e-9), world[:3, 3]
+            value = float(np.arccos(np.clip(up @ axis, -1, 1)))
+            return {'value': value, 'arrows': [[origin, origin + .35 * up], [origin, origin + .35 * axis]],
+                    'points': [origin], 'label_at': origin + .4 * up}
+        if kind == 'heading':  # flat: where it faces (body +X) and the direction to face, both in the ground plane
+            path = self.native_path(str(args.get('of') or '').rpartition(':')[2])
+            axis = self._task_axis(args.get('axis'))
+            if path is None or path not in self.info or axis is None:
+                return None
+            world = self.info[path]['node'].world()
+            origin = world[:3, 3]
+            flat = [np.array([v[0], v[1], 0.0]) / max(np.hypot(v[0], v[1]), 1e-9) for v in (world[:3, 0], axis)]
+            turn = np.arctan2(flat[0][1], flat[0][0]) - np.arctan2(flat[1][1], flat[1][0])
+            value = float(abs(np.arctan2(np.sin(turn), np.cos(turn))))
+            return {'value': value, 'arrows': [[origin, origin + .5 * flat[0]], [origin, origin + .5 * flat[1]]],
+                    'points': [origin], 'label_at': origin + np.array([0, 0, .3])}
+        return None
+
+    def condition_geometry(self, row):
+        """What a task card condition (task_state's row) is about, in the scene now: ``{'parts': [[point, role,
+        name]], 'segments', 'arcs', 'arrows', 'region', 'value', 'limit', 'unit', 'holds', 'label_at'}``, or None
+        when its subject or a slot is not chosen or not in the view."""
+        if not row.get('ready'):
+            return None
+        subject = row['subject']['value']
+        slots = {slot['name']: slot for slot in row.get('slots') or []}
+        values = {item['name']: item.get('value') for item in row.get('parameters') or []}
+        within = float(values.get('within') or 0.0)
+        name = subject.rpartition(':')[2]
+        start = self._task_point(subject if not subject.startswith('joint:') else 'entity:' + subject.split(':')[1])
+        if start is None:
+            return None
+        parts = [[start, '主体', subject.split(':')[1] if subject.startswith('joint:') else name]]
+        geometry = {'parts': parts, 'segments': [], 'arcs': [], 'arrows': [], 'unit': 'm', 'limit': within}
+
+        def ring(centre, radius, normal=(0.0, 0.0, 1.0), start_angle=0.0, sweep=2 * np.pi):
+            normal = np.asarray(normal, float) / max(np.linalg.norm(normal), 1e-9)
+            u = np.cross(normal, [1.0, 0.0, 0.0] if abs(normal[0]) < .9 else [0.0, 1.0, 0.0])
+            u /= np.linalg.norm(u)
+            v = np.cross(normal, u)
+            angles = start_angle + np.linspace(0, sweep, 48)
+            points = [centre + radius * (np.cos(a) * u + np.sin(a) * v) for a in angles]
+            return [[points[i], points[i + 1]] for i in range(len(points) - 1)]
+
+        if row['name'] == 'reach_point':
+            key = slots['target']['value']
+            end = self._task_point(key)
+            if end is None:
+                return None
+            parts.append([end, '目标', key.rpartition(':')[2]])
+            value = float(np.linalg.norm(end - start))
+            geometry['segments'] = [[start, end]]
+            geometry['sphere'] = (end, within)  # where it has to be: drawn see-through, its equator as a line
+            geometry['arcs'] = ring(end, within)
+            geometry.update(value=value, holds=value <= within, label_at=(start + end) / 2)
+        elif row['name'] in ('facing', 'orientation'):
+            key = slots['axis']['value']
+            axis = self._task_axis(key)
+            path = self.native_path(name)
+            if axis is None or path is None or path not in self.info:
+                return None
+            if key not in ('up', None, ''):
+                owner = self._task_point(key)
+                if owner is not None:
+                    parts.append([owner, '方向', key.rpartition(':')[2]])
+            world = self.info[path]['node'].world()
+            origin = world[:3, 3]
+            if row['name'] == 'facing':  # flat: its +X and the direction, in the ground plane
+                own, want = [np.array([v[0], v[1], 0.0]) / max(np.hypot(v[0], v[1]), 1e-9) for v in (world[:3, 0], axis)]
+                turn = np.arctan2(own[1], own[0]) - np.arctan2(want[1], want[0])
+                value = float(abs(np.arctan2(np.sin(turn), np.cos(turn))))
+                centre = np.arctan2(want[1], want[0])
+                geometry['fan'] = (origin, centre, within, .6)  # the headings that count, a see-through slice
+                geometry['arcs'] = ring(origin, .6, (0, 0, 1), centre - within, 2 * within)
+            else:  # its up axis and the axis, the cone around the axis it has to be in
+                own, want = world[:3, 2] / max(np.linalg.norm(world[:3, 2]), 1e-9), axis
+                value = float(np.arccos(np.clip(own @ want, -1, 1)))
+                geometry['arcs'] = ring(origin + .5 * np.cos(within) * want, .5 * np.sin(within), want)
+            geometry['arrows'] = [[origin, origin + .5 * own], [origin, origin + .5 * want]]
+            tip = origin + .85 * want  # beside the slice, clear of the subject's name
+            geometry.update(value=value, holds=value <= within, unit='rad', label_at=tip + np.array([0, 0, .05]))
+        elif row['name'] == 'inside_region':
+            key = slots['region']['value']
+            region = self._task_region(key)
+            if region is None:
+                return None
+            world, half = region
+            parts.append([world[:3, 3], '区域', key.rpartition(':')[2]])
+            local = (np.linalg.inv(world) @ np.append(start, 1.0))[:3]
+            outside = np.clip(np.abs(local) - half, 0, None)
+            value = float(np.linalg.norm(np.where(np.isinf(half), 0, outside)))
+            geometry.update(region=(world, half), value=value, holds=value <= 0, limit=0.0, label_at=start + np.array([0, 0, .3]))
+        elif row['name'] == 'joint_angle':
+            joint = subject.split(':', 2)
+            path = self.native_path(joint[1])
+            angle = self.initial_display(path).get('joint_positions', {}).get(joint[2]) if path in self.info else None
+            target = float(values.get('angle') or 0.0)
+            parts[0][2] = f'{joint[1]} · {joint[2]}'
+            value = abs(float(angle) - target) if isinstance(angle, (int, float)) else None
+            geometry.update(value=value, holds=value is not None and value <= within, unit='rad',
+                            label_at=start + np.array([0, 0, .4]))
+        else:
+            return None
+        return geometry
+
+    # Colours of the drawings in the view: who takes part, a condition met / not met (also a reward term's).
+    PART_COLOR, MET_COLOR, UNMET_COLOR = (46, 110, 220), (47, 158, 68), (232, 89, 12)
+
+    @staticmethod
+    def _arrow(start, end, head=.07):
+        """Segments of an arrow from ``start`` to ``end``, its head two short strokes."""
+        start, end = np.asarray(start, float), np.asarray(end, float)
+        along = end - start
+        length = np.linalg.norm(along)
+        if length < 1e-9:
+            return []
+        along /= length
+        side = np.cross(along, [0.0, 0.0, 1.0])
+        side = side / np.linalg.norm(side) if np.linalg.norm(side) > 1e-6 else np.array([0.0, 1.0, 0.0])
+        head = min(head, .4 * length)
+        return [[start, end], [end, end - head * along + .6 * head * side], [end, end - head * along - .6 * head * side]]
+
+    @staticmethod
+    def _fan(origin, centre, half, radius, steps=24):
+        """``(vertices, faces)`` of a flat slice of a disc at ``origin``: ``centre`` ± ``half`` rad, seen from above."""
+        angles = np.linspace(centre - half, centre + half, steps + 1)
+        rim = [origin + radius * np.array([np.cos(a), np.sin(a), 0.0]) for a in angles]
+        vertices = np.array([origin, *rim], np.float32)
+        faces = np.array([[0, k, k + 1] for k in range(1, steps + 1)], np.uint32)
+        return vertices, faces
+
+    def _ui_condition_show(self, request):
+        """Draw task condition ``index`` in the view: who takes part (labelled), what it asks (see-through) and
+        whether it holds now -- green met, orange not yet (``None``: take it away)."""
+        for handle in getattr(self, 'condition_marker', None) or []:
+            handle.remove()
+        self.condition_marker = []
+        index = request.get('index')
+        if index is None:
+            return
+        rows = self.task_state().get('conditions') or []
+        if not 0 <= int(index) < len(rows):
+            return
+        geometry = self.condition_geometry(rows[int(index)])
+        if geometry is None:
+            return
+        scene, handles = self.server.scene, self.condition_marker
+        holds = geometry.get('holds')
+        color = self.MET_COLOR if holds else self.UNMET_COLOR
+        line = dict(thickness=2.5, thickness_units='screen')
+        for number, (point, role, name) in enumerate(geometry['parts']):
+            handles.append(scene.add_label(f'/condition_view/part{number}', f'{role}  {name}', anchor='bottom-center',
+                                           font_screen_scale=.85,
+                                           position=tuple(float(v) for v in np.asarray(point) + [0, 0, .22])))
+        handles.append(scene.add_point_cloud('/condition_view/parts', np.array([p for p, _, _ in geometry['parts']], np.float32),
+                                             colors=self.PART_COLOR, point_size=.045, point_shape='circle'))
+        if geometry.get('sphere') is not None:
+            centre, radius = geometry['sphere']
+            handles.append(scene.add_icosphere('/condition_view/sphere', radius=max(radius, 1e-3), color=color, opacity=.16,
+                                               subdivisions=4, cast_shadow=False, receive_shadow=False,
+                                               position=tuple(float(v) for v in centre)))
+        if geometry.get('fan') is not None:
+            vertices, faces = self._fan(*geometry['fan'])
+            handles.append(scene.add_mesh_simple('/condition_view/fan', vertices, faces, color=color, opacity=.22,
+                                                 side='double', cast_shadow=False, receive_shadow=False))
+        if geometry.get('region') is not None:
+            world, half = geometry['region']
+            edges = self._box_edges(world, half, geometry['parts'][0][0][2])
+            handles.append(scene.add_line_segments('/condition_view/region', edges, color, **line))
+        if geometry['segments']:
+            handles.append(scene.add_line_segments('/condition_view/measure', np.array(geometry['segments'], float),
+                                                   color, thickness=2., thickness_units='screen'))
+        if geometry['arcs']:
+            handles.append(scene.add_line_segments('/condition_view/limit', np.array(geometry['arcs'], float),
+                                                   color, thickness=1.5, thickness_units='screen'))
+        for number, (start, end) in enumerate(geometry['arrows']):  # the first is the subject's own
+            segments = self._arrow(start, end)
+            if segments:
+                handles.append(scene.add_line_segments(f'/condition_view/arrow{number}', np.array(segments, float),
+                                                       self.PART_COLOR if number == 0 else color, thickness=3.,
+                                                       thickness_units='screen'))
+        value, limit, unit = geometry.get('value'), geometry['limit'], geometry['unit']
+        said = (lambda v: f'{np.degrees(v):.0f}°') if unit == 'rad' else (lambda v: f'{v:.2f} m')
+        if rows[int(index)]['name'] == 'inside_region':
+            text = '✓ 在区域内' if holds else f'区域外 {said(value)}'
+        elif value is None:
+            text = f'容差 {said(limit)}'
+        else:
+            text = f'{"✓ " if holds else ""}{said(value)}  /  ≤ {said(limit)}'
+        handles.append(scene.add_label('/condition_view/label', text, anchor='center-center',
+                                       position=tuple(float(v) for v in geometry['label_at'])))
+
+    @staticmethod
+    def _box_edges(world, half, low=None):
+        """Edges [12, 2, 3] of an abstract box (a rectangle, infinite in height, drawn flat at ``low``)."""
+        flat = np.isinf(half[2])
+        h = np.where(np.isinf(half), 0.0, half)
+        corners = np.array([[sx * h[0], sy * h[1], sz * h[2]] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+        corners = (world[:3, :3] @ corners.T).T + world[:3, 3]
+        if flat and low is not None:
+            corners[:, 2] = low
+        edges = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+        return corners[np.array(edges)]
+
+    def reward_measure(self, term):
+        """The card's line for a term: what it measures now and the points a second that costs."""
+        geometry = self.reward_geometry(term)
+        if geometry is None:
+            return {'live': False}
+        value = round(geometry['value'], 4)
+        return {'live': True, 'value': value, 'rate': round(self._reward_rate(term, geometry['value']), 4)}
+
+    @staticmethod
+    def _reward_rate(term, value):
+        """Points a second a term gives at ``value`` (negative: takes away), as shared/tasks.py counts it."""
+        if term.get('half') is not None:
+            return term['weight'] * 2 ** (-value / term['half'])
+        return term['weight'] * value
+
+    def _ui_reward_show(self, request):
+        """Draw reward term ``index`` in the view (``None``: take it away)."""
+        for handle in getattr(self, 'reward_marker', None) or []:
+            handle.remove()
+        self.reward_marker = []
+        index = request.get('index')
+        if index is None:
+            return
+        reward = (self.task_state().get('reward') or {})
+        terms = reward.get('terms') or []
+        if not 0 <= int(index) < len(terms):
+            return
+        term = terms[int(index)]
+        geometry = self.reward_geometry(term)
+        if geometry is None:
+            return
+        from shared.presets import rewards
+        scene, color, handles = self.server.scene, (232, 89, 12), self.reward_marker
+        unit = rewards.KINDS[term['kind']]['unit']
+        if geometry.get('region') is not None:
+            world, half = geometry['region']  # a rectangle reaches up and down: drawn at the height of what it measures
+            handles.append(scene.add_line_segments('/reward_view/region', self._box_edges(world, half, geometry['points'][0][2]),
+                                                   color, thickness=2., thickness_units='screen'))
+        if geometry.get('segments'):
+            handles.append(scene.add_line_segments('/reward_view/measure', np.array(geometry['segments'], float), color,
+                                                   thickness=3., thickness_units='screen'))
+        for number, (start, end) in enumerate(geometry.get('arrows') or []):
+            segments = self._arrow(start, end)
+            if segments:
+                handles.append(scene.add_line_segments(f'/reward_view/arrow{number}', np.array(segments, float),
+                                                       color if number else self.PART_COLOR, thickness=3., thickness_units='screen'))
+        handles.append(scene.add_point_cloud('/reward_view/ends', np.array(geometry['points'], np.float32), colors=color,
+                                             point_size=.03, point_shape='circle'))
+        value = geometry['value']
+        said = f'{np.degrees(value):.0f}°' if unit == 'rad' else f'{value:.2g} {"米" if unit == "m" else unit}'
+        rate = self._reward_rate(term, value)
+        handles.append(scene.add_label('/reward_view/label', f'{said}  ·  {rate:+.2g} 分/秒'.replace('-', '−')
+                                       if abs(rate) >= 5e-3 else said, anchor='center-center',
+                                       position=tuple(float(v) for v in geometry['label_at'])))
+
     def reward_choices(self):
         """What fills a reward term's argument, per argument kind (presets.rewards): ``{kind: [[key, label]]}``."""
         readings, groups = self._task_readings(), self.task_subjects()
@@ -3472,12 +4072,17 @@ class Editor:
         def having(field):
             return [[group['key'], group['label']] for group in groups if field in readings.get(native[group['key']], ())]
         # A target is named as task.py names it: ``destination``, ``robot`` (or ``frame:tcp``).
-        return {'thing': [[group['key'], group['label']] for group in groups],
+        carried = [[point['key'], f"{group['label']} · {point['label']}"] for group in groups for point in group['points']]
+        return {'thing': [[group['key'], group['label']] for group in groups] + carried,
                 'target': points + [[native[group['key']] if group['key'].startswith('entity:') else group['key'],
                                      group['label']] for group in groups
                                     if native[group['key']] not in {key for key, _ in points}],
                 'region': self.task_entities('region'), 'direction': self.task_entities('direction'),
-                'oriented': having('orientation'), 'moving': having('linear_velocity'),
+                'heading': self.task_entities('heading'),
+                'oriented': having('orientation') + carried, 'moving': having('linear_velocity'),
+                'spinning': having('angular_velocity'),
+                # contact sensors are not task subjects: any entity reading contact forces
+                'contact': [[f'entity:{name}', name] for name, fields in sorted(readings.items()) if 'contact_force' in fields],
                 'robot': [[group['key'], group['label']] for group in groups
                           if group['joints'] and category.get(native[group['key']]) == 'robot'],
                 'joint': [[joint['key'], f"{group['label']} · {joint['label']}"] for group in groups
@@ -3499,7 +4104,10 @@ class Editor:
             offered.append({'kind': kind, 'label': spec['label'], 'category': spec['category'], 'unit': spec['unit']})
         kinds = {kind: [{'name': name, 'label': label, 'kind': what} for name, label, what in spec['args']]
                  for kind, spec in rewards.KINDS.items()}
-        return {'choices': choices, 'kinds': kinds, 'offered': offered, 'categories': list(rewards.CATEGORIES)}
+        specs = {kind: {'label': spec['label'], 'unit': spec['unit'], 'half': spec.get('half')}
+                 for kind, spec in rewards.KINDS.items()}
+        return {'choices': choices, 'kinds': kinds, 'offered': offered, 'specs': specs,
+                'categories': list(rewards.CATEGORIES)}
 
     def task_subject_key(self, subject):
         """The subject key for what the card sends: a key from the picker (``entity:robot``, ``frame:tcp``,
@@ -3512,7 +4120,7 @@ class Editor:
             if row is None or row.get('index') is None:
                 raise ValueError(f'{joint} 不是受控关节，不能作为任务的主体')
             return f"joint:{item['native_key']}:{row['name']}"
-        if value and not value.startswith(('entity:', 'frame:', 'joint:')):
+        if value and not value.startswith(('entity:', 'frame:', 'joint:', 'point:')):
             item = self.items.get(value)
             readings = self._task_readings().get((item or {}).get('native_key') or '', set())
             if item is None:
@@ -3530,7 +4138,10 @@ class Editor:
         kind, _, rest = str(subject).partition(':')
         native, _, index = rest.partition(':')
         path = self.native_path(native)
-        context = {'category': (self.items.get(path) or {}).get('category', '')}
+        item = self.items.get(path) or {}
+        context = {'category': item.get('category', '')}
+        if item.get('category') == 'robot' and self.parameter_values(item).get('fix_root_link'):
+            context['fixed'] = True  # an arm bolted down: it does not tip over
         if kind == 'joint' and path:
             context['joint'] = index
         return context
@@ -3545,8 +4156,9 @@ class Editor:
         values = current.setdefault('parameters', {})
         links = list(values.get('links') or [])
         links += ['and'] * (len(conditions) - 1 - len(links))
-        if op == 'start':  # the card takes over a task.py it cannot read: an empty task until written
-            pass
+        if op == 'start':  # the card takes over a task.py it cannot read (confirmed on the page): an empty task, and
+            # the writes that follow replace the file (kept as task.py.bak)
+            self.task_takeover = True
         elif op == 'add':
             conditions.append({'name': '', 'subject': '', 'slots': {}, 'parameters': {}})
             links.append('and')
@@ -3575,18 +4187,26 @@ class Editor:
             if link == 'then' and (values.get('mode') or 'reach') == 'keep':
                 raise ValueError('全程方式下条件没有先后：“然后”只用于达成')
             links[index] = link
-        elif op == 'reward':  # the reward card: ``add`` a kind, ``remove`` term ``index``, ``set`` its ``weight`` or
-            # an argument (``arg``, ``value``), or the ``failure`` penalty. The first edit makes the defaults its own list.
+        elif op == 'reward':  # the reward card, every value signed: ``add`` a kind (or ``alive`` / ``success`` /
+            # ``failure``), ``remove`` term ``index`` (or one of those three: it pays 0), set a term's ``weight``,
+            # ``shape`` (``amount`` / ``closeness``), ``half`` or an argument (``arg``, ``value``), or ``alive`` /
+            # ``success`` / ``failure`` themselves. The first term edit makes the conditions' terms its own list.
             from shared.presets import rewards
+            from shared.presets.task_code import DEFAULTS as task_defaults
             reward = current.setdefault('reward', {})
-            if request.get('failure') is not None:
-                reward['failure'] = max(0.0, float(request['failure']))
-            elif request.get('success') is not None:
-                reward['success'] = max(0.0, float(request['success']))
+            basic = {'alive': ('speed', values), 'success': ('success', reward), 'failure': ('failure', reward)}
+            if request.get('add') in basic or request.get('remove') in basic:
+                name = request.get('add') or request.get('remove')
+                key, where = basic[name]
+                where[key] = task_defaults[key] if request.get('add') else 0.0
+            elif any(request.get(name) is not None for name in basic):
+                for name, (key, where) in basic.items():
+                    if request.get(name) is not None:
+                        where[key] = float(request[name])
             elif any(request.get(key) is not None for key in ('add', 'remove', 'index')):
                 if reward.get('terms') is None:
                     shown = self.task_state()['reward'] or {}
-                    reward['terms'] = [{key: term[key] for key in ('kind', 'args', 'weight')}
+                    reward['terms'] = [{key: term[key] for key in ('kind', 'args', 'weight', 'half') if key in term}
                                        for term in shown.get('terms') or []]
                 terms = reward['terms']
                 if request.get('add'):
@@ -3595,7 +4215,11 @@ class Editor:
                         raise ValueError(f'未知的奖励项 {kind}')
                     choices = self.reward_choices()
                     spec = rewards.KINDS[kind]
-                    args = {name: (choices[what][0][0] if what != 'number' else 0.0) for name, _, what in spec['args']}
+                    args = {name: (choices[what][0][0] if what != 'number' else float((spec.get('defaults') or {}).get(name, 0.0)))
+                            for name, _, what in spec['args']}
+                    if kind == 'height':  # where it stands now
+                        now = self._task_point(args['of'])
+                        args['height'] = round(float(now[2]), 3) if now is not None else 0.5
                     terms.append({'kind': kind, 'args': args, 'weight': spec['weight']})
                 elif request.get('remove') is not None:
                     index = int(request['remove'])
@@ -3607,7 +4231,16 @@ class Editor:
                     if not 0 <= index < len(terms):
                         raise ValueError('没有这个奖励项')
                     if request.get('weight') is not None:
-                        terms[index]['weight'] = max(0.0, float(request['weight']))
+                        terms[index]['weight'] = float(request['weight'])
+                    if request.get('shape') == 'amount':
+                        terms[index].pop('half', None)
+                    elif request.get('shape') == 'closeness':  # weight × Closeness: full at zero, halving every half
+                        spec = rewards.KINDS[terms[index]['kind']]
+                        if 'half' not in spec:
+                            raise ValueError(f'奖励项「{spec["label"]}」只能按量计')
+                        terms[index].setdefault('half', spec['half'])
+                    if request.get('half') is not None:
+                        terms[index]['half'] = float(request['half'])
                     if request.get('arg'):
                         terms[index]['args'][request['arg']] = request.get('value')
                     terms[index] = rewards.check(terms[index])
@@ -3628,6 +4261,9 @@ class Editor:
             condition['slots'].update({key: value for key, value in (request.get('slots') or {}).items() if value})
             condition['parameters'].update({key: float(value) for key, value in (request.get('parameters') or {}).items()
                                             if value not in (None, '')})
+            if (request.get('subject') is not None or request.get('name') is not None) and condition['name'] == 'reach_point' \
+                    and str(condition['subject']).startswith('point:') and 'within' not in condition['parameters']:
+                condition['parameters']['within'] = 0.05  # an arm's tool point: within centimetres, not a body's length
         else:
             raise ValueError(f'未知的任务操作 {op}')
         current['parameters']['links'] = links[:max(len(conditions) - 1, 0)]
@@ -3639,9 +4275,9 @@ class Editor:
         chosen, parameters, contexts, reward = self._task_chosen(state['conditions'], current.get('parameters') or {},
                                                                  current)
         result = presets.apply_task(Path(self.target).parent, chosen, parameters, contexts,
-                                    force=bool(request.get('force')), reward=reward)
+                                    force=bool(request.get('force')) or self.task_takeover, reward=reward)
         if result['written']:
-            self.task_draft = None  # task.py says it now
+            self.task_draft, self.task_takeover = None, False  # task.py says it now
             self.report(f'task.py 已生成：{len(chosen)} 个条件')
         else:
             self.report(result['reason'], error=True)
@@ -3666,7 +4302,8 @@ class Editor:
         while name in taken:
             number += 1
             name = f'{base}{number}'
-        position = self._task_default_position(lift=0.15 if shape in ('point', 'direction') else 0.4)
+        subject = rows[int(index)]['subject']['value']
+        position = self._task_default_position(lift=0.15 if shape in ('point', 'direction') else 0.4, subject=subject)
         draft = copy.deepcopy(self._task_current())  # kept across the reload adding the entity causes
         self._save_first()
         root = self.snapshot['name']
@@ -3677,8 +4314,24 @@ class Editor:
         self.report(f'已添加{chosen["label"]} {name}')
         return self.edit_task.__wrapped__(self, {'op': 'edit', 'index': int(index), 'slots': {slot: name}})
 
-    def _task_default_position(self, lift=0.15, distance=1.5):
-        """Where a new target point or area goes: in front of the robot that the policy drives, else the origin."""
+    def _task_default_position(self, lift=0.15, distance=1.5, subject=''):
+        """Where a new target point or area goes: in front of the robot that the policy drives, else the origin. A
+        robot fixed to its base (an arm) only reaches so far: within its reach, near the point it works with
+        (``subject`` when it is one of its frames, else its first frame) and a little lower, on the table side."""
+        native = str(subject).split(':')[1] if str(subject).count(':') >= 1 else ''
+        path = self.native_path(native) if native else None
+        item = self.items.get(path) or {}
+        if item.get('category') == 'robot' and self.parameter_values(item).get('fix_root_link'):
+            points = next((g['points'] for g in self.task_subjects() if g['key'] == f'entity:{native}'), [])
+            point = subject if str(subject).startswith('point:') else (points[0]['key'] if points else None)
+            reached = self._carried_point(point) if point else None
+            if reached is not None:
+                base = np.asarray(_xyz(self.info[path]['node'].world()), float)
+                out = reached[:2] - base[:2]
+                out = out / max(np.linalg.norm(out), 1e-6)
+                return [float(reached[0] + 0.08 * out[0]), float(reached[1] + 0.08 * out[1] + 0.15),
+                        float(max(reached[2] - 0.25, base[2] + 0.1))]
+            distance, lift = 0.4, 0.3
         robot = next((path for key in self.robot_modes() if (path := self.native_path(key))), None)
         pose = (self.items.get(robot) or {}).get('display_pose') or {}
         position = [float(value) for value in pose.get('position', (0., 0., 0.))]
@@ -3761,6 +4414,10 @@ class Editor:
                 return self.ui_state()
             if name == 'projects':
                 return self.ui_projects()
+            if name == 'home':
+                return self.ui_home()
+            if name == 'guide':
+                return self.ui_guide()
             if name == 'log':
                 return {'messages': list(self.messages)}
             if name == 'attach':
@@ -3816,6 +4473,87 @@ class Editor:
                     for scene in sorted((ROOT / 'projects').glob('*/scene.yaml')) if not scene.parent.name.startswith('.')]
         return {'projects': projects, 'templates': [[name, TEMPLATE_LABELS.get(name, name)] for name in MAINTAINED_TEMPLATES]}
 
+    def ui_home(self):
+        """The start page: each project and template as a card (its robots, whether it brings trained weights, its
+        layers, its last run, a picture of it when a run recorded one)."""
+        from tools.create import MAINTAINED_TEMPLATES, TEMPLATE_LABELS
+        from tools import training_jobs
+        current = Path(self.target).resolve()
+        projects = []
+        for scene in sorted((ROOT / 'projects').glob('*/scene.yaml')):
+            if scene.parent.name.startswith('.'):
+                continue
+            card = project_card(scene.parent)
+            runs = training_jobs.jobs(scene.parent.name)
+            if runs:
+                last = runs[0]
+                card['run'] = {'status': last['status'], 'when': last['created'], 'server': last.get('server'),
+                               'success': (last.get('evaluation') or {}).get('success_once')}
+            projects.append({**card, 'path': str(scene), 'current': scene.resolve() == current,
+                             'modified': scene.stat().st_mtime})
+        projects.sort(key=lambda card: -max(card['modified'], (card.get('run') or {}).get('when') or 0))
+        templates = []
+        for name in MAINTAINED_TEMPLATES:
+            card = project_card(ROOT / 'projects' / name) if name != 'blank' else {'name': 'blank', 'robots': [], 'weights': False, 'layers': 0, 'thumbnail': False}
+            templates.append({**card, 'name': name, 'label': TEMPLATE_LABELS.get(name, name)})
+        return {'projects': projects, 'templates': templates}
+
+    def ui_guide(self):
+        """The guide's steps for the open project, each done or not as the project stands (nothing is kept apart from
+        the project: the guide only reads it, the panels edit it)."""
+        from shared.presets.task_code import read
+        from tools import training_jobs
+        robots = [path.rpartition('/')[2] for path, item in self.items.items()
+                  if item.get('kind') == 'robot' or item.get('category') == 'robot']
+        objects = [path for path, item in self.items.items() if item.get('category') == 'object']
+        task = read(self.task_file()) if self.task_file().is_file() else {'state': 'missing'}
+        if self.task_draft is not None or task.get('state') in ('card', 'empty'):
+            conditions = self._task_current()['conditions'] if task.get('state') != 'empty' or self.task_draft else []
+            # done once task.py says it: a draft is a condition still missing something (or not written yet)
+            task_done = self.task_draft is None and task.get('state') == 'card' and bool(conditions)
+            task_detail = (f'{len(conditions)} 个条件' + ('' if task_done else '，未完成')) if conditions else ''
+        else:
+            reads = (task.get('summary') or {}).get('reads') or []
+            task_done, task_detail = bool(reads), ('task.py 手写' if reads else '')
+        policy_done, policy_detail = self._guide_policy(robots)
+        project = self.project_name()
+        runs = training_jobs.jobs(project) if project else []
+        last = runs[0] if runs else None
+        return {'project': project, 'saved': not self.unsaved() and not self.draft, 'steps': [
+            {'key': 'scene', 'label': '场景', 'done': True, 'detail': f'{len(objects)} 个物体' if objects else '地面'},
+            {'key': 'robot', 'label': '机器人', 'done': bool(robots), 'detail': '、'.join(robots),
+             'target': next((path for path, item in self.items.items()
+                             if item.get('kind') == 'robot' or item.get('category') == 'robot'), None)},
+            {'key': 'task', 'label': '任务', 'done': task_done, 'detail': task_detail},
+            {'key': 'policy', 'label': '策略', 'done': policy_done, 'detail': policy_detail},
+            # set once any run finished or kept weights; a run going on now does not unset it
+            {'key': 'train', 'label': '训练', 'done': any(job['status'] == 'done' or job.get('checkpoint') for job in runs),
+             'detail': (training_jobs.JOB_LABELS.get(last['status'], last['status']) if last else '')},
+        ]}
+
+    def _guide_policy(self, robots):
+        """The guide's 策略 step: ``(done, detail)`` -- what still keeps the policy from driving a robot: no layer, a
+        trained layer that reads nothing, no robot under its control, or a decode_action still to be written."""
+        layers = (self.snapshot.get('policy') or {}).get('layers') or {}
+        if not layers or not robots:
+            return False, ''
+        reads = any(row['enabled'] for role in layers for group in self.observation_groups(role)
+                    if group['key'] != 'simulation' for row in group['rows'])  # as the card shows it, saved or not
+        if not reads:
+            return False, '还没有输入'
+        if not any(mode != 'none' for mode in self.robot_modes().values()):
+            return False, '没有受控机器人'
+        if presets.state(self.policy_file()) == 'stub':
+            return False, '选网络'
+        try:
+            tree = ast.parse(self.policy_file().read_text())
+            decode = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'decode_action')
+            if any(isinstance(node, ast.Raise) and 'NotImplementedError' in ast.unparse(node.exc or node) for node in ast.walk(decode)):
+                return False, 'decode_action 未写'
+        except (OSError, SyntaxError, StopIteration):
+            pass  # policy.py of another form: left to the project check
+        return True, f'{len(layers)} 层'
+
     def ui_camera(self):
         """The selected camera's view as JPEG bytes (None until rendered)."""
         with self.lock:
@@ -3847,6 +4585,11 @@ class Editor:
             data['physics'] = state[0]
         if item['category'] == 'abstract' or (item.get('factory') and item['category'] not in ('sensor', 'light')):
             data['render'] = self.render_visible(path)
+        display, collision = map_parts(item)
+        if display is not None:  # a scanned map: draw the scan, the meshes it collides with, or both to compare
+            data['map'] = {'display': self.map_display.get(path, 'appearance'),
+                           'choices': [['appearance', '外观']] + ([['collision', '碰撞'], ['both', '叠加']] if collision else []),
+                           'collision': _map_collision_summary(item, len(collision))}
         if info['fixed']:
             data['parent'] = {'kind': 'fixed', 'entity': info['fixed']['parent']['entity'],
                               'body': info['fixed']['parent'].get('body')}
@@ -4059,6 +4802,33 @@ class Editor:
         self.report(f'策略增加一层：{name}（固定，每 {period:g} s）→ {existing}；policy.py 末尾加了 {model}，'
                     f'{existing} 现在可以读 obs.{name}.{part}。保存后写入 scene.yaml')
 
+    def _ui_add_model(self, request):
+        """添加模型 (a scene with no policy yet): one layer, ``policy``, with the standard network written into
+        policy.py; it drives every robot and reads nothing until inputs are added in its card."""
+        if self.snapshot.get('policy') or self.snapshot.get('control'):
+            raise ValueError('场景已经有策略')
+        from shared.assembly.control import actuated
+        if not any(item.get('native_key') and actuated(item) for item in self.items.values()):
+            raise ValueError('先添加机器人：策略要有控制的对象')
+        payload = self.collect()
+        payload['policy_create'] = {'model': '.policy:Policy', 'decode': '.policy:decode_action'}
+        self._apply(payload)
+        self.apply_policy_preset.__wrapped__(self, 'mlp', True)
+        # What a robot needs to move at all, read from the start (the standard network reads the scene as its one robot
+        # sees it, so its place and orientation too); the task's targets are added in the card.
+        offered = set(self.observation_order.get('policy', ()))
+        robots = [key for key, mode in self.robot_modes().items() if mode != 'none']
+        wanted = [f'{robot}.{field}' for robot in robots for field in
+                  ('position', 'orientation', 'linear_velocity', 'angular_velocity', 'joint_position', 'joint_velocity')]
+        for key in [*wanted, 'policy.output']:
+            if key in offered:
+                for part in self.layer_parts(key):
+                    self.observation_enabled[('policy', part)] = True
+        self._apply_tints()
+        self.outliner_revision += 1
+        self.panel_revision += 1
+        self.report('已添加模型：标准网络；先读机器人自身的位置、朝向、速度和关节，任务用到的目标在输入里添加')
+
     def _ui_merge_policy(self, request):
         """去掉一层: drop the first layer; the other keeps its inputs except that layer's result."""
         policy = self.snapshot.get('policy') or {}
@@ -4152,6 +4922,13 @@ class Editor:
         """The app shows viser's own panels (or hides them): only then are they kept up to date."""
         self.classic = bool(request.get('on'))
         self._rebuild_inspector()
+
+    def _ui_map_display(self, request):
+        path = self._selected_path()
+        choices = {key for key, _ in self._selection_inspector().get('map', {}).get('choices', [])}
+        if request.get('mode') not in choices:
+            raise ValueError('不是扫描地图，或没有这种显示')
+        self._set_map_display(path, request['mode'])
 
     def _ui_camera(self, request):
         self.request_camera_view()
@@ -4247,7 +5024,9 @@ class Editor:
                 if index == 2:
                     direction += np.array([0.0, -1e-3, 0.0])  # straight down: keep a heading for the up vector
             else:
-                yaw, pitch = -float(request.get('dx', 0)) * .01, -float(request.get('dy', 0)) * .01
+                # As a drag in the view (camera-controls): the scene turns with the pointer, so dragging down
+                # raises the camera over the target.
+                yaw, pitch = -float(request.get('dx', 0)) * .01, float(request.get('dy', 0)) * .01
                 direction = offset / distance
                 turn = F.axis_angle((0.0, 0.0, 1.0), yaw)
                 direction = turn @ direction
@@ -4309,11 +5088,32 @@ class Editor:
         self.checkpoint()
         if not request.get('region'):
             self.pending['resets'][path] = None
+            self._draw_reset()
             return
         value = {'region': request['region'], 'yaw_range': [float(v) for v in request.get('yaw', (0.0, 0.0))]}
         if request.get('interval'):
             value['interval'] = float(request['interval'])
         self.pending['resets'][path] = value
+        self._draw_reset()
+
+    def _ui_reset_area(self, request):
+        """随机 with no area yet: a 2 m square at the selection's height, centred on it, becomes where it is put."""
+        path = self._selected_path()
+        world = self.info[path]['node'].world()
+        taken = {item['name'] for item in self.snapshot['entities']}
+        name, number = 'area', 0
+        while name in taken:
+            number += 1
+            name = f'area{number}'
+        self._save_first()
+        self._apply({'revision': self.snapshot['revision'], 'add_entities': [
+            {'name': name, 'kind': 'abstract', 'shape': 'rectangle', 'size': [2.0, 2.0],
+             'pose': {'position': [float(v) for v in _xyz(world)], 'orientation': [1, 0, 0, 0]}}]})
+        root = self.snapshot['name']
+        self.select(('entity', path))
+        self._ui_reset({'region': f'{root}/{name}', 'yaw': request.get('yaw') or [0.0, 0.0],
+                        'interval': request.get('interval')})
+        self.report(f'已添加区域 {name}，{self.items[path]["name"]} 每回合随机放进它')
 
     def _ui_motion(self, request):
         path = self._selected_path()
@@ -4377,7 +5177,7 @@ class Editor:
             except Exception as error:
                 self.report(f'⚠️ {error}', error=True)
                 raise
-            if name in ('view', 'viewport'):  # only the camera or the window changed: nothing to redraw
+            if name in ('view', 'viewport', 'reward_show', 'condition_show'):  # the camera, the window or a drawing: nothing to redraw
                 return {}
             self.panel_revision += 1
             self.outliner_revision += 1
@@ -4732,24 +5532,29 @@ class Editor:
             others = [n for n in others if n is not None and n is not node
                       and not any(a is node or a in others for a in n.ancestors())]
             worlds = [n.world() for n in others]
+            path = self.selected[1] if self.selected[0] == 'entity' else None
+            held = path and ((self.info.get(path) or {}).get('fixed') or self.items[path].get('mount'))
+            snapping = self.snap and planar and not others and path and not held \
+                and self.items[path]['category'] in ('robot', 'object')
             node.local = np.linalg.inv(node.parent.world()) @ world if node.parent else world
-            self._update_frame(node)
+            # Snapping: the view gets only the pose on the surface. The gizmo stays at the height the drag started
+            # from, so drawing its pose first would show the object up there, then down, every update and on release.
+            if not snapping:
+                self._update_frame(node)
             for other, before in zip(others, worlds):
                 moved = delta @ before
                 other.local = np.linalg.inv(other.parent.world()) @ moved if other.parent else moved
                 self._update_frame(other)
-            path = self.selected[1] if self.selected[0] == 'entity' else None
-            held = path and ((self.info.get(path) or {}).get('fixed') or self.items[path].get('mount'))
-            if self.snap and planar and not others and path and not held \
-                    and self.items[path]['category'] in ('robot', 'object'):
+            if snapping:
                 # Snapping: moved level (an X or Y arrow, the XY square), it slides over the table or terrain under
                 # it, coarsely while dragged; released, it is set down and the gizmo comes to it.
                 if self.dragging:
                     points = self._world_points(path)
-                    if points is not None:
-                        self._settle(path, points, grid=3)
+                    if points is None or not self._settle(path, points, grid=3):
+                        self._update_frame(node)  # nothing to settle on, or already on it
                 else:
                     note = self._rest_on_surface(path)
+                    self._update_frame(node)  # where it rests (drawn once, whether or not it moved)
                     self._place_gizmo()
                     if note:
                         self.report(f'已移动 {self.items[path]["name"]}{note}')
@@ -5259,7 +6064,7 @@ class Editor:
             if not F.same_pose(pose, old.get('pose') or F.IDENTITY_POSE):
                 payload['layout_groups'][name] = {**old, 'pose': pose}
         shown = self.pending['shown']
-        if shown is not None and shown != snapshot.get('visualization', {}).get('abstract', []):
+        if shown is not None and shown != self._shown_abstract(snapshot):
             payload['visualization'] = {'abstract': list(shown)}
         control = snapshot.get('control')
         if control and self.train_role != control['train']:
@@ -5297,7 +6102,8 @@ class Editor:
     def unsaved(self):
         """Edits not yet in scene.yaml (pending fields, structural edits held in the working copy) or train.yaml."""
         return self.dirty() or self.disk_text != self.saved_text or bool(self.pending.get('simulation')) \
-            or bool(self.pending.get('training')) or self.pending.get('randomization') is not None
+            or bool(self.pending.get('training')) or self.pending.get('randomization') is not None \
+            or self.pending.get('hardware') is not None
 
     def dirty(self):
         try:
@@ -5331,6 +6137,7 @@ class Editor:
         simulation = dict(self.pending.get('simulation') or {})  # applying reloads, which clears pending
         training = dict(self.pending.get('training') or {})
         randomization = copy.deepcopy(self.pending.get('randomization'))
+        hardware = self.pending.get('hardware')
         result = self._apply(self.collect(), record=False)
         if self.target.read_text() != self.saved_text:
             raise ValueError('scene.yaml 已在编辑器外被修改，未覆盖；点击“放弃修改并重新加载”读取新内容')
@@ -5353,6 +6160,11 @@ class Editor:
         if randomization is not None:
             from shared.assembly.editing import write_randomization
             write_randomization(self.target, randomization)
+            result['changed'] = True
+        if hardware is not None:
+            from shared.assembly.editing import write_hardware_settings
+            write_hardware_settings(self.target, hardware)
+            self.pending['hardware'] = None
             result['changed'] = True
         if result['changed']:
             temporary = self.target.with_name(f'.{self.target.name}.save')
@@ -6228,8 +7040,7 @@ class Editor:
                     gui.add_vector2('尺寸 (m)', tuple(size), min=(.001,) * 2, step=.001)
             gui.add_markdown('<small>矩形/长方体为全长；方向读取本地 +X 轴。观察字段：position、orientation'
                              + ('、size' if field else '、direction' if shape == 'direction' else '') + '。</small>')
-        saved = self.snapshot.get('visualization', {}).get('abstract', [])
-        shown = self.pending['shown'] if self.pending['shown'] is not None else saved
+        shown = self.pending['shown'] if self.pending['shown'] is not None else self._shown_abstract()
         visible = self._add(gui.add_checkbox('仿真中显示', self.items[path]['name'] in shown,
                                              hint='写入 visualization.abstract；Isaac 预览/评估时绘制标记'))
 
@@ -6452,6 +7263,9 @@ class Editor:
             for key, field in entry.get('parameters', {}).items():
                 if field.get('mount_body') and key not in parameters:  # e.g. the frame a transformer reports.
                     parameters[key] = self._root_body(entity['mount']['entity'])
+        elif _is_map(choice.get('library')):  # the import put its floor at the origin: it goes there, not onto a surface
+            entity['pose'] = {'position': [0.0, 0.0, 0.0], 'orientation': [1, 0, 0, 0]}
+            position = None
         elif position is not None or self.asset_placement.value == '指定位置':
             entity['pose'] = {'position': list(position or self.asset_position.value), 'orientation': [1, 0, 0, 0]}
         self._add_entity(entity, entry, rest=position is not None and 'pose' in entity)
@@ -6465,10 +7279,12 @@ class Editor:
                       if item['name'] == entity['name'] and item['factory'] == entity['factory']), None)
         note = ''
         if added:
-            # A new robot would be driven by the policy at once, and decode_action does not return its
-            # targets yet: it joins undriven (control.modes none, one undo step with the addition).
+            # A new robot would be driven by the policy at once, and a decode_action written for the robots already
+            # driven does not return its targets: it joins undriven (control.modes none, one undo step with the
+            # addition). The first robot of a project is the one its policy is for: it stays driven.
             key = self.items.get(added['path'], {}).get('native_key')
-            if key and self.robot_modes().get(key) == 'joint_position' and (self.snapshot.get('control') or {}).get('components'):
+            others = [other for other, mode in self.robot_modes().items() if other != key and mode != 'none']
+            if key and others and self.robot_modes().get(key) == 'joint_position' and (self.snapshot.get('control') or {}).get('components'):
                 self._apply({'revision': self.snapshot['revision'], 'control_modes': {key: 'none'}}, record=False)
                 note = '；新机器人默认“不控制”（策略不驱动它）：要训练它，在“控制”里改为“位置”，并在 policy.py 的 decode_action 中返回它的目标'
             if rest:
@@ -6539,11 +7355,14 @@ class Editor:
     def _aim_rays(self, entity, casts):
         """Ray targets that keep covering the ground once ``entity`` is added.
 
-        Ray sensors hit global entities with geometry (grounds, terrains): a new one aims at all of
-        them, and a sensor already aiming at all of them also aims at a new ground."""
+        Ray sensors hit the ground: global entities with geometry (grounds, terrains) and scanned maps (one per
+        environment). A new sensor aims at all of them, and a sensor already aiming at all of them also aims at a
+        new one."""
         def ground(snapshot):
-            return {entry['path'] for entry in snapshot['catalog']['entities'] if entry.get('scope') == 'global'
-                    and entry.get('category') not in ('sensor', 'light', 'abstract', 'group')}
+            maps = {item['path'] for item in snapshot['entities']
+                    if _scanned_map_usd((item.get('parameters') or {}).get('usd_path'))}
+            return maps | {entry['path'] for entry in snapshot['catalog']['entities'] if entry.get('scope') == 'global'
+                           and entry.get('category') not in ('sensor', 'light', 'abstract', 'group')}
         before = ground(self.snapshot)
         if casts:
             entity['meshes'] = sorted(before)
@@ -6675,6 +7494,10 @@ class Editor:
             self.asset_choice = self.asset_variant = None
         self._describe_asset()
 
+    def _map_choice(self):
+        """Whether the shelf's choice is a scanned map: the whole world at the origin, aligned on import."""
+        return _is_map((self.gallery_entries.get(self.asset_choice) or {}).get('library'))
+
     def _shelf_item(self, choice=None):
         choice = self.asset_choice if choice is None else choice
         return next((item for item in self.shelf_items if item['id'] == choice), None)
@@ -6698,8 +7521,8 @@ class Editor:
         item = self._shelf_item()
         if item is None:
             raise ValueError('请先在资产架中选择资产')
-        if self._mounting() is not None or item['category'] == 'environment':
-            return self._add_choice()  # a mounted sensor or an environment has no place to click
+        if self._mounting() is not None or item['category'] == 'environment' or self._map_choice():
+            return self._add_choice()  # a mounted sensor, an environment or a scanned map has no place to click
         self.arm_placement(self.entity_name or item['label'], lambda position: self._add_asset(position))
         self._shelf_changed()
 
@@ -6752,7 +7575,7 @@ class Editor:
             options['body'] = {'options': list(self.asset_mount_body.options), 'value': self.asset_mount_body.value}
         if self.asset_size.visible:
             options['size'] = [float(v) for v in self.asset_size.value]
-        environment = (self.asset_choice or '').startswith('environment:')
+        environment = (self.asset_choice or '').startswith('environment:') or self._map_choice()
         state = {'items': self.shelf_items_revision, 'revision': self.shelf_revision, 'choice': self.asset_choice,
                  'variant': self._simready_choice(), 'name': self.entity_name, 'detail': self.shelf_detail,
                  'focus': self.shelf_focus, 'options': options, 'mounted': mount is not None or environment,
@@ -6960,7 +7783,8 @@ class Editor:
                 shelf_get=self.shelf_get, shelf_post=self.shelf_post, shelf_picture=self.shelf_picture,
                 outliner_get=self.outliner_get, outliner_post=self.outliner_post, ui_get=self.ui_get, ui_post=self.ui_post,
                 ui_camera=self.ui_camera, import_file=self.import_file, import_finish=self.import_finish, import_needs=self.import_needs,
-                jobs_get=self.jobs_get, jobs_post=self.jobs_post, job_video=self.job_video,
+                jobs_get=self.jobs_get, jobs_post=self.jobs_post, job_video=self.job_video, job_download=self.job_download,
+                project_thumbnail=lambda name: project_thumbnail(ROOT / 'projects' / name) if re.fullmatch(r'[\w.-]+', name) else None,
                 origin_port=self.server.get_port()))
         except OSError as error:
             self.report(f'⚠️ SimReady 资产库未启动：{error}', error=True)
@@ -8239,6 +9063,49 @@ class Editor:
             self.arm_placement(f'{path} 的下一个路径点', add)  # keep adding until Esc
         self.arm_placement(f'{path} 的路径点', add)
 
+    def _draw_reset(self):
+        """Where the selected entity is put each episode, in the view: the outline of its area and, at it, a fan of
+        the headings it may get (a full circle when any)."""
+        for handle in self.reset_marker:
+            with contextlib.suppress(Exception):
+                handle.remove()
+        self.reset_marker = []
+        if not self.selected or self.selected[0] != 'entity' or self.selected[1] not in self.items:
+            return
+        path = self.selected[1]
+        item = self.items[path]
+        reset = self.pending['resets'][path] if path in self.pending['resets'] else item.get('reset')
+        region = _resolve(path, reset['region']) if isinstance(reset, dict) and reset.get('region') else None
+        if region not in self.info or region not in self.items:
+            return
+        scene, color = self.server.scene, (240, 140, 0)
+        shape, size = self.abstract_geometry(region)
+        world = self.info[region]['node'].world()
+        half = np.asarray((list(size) + [0, 0, 0])[:3], float) / 2
+        corners = [world[:3, :3] @ (half * np.array(sign)) + world[:3, 3] for sign in ((-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0))]
+        lift = np.array([0, 0, .004])
+        self.reset_marker.append(scene.add_line_segments(
+            '/reset_view/area', np.array([[corners[i] + lift, corners[(i + 1) % 4] + lift] for i in range(4)], float), color,
+            thickness=3., thickness_units='screen'))
+        # The headings it may get: its own heading now (0°) turned about the vertical by the range, counter-clockwise
+        # seen from above (sample_poses: area rotation × yaw × its own orientation).
+        low, high = (list(reset.get('yaw_range') or (0.0, 0.0)) + [0.0, 0.0])[:2]
+        own = self.info[path]['node'].world()
+        origin = np.asarray(_xyz(own), float)
+        start = float(np.arctan2(own[1, 0], own[0, 0]))  # its heading now: where its +X points, seen from above
+        sweep = min(max(high - low, 0.0), 2 * np.pi)
+        angles = start + (np.linspace(low, low + sweep, max(2, int(sweep / .1) + 2)) if sweep > 1e-6 else np.array([low]))
+        rim = [origin + .45 * np.array([np.cos(a), np.sin(a), 0.0]) for a in angles]
+        segments = [[origin, rim[0]], [origin, rim[-1]]] + [[rim[i], rim[i + 1]] for i in range(len(rim) - 1)]
+        self.reset_marker.append(scene.add_line_segments('/reset_view/heading', np.array(segments, float), color,
+                                                         thickness=2., thickness_units='screen'))
+        ahead = np.array([np.cos(start), np.sin(start), 0.0])
+        side = np.array([-ahead[1], ahead[0], 0.0])
+        tip = origin + .6 * ahead  # 0°: its heading now, an arrow
+        self.reset_marker.append(scene.add_line_segments(
+            '/reset_view/zero', np.array([[origin, tip], [tip, tip - .08 * ahead + .05 * side], [tip, tip - .08 * ahead - .05 * side]]),
+            (60, 60, 60), thickness=3., thickness_units='screen'))
+
     def _draw_sensor(self):
         """What the selected sensor measures, in the view: a contact sensor's bodies (an arrow for the force
         it reads on each), a height scanner's rays down to the surface, a frame transformer's target."""
@@ -8373,7 +9240,7 @@ class Editor:
         candidates = [entry['path'] for entry in self.snapshot['entities']
                       if entry['category'] not in ('abstract', 'sensor', 'light') and entry['path'] != path]
         with self._section(title):
-            gui.add_markdown('射线命中的实体（地面、地形）。Isaac Lab 3 要求恰好列出全部有形状的全局实体。'
+            gui.add_markdown('射线命中的实体（地面、地形、扫描地图），其他形状（机器人自身等）会被穿过。'
                              + ('' if current else '  \n**当前没有目标，保存前需选择。**'))
             boxes = {other: gui.add_checkbox(self.items[other]['label'], other in resolved, hint=other)
                      for other in candidates}

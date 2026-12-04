@@ -20,7 +20,12 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .full { flex: none; font-size: 11.5px; color: var(--accent); text-decoration: none; white-space: nowrap; }
 .full:hover { text-decoration: underline; }
 #summary { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#results { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
+#results { flex: 1; min-height: 0; overflow: auto; padding: 8px; scrollbar-gutter: stable; }
+/* thin scrollbars, as in the editor (app.css) */
+* { scrollbar-width: thin; scrollbar-color: #c9ced6 transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #c9ced6; border-radius: 4px; border: 2px solid transparent; background-clip: padding-box; }
 #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 7px; }
 .card { position: relative; background: #fff; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; cursor: pointer;
         user-select: none; transition: box-shadow .12s, border-color .12s; }
@@ -76,9 +81,9 @@ footer { flex: none; display: grid; gap: 7px; padding: 8px; background: #fff; bo
 .menu-item.sel { color: var(--accent); font-weight: 600; }
 .xyz { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
 .actions { display: flex; gap: 6px; align-items: center; }
-button.place { flex: 1; padding: 6px 10px; border: 0; border-radius: 7px; background: #1f883d; color: #fff; font-size: 13px;
+button.place { flex: 1; height: 32px; padding: 0 14px; border: 0; border-radius: 7px; background: var(--accent); color: #fff; font-size: 13px;
                font-weight: 600; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-button.place:hover { background: #1a7f37; }
+button.place:hover { background: #2760c4; }
 button.place.armed { background: #fff; color: #9a5b00; box-shadow: inset 0 0 0 1px #f0d29b; }
 button.place:disabled { background: #9db8a5; cursor: default; }
 .hint { font-size: 11px; color: var(--muted); }
@@ -161,6 +166,9 @@ function refresh(keepScroll) {
   const words = $('search').value.toLowerCase().split(/\s+/).filter(Boolean), category = $('category').value;
   const matching = state.items.filter(item => words.every(word => item.search.includes(word)));
   let shown = matching.filter(item => inCategory(item, category));
+  // A name typed that this category does not have: show where it is, rather than an empty shelf and a link.
+  const elsewhere = !shown.length && words.length && category && matching.length;
+  if (elsewhere) shown = matching;
   if (words.length) {  // names starting with the first word first, otherwise the shelf order
     const starts = item => item.label.toLowerCase().replace(/ /g, '_').startsWith(words[0]) ? 0 : 1;
     shown = shown.map((item, index) => [starts(item), index, item]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(entry => entry[2]);
@@ -175,7 +183,7 @@ function refresh(keepScroll) {
   $('empty').innerHTML = !shown.length && words.length && category && matching.length
     ? `本类没有匹配的资产；<a href="#" id="everywhere">在全部中查看 ${matching.length} 项</a>` : '没有匹配的资产';
   if ($('everywhere')) $('everywhere').onclick = event => { event.preventDefault(); $('category').value = ''; refresh(); };
-  $('summary').textContent = `${shown.length} 项` + (state.loading ? ' · SimReady 目录读取中…' : '')
+  $('summary').textContent = (elsewhere ? '本类没有，来自其他分类：' : '') + `${shown.length} 项` + (state.loading ? ' · SimReady 目录读取中…' : '')
     + (shown.length ? ' · 拖进视图即可放置' : '');
   save();
 }

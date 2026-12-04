@@ -1,39 +1,59 @@
 """Reward terms a task pays for, by category, as the editor's reward card offers them (like the asset shelf).
 
 Every term is one ``kind`` (a class of shared/tasks.py, ``class``) with its arguments (scene things it measures) and a
-weight: points per second taken per unit of what it measures. A task's conditions bring their own terms by default (靠近某点 -> 距离 from its subject to its
+signed weight: points per second per unit of what it measures, added (positive) or taken away (negative); the
+catalog's ``weight`` is only where a new term starts. Kinds with a ``half`` (its default) can also be measured as
+closeness: ``half`` on a term makes it ``weight * Closeness(term, half)``, ``weight`` a second at zero, halving every
+``half`` further.
+
+A task's conditions bring their own terms by default (靠近某点 -> 距离 from its subject to its
 point), but those are ordinary entries of this catalog, kept, weighted or removed like any other.
 
 Argument kinds say what can fill them (the editor lists the scene's candidates):
 
 - ``thing``: something with a position -- ``entity:<name>`` or a coordinate-measuring frame ``frame:<name>``;
 - ``target``: a point to measure to -- anything with a position by name (``destination``, ``robot``) or ``frame:<name>``;
-- ``region``: an abstract rectangle or box; ``direction``: ``up`` (vertical) or an abstract direction;
+- ``region``: an abstract rectangle or box; ``direction``: ``up`` (vertical) or an abstract direction; ``heading``: an
+  abstract direction (a horizontal one to face);
 - ``oriented``: an entity with an orientation; ``moving``: an entity with a linear velocity;
-- ``robot``: a robot entity; ``joint``: ``joint:<robot>:<joint name>``; ``number``: a value (with ``unit``).
+- ``robot``: a robot entity; ``joint``: ``joint:<robot>:<joint name>``; ``number``: a value (with ``unit``; a new
+  term starts at the kind's ``defaults``, else 0);
+- ``spinning``: an entity with an angular velocity; ``contact``: a contact sensor (its ``contact_force``, one row per
+  body its mount matches, e.g. every foot).
 """
 CATEGORIES = ('空间', '机器人', '物体')
 KINDS = {
-    'distance': {'class': 'Distance', 'label': '距离', 'category': '空间', 'weight': 4.0, 'unit': 'm',
+    'distance': {'half': 0.1, 'class': 'Distance', 'label': '距离', 'category': '空间', 'weight': -4.0, 'unit': 'm',
                  'args': (('from', '谁', 'thing'), ('to', '到', 'target'))},
-    'outside': {'class': 'Outside', 'label': '区域外距离', 'category': '空间', 'weight': 20.0, 'unit': 'm',
+    'outside': {'half': 0.1, 'class': 'Outside', 'label': '区域外距离', 'category': '空间', 'weight': -20.0, 'unit': 'm',
                 'args': (('from', '谁', 'thing'), ('region', '区域', 'region'))},
-    'centre': {'class': 'OffCentre', 'label': '离区域中心', 'category': '空间', 'weight': 5.0, 'unit': 'm',
+    'centre': {'half': 0.1, 'class': 'OffCentre', 'label': '离区域中心', 'category': '空间', 'weight': -5.0, 'unit': 'm',
                'args': (('from', '谁', 'thing'), ('region', '区域', 'region'))},
-    'angle': {'class': 'Angle', 'label': '朝向夹角', 'category': '空间', 'weight': 10.0, 'unit': 'rad',
+    'angle': {'half': 0.2, 'class': 'Angle', 'label': '朝向夹角', 'category': '空间', 'weight': -10.0, 'unit': 'rad',
               'args': (('of', '谁', 'oriented'), ('axis', '方向', 'direction'))},
-    'joint_error': {'class': 'JointError', 'label': '关节角度误差', 'category': '机器人', 'weight': 10.0, 'unit': 'rad',
+    'heading': {'half': 0.3, 'class': 'Heading', 'label': '水平朝向差', 'category': '空间', 'weight': -5.0, 'unit': 'rad',
+                'args': (('of', '谁', 'oriented'), ('axis', '方向', 'heading'))},
+        'joint_error': {'half': 0.2, 'class': 'JointError', 'label': '关节角度误差', 'category': '机器人', 'weight': -10.0, 'unit': 'rad',
                     'args': (('joint', '关节', 'joint'), ('angle', '目标', 'number'))},
-    'action': {'class': 'ActionChange', 'label': '动作变化', 'category': '机器人', 'weight': 0.01, 'unit': '', 'args': ()},
-    'joint_speed': {'class': 'JointSpeed', 'label': '关节速度', 'category': '机器人', 'weight': 0.001, 'unit': 'rad/s',
+    'action': {'class': 'ActionChange', 'label': '动作变化', 'category': '机器人', 'weight': -0.01, 'unit': '', 'args': ()},
+    'joint_speed': {'class': 'JointSpeed', 'label': '关节速度', 'category': '机器人', 'weight': -0.001, 'unit': 'rad/s',
                     'args': (('robot', '机器人', 'robot'),)},
-    'posture': {'class': 'Posture', 'label': '偏离初始姿态', 'category': '机器人', 'weight': 0.1, 'unit': 'rad',
+    'posture': {'class': 'Posture', 'label': '偏离初始姿态', 'category': '机器人', 'weight': -0.1, 'unit': 'rad',
                 'args': (('robot', '机器人', 'robot'),)},
-    'effort': {'class': 'Effort', 'label': '关节力矩', 'category': '机器人', 'weight': 0.0001, 'unit': 'N·m',
+    'effort': {'class': 'Effort', 'label': '关节力矩', 'category': '机器人', 'weight': -0.0001, 'unit': 'N·m',
                'args': (('robot', '机器人', 'robot'),)},
-    'speed': {'class': 'Speed', 'label': '移动速度', 'category': '物体', 'weight': 0.05, 'unit': 'm/s',
+    'bounce': {'class': 'Bounce', 'label': '上下颠簸', 'category': '机器人', 'weight': -2.0, 'unit': 'm/s',
+               'args': (('of', '谁', 'moving'),)},
+    'wobble': {'class': 'Wobble', 'label': '机身晃动', 'category': '机器人', 'weight': -0.5, 'unit': 'rad/s',
+               'args': (('of', '谁', 'spinning'),)},
+    'height': {'half': 0.05, 'class': 'BodyHeight', 'label': '机身高度差', 'category': '机器人', 'weight': -10.0, 'unit': 'm',
+               'args': (('of', '谁', 'thing'), ('height', '高度', 'number'))},
+    'air_time': {'class': 'AirTime', 'label': '迈步', 'category': '机器人', 'weight': 1.0, 'unit': 's',
+                 'args': (('feet', '足端接触', 'contact'), ('robot', '机器人', 'moving'), ('threshold', '离地', 'number')),
+                 'defaults': {'threshold': 0.5}},
+    'speed': {'class': 'Speed', 'label': '移动速度', 'category': '物体', 'weight': -0.05, 'unit': 'm/s',
               'args': (('of', '谁', 'moving'),)},
-    'approach': {'class': 'Approach', 'label': '朝目标速度', 'category': '机器人', 'weight': 5.0, 'unit': 'm/s',
+    'approach': {'class': 'Towards', 'label': '朝目标速度', 'category': '机器人', 'weight': 5.0, 'unit': 'm/s',
                  'args': (('of', '谁', 'moving'), ('to', '到', 'target'))},
 }
 
@@ -49,7 +69,14 @@ def check(term):
             raise ValueError(f'奖励项「{spec["label"]}」要先选{label}')
         if what == 'number':
             args[name] = float(args[name])
-    return {'kind': kind, 'args': args, 'weight': max(0.0, float(term.get('weight', spec['weight'])))}
+    checked = {'kind': kind, 'args': args, 'weight': float(term.get('weight', spec['weight']))}
+    if term.get('half') is not None:
+        if 'half' not in spec:
+            raise ValueError(f'奖励项「{spec["label"]}」只能按量计')
+        if float(term['half']) <= 0:
+            raise ValueError('减半距离须大于 0')
+        checked['half'] = float(term['half'])
+    return checked
 
 
 def label(term, names=None):
@@ -65,9 +92,9 @@ def _readable(value):
     if value == 'up':
         return '竖直向上'
     kind, _, rest = str(value).partition(':')
-    if kind == 'joint':
-        native, _, joint = rest.partition(':')
-        return f'{native} · {joint}'
+    if kind in ('joint', 'point'):
+        native, _, part = rest.partition(':')
+        return f'{native} · {part}'
     return rest if kind in ('entity', 'frame') else str(value)
 
 

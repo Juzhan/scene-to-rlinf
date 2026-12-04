@@ -43,7 +43,7 @@ def test_a_task_is_one_compose_statement_the_card_reads_back(tmp_path):
     result, text = write(tmp_path, [{**REACH, 'parameters': {'within': 0.3}}], {'hold': 1.0}, [{'category': 'robot'}])
     assert result['written'] and result['state'] == 'missing'
     assert "Near('robot', 'destination', within=0.3)," in text and 'hold=1,' in text
-    assert "failures=[Tipped('robot')]," in text and 'penalty=5,' in text and 'rewards=' not in text  # its own terms
+    assert "failures=[Tipped('robot')]," in text and 'on_failure=-5,' in text and 'terms=' not in text  # its own terms
     assert 'from shared.tasks import Near, Tipped, compose' in text
     compile(text, 'task.py', 'exec')
     read = presets.describe(tmp_path / 'task.py')
@@ -105,13 +105,13 @@ def test_conditions_combine_and_each_reads_only_its_subject(tmp_path):
     # 全程: the conditions must hold all along -- no longer holding fails (a penalty even without a failing subject).
     _, kept = write(tmp_path, [{'name': 'inside_region', 'slots': {'subject': 'entity:ball', 'region': 'zone'}}],
                     {'mode': 'keep'})
-    assert "mode='keep'," in kept and 'penalty=5,' in kept
+    assert "mode='keep'," in kept and 'on_failure=-5,' in kept
     assert presets.describe(tmp_path / 'task.py')['parameters']['mode'] == 'keep'
 
 
 def test_the_reward_is_catalog_terms_the_conditions_bring_by_default(tmp_path):
     """The conditions bring ordinary catalog terms (each removable like any other); once the card has its own list it
-    is written as ``rewards=[weight * Term(...)]`` and read back; failing costs a penalty once."""
+    is written as ``terms=[weight * Term(...)]`` and read back; failing pays a signed amount once."""
     conditions = [{'name': 'inside_region', 'slots': {'subject': 'entity:ball', 'region': 'zone'}},
                   {'name': 'joint_angle', 'slots': {'subject': 'joint:arm:joint3'}, 'parameters': {'angle': 0.5}}]
     contexts = [{'category': 'object'}, {'category': 'robot'}]
@@ -119,19 +119,91 @@ def test_the_reward_is_catalog_terms_the_conditions_bring_by_default(tmp_path):
     assert [(term['kind'], term['label']) for term in card['terms']] == [
         ('outside', '区域外距离 ball · zone'), ('centre', '离区域中心 ball · zone'),
         ('joint_error', '关节角度误差 arm · joint3 0.5')]
-    assert card['failure']['reasons'] == ['ball 掉落', 'arm 倾倒', '条件不成立'] and card['failure']['value'] == 5
+    assert card['failure']['reasons'] == ['ball 掉落', 'arm 倾倒', '条件不成立'] and card['failure']['value'] == -5
+    assert [term['weight'] for term in card['terms']] == [-20, -5, -10]
     terms = [{'kind': 'distance', 'args': {'from': 'entity:ball', 'to': 'zone'}, 'weight': 8},
              {'kind': 'action', 'args': {}, 'weight': 0.02}, {'kind': 'speed', 'args': {'of': 'entity:ball'}}]
     _, text = write(tmp_path, conditions, {'mode': 'keep'}, contexts,
                     reward={'terms': terms, 'failure': 2, 'role': 'arm_policy'})
-    assert "rewards=[8 * Distance('ball', 'zone'), 0.02 * ActionChange('arm_policy'), 0.05 * Speed('ball')]," in text
-    assert 'penalty=2,' in text
+    assert "terms=[8 * Distance('ball', 'zone'), 0.02 * ActionChange('arm_policy'), -0.05 * Speed('ball')]," in text
+    assert 'on_failure=2,' in text
     read = presets.describe(tmp_path / 'task.py')['reward']
     assert [term['kind'] for term in read['terms']] == ['distance', 'action', 'speed'] and read['failure'] == 2
     with pytest.raises(ValueError, match='奖励项'):
         write(tmp_path, conditions, reward={'terms': [{'kind': 'nope'}]})
     with pytest.raises(ValueError, match='要先选'):
         write(tmp_path, conditions, reward={'terms': [{'kind': 'distance', 'args': {'from': 'entity:ball'}}]})
+
+
+def test_every_reward_row_is_signed_and_the_older_cost_spelling_still_reads(tmp_path):
+    """A term's weight adds with its own sign, as an amount or as closeness (``Closeness``: the weight at zero, halving
+    every ``half``); a file in the older spelling (``rewards=`` costs, ``penalty``, ``bonus``, ``speed``, ``Approach``)
+    reads as the same signed values, and compose counts both spellings alike."""
+    import torch
+
+    from shared.tasks import Closeness, Term
+    conditions = [{'name': 'inside_region', 'slots': {'subject': 'entity:ball', 'region': 'zone'}}]
+    terms = [{'kind': 'distance', 'args': {'from': 'entity:ball', 'to': 'zone'}, 'weight': 8, 'half': 0.1}]
+    _, text = write(tmp_path, conditions, {'speed': 0}, reward={'terms': terms, 'success': -3})
+    assert "terms=[8 * Closeness(Distance('ball', 'zone'), half=0.1)]," in text and 'alive=0,' in text
+    assert 'on_success=-3,' in text
+    read = presets.describe(tmp_path / 'task.py')
+    assert read['reward']['terms'][0]['half'] == 0.1 and read['parameters']['speed'] == 0
+    with pytest.raises(ValueError, match='只能按量计'):
+        write(tmp_path, conditions, reward={'terms': [{'kind': 'action', 'args': {}, 'half': 0.1}]})
+
+    class Measured(Term):
+        def __call__(self, obs):
+            return torch.tensor([0.0, 0.1, 0.2])
+    assert torch.allclose((8 * Closeness(Measured(), 0.1))(None), torch.tensor([8.0, 4.0, 2.0]))
+
+    old = tmp_path / 'old'
+    old.mkdir()
+    (old / 'task.py').write_text(
+        "from shared.tasks import Approach, Dropped, Inside, OffCentre, compose\n"
+        "Task = compose(Inside('ball', 'zone'), mode='keep', hold=1,\n"
+        "    rewards=[5 * OffCentre('ball', 'zone'), 2 * Approach('ball', 'zone')],\n"
+        "    failures=[Dropped('ball')], penalty=3, speed=4)\n")
+    found = presets.describe(old / 'task.py')
+    assert [(term['kind'], term['weight']) for term in found['reward']['terms']] == [('centre', -5), ('approach', 2)]
+    assert found['reward']['failure'] == -3 and found['parameters']['speed'] == 4
+
+
+def test_an_arm_task_is_about_its_tcp_and_a_fixed_arm_does_not_tip(tmp_path):
+    """A frame the robot carries is written ``'arm.tcp'`` and read back as ``point:arm:tcp``; compose reads it as
+    obs.arm.tcp; a robot fixed to its base brings no Tipped failure."""
+    import torch
+    from types import SimpleNamespace
+
+    from shared.tasks import Near, compose
+    conditions = [{'name': 'reach_point', 'slots': {'subject': 'point:arm:tcp', 'target': 'goal'}}]
+    _, text = write(tmp_path, conditions, contexts=[{'category': 'robot', 'fixed': True}])
+    assert "Near('arm.tcp', 'goal'" in text and 'Tipped' not in text, text
+    assert presets.describe(tmp_path / 'task.py')['conditions'][0]['slots']['subject'] == 'point:arm:tcp'
+    _, walking = write(tmp_path, [{'name': 'reach_point', 'slots': {'subject': 'entity:arm', 'target': 'goal'}}],
+                       contexts=[{'category': 'robot'}])
+    assert "Tipped('arm')" in walking
+
+    obs = SimpleNamespace(arm=SimpleNamespace(tcp=SimpleNamespace(position=torch.tensor([[0., 0., .5]]))),
+                          goal=torch.tensor([[0., .3, .5]]))
+    assert torch.allclose(Near('arm.tcp', 'goal', within=.25).measure(obs), torch.tensor([.3]))
+
+
+def test_facing_compares_where_a_robot_faces_with_a_direction_in_the_ground_plane():
+    from math import cos, pi, sin
+    from types import SimpleNamespace
+    import torch
+    from shared.tasks import Facing, Heading
+
+    def turned(yaw, pitch=0.):  # wxyz of a yaw then a pitch about the body's y
+        qz = torch.tensor([cos(yaw / 2), 0., 0., sin(yaw / 2)])
+        qy = torch.tensor([cos(pitch / 2), 0., sin(pitch / 2), 0.])
+        w1, v1, w2, v2 = qz[0], qz[1:], qy[0], qy[1:]
+        return torch.cat([(w1 * w2 - v1 @ v2)[None], w1 * v2 + w2 * v1 + torch.linalg.cross(v1, v2)])
+    robot = SimpleNamespace(orientation=torch.stack([turned(0.), turned(pi / 2, pitch=.4), turned(pi)]))
+    obs = SimpleNamespace(dog=robot, heading=SimpleNamespace(direction=torch.tensor([[0., 1., 0.]] * 3)))
+    torch.testing.assert_close(Heading('dog', 'heading')(obs), torch.tensor([pi / 2, 0., pi / 2]), atol=1e-5, rtol=0)
+    assert Facing('dog', 'heading', within=.3).holds(obs).tolist() == [False, True, False]  # nose down, still facing
 
 
 def test_a_declared_default_fills_a_slot_and_a_bad_parameter_fails_before_writing(tmp_path):
@@ -141,6 +213,34 @@ def test_a_declared_default_fills_a_slot_and_a_bad_parameter_fails_before_writin
         write(tmp_path, [{**REACH, 'parameters': {'within': 99}}])
     with pytest.raises(ValueError, match='没有'):
         write(tmp_path, [{'name': 'nope', 'slots': {'subject': 'entity:robot'}}])
+
+
+def test_gait_terms_pay_long_steps_and_cost_hopping_and_rolling():
+    """迈步 pays each landing foot its air time less the threshold (while moving); 颠簸 / 晃动 read the body."""
+    import math
+    import torch
+    from types import SimpleNamespace as N
+    from shared.tasks import AirTime, Bounce, BodyHeight, Wobble, compose, Near
+    up = torch.tensor([[math.cos(.25), 0., 0., math.sin(.25)]])  # turned 0.5 rad about z: roll/pitch stay body x/y
+    obs = N(dog=N(position=torch.tensor([[0., 0., .5]]), orientation=up, linear_velocity=torch.tensor([[1., 0., -.3]]),
+                  angular_velocity=torch.tensor([[.3, .4, 2.]])),
+            goal=N(position=torch.zeros(1, 3)), feet=N(contact_force=torch.zeros(1, 2, 3)),
+            simulation=N(step_dt=torch.full((1, 1), .1)))
+    assert torch.allclose(Bounce('dog')(obs), torch.tensor([.3]))
+    assert torch.allclose(Wobble('dog')(obs), torch.tensor([.5]), atol=1e-6)
+    assert torch.allclose(BodyHeight('dog', .55)(obs), torch.tensor([.05]))
+    task = compose(Near('dog', 'goal', within=.01), terms=[1 * AirTime('feet', 'dog', .25)])()
+    paid = []
+    for touching in ([0, 0], [0, 0], [1, 0], [1, 1]):  # foot 0 lands after .3 s in the air, foot 1 after .4 s
+        obs.feet.contact_force = torch.tensor([[[0., 0., 50. * t] for t in touching]])
+        paid.append(task.evaluate(obs)['metrics']['reward/air_time'].item())
+    assert [round(p, 4) for p in paid] == [0., 0., round(.1 * .05, 4), round(.1 * (.05 + .15), 4)]
+    task.memory.reset()
+    obs.dog.linear_velocity = torch.zeros(1, 3)  # standing still: no push to step
+    obs.feet.contact_force = torch.zeros(1, 2, 3)
+    task.evaluate(obs)
+    obs.feet.contact_force = torch.full((1, 2, 3), 50.)
+    assert task.evaluate(obs)['metrics']['reward/air_time'].item() == 0
 
 
 def test_an_old_generated_task_is_read_from_its_marker_and_rewritten_as_compose(tmp_path):
@@ -299,8 +399,40 @@ def test_the_standard_network_encodes_camera_images_and_numbers():
     frames = dict(values, **{'camera.rgb': torch.randint(0, 255, (2, 3, 48, 64, 3), dtype=torch.uint8)})
     assert ObsNet(Obs, [32], 12)(Obs(frames)).shape == (2, 12)  # history: frames stacked as channels
     text = presets.render('policy', 'mlp', {}, {'scale': 0.25}, dict(GO2, obs_type='PolicyObs'))
-    assert 'ObsNet(PolicyObs, config.hidden_dims, actions)' in text
+    assert 'ObsNet(PolicyObs, config.hidden_dims, actions, body=BODY)' in text and "BODY = 'robot'" in text  # one robot
     assert 'self.value_head = ObsNet(PolicyObs' in text and 'def value(self' in text  # PPO's critic sees images too
+
+
+def test_the_standard_network_can_read_the_scene_as_its_robot_sees_it():
+    from math import sqrt
+    import torch
+    from torch import Tensor
+    from shared.assembly.objects import ObjectView
+    from shared.policy import ObsNet
+
+    class Robot(ObjectView):
+        position: Tensor
+        orientation: Tensor
+        linear_velocity: Tensor
+
+    class Goal(ObjectView):
+        position: Tensor
+
+    class Obs(ObjectView):
+        robot: Robot
+        goal: Goal
+
+    with pytest.raises(ValueError, match='robot.position'):
+        ObsNet(Goal, [8], 2, body='robot')
+    turned = torch.tensor([[sqrt(.5), 0., 0., sqrt(.5)]])  # facing +y
+    values = {'robot.position': torch.tensor([[5., 5., .5]]), 'robot.orientation': turned,
+              'robot.linear_velocity': torch.tensor([[0., 2., 0.]]), 'goal.position': torch.tensor([[5., 8., .5]])}
+    net = ObsNet(Obs, [8], 2, body='robot')
+    seen = {}
+    net.head.register_forward_hook(lambda module, inputs, output: seen.setdefault('features', inputs[0]))
+    net(Obs(values))
+    # gravity in its frame, its velocity ahead (+x), the goal 3 m ahead; its own place in the scene is not read
+    torch.testing.assert_close(seen['features'], torch.tensor([[0., 0., -1., 2., 0., 0., 3., 0., 0.]]), atol=1e-5, rtol=0)
 
 
 def test_links_join_conditions_with_and_or_and_then(tmp_path):
@@ -360,3 +492,10 @@ def test_the_blocks_evaluate_a_task():
     assert touch['success'].tolist() == [True, False]
     keep = compose(Inside('ball', 'zone'), mode='keep')().evaluate(obs)
     assert keep['failure'].tolist() == [False, True]
+    # Each term's points so far this episode (rate x step length), for the training page's reward curves.
+    paid = task.evaluate(obs)['metrics']  # the third step
+    assert torch.allclose(paid['reward/alive'], torch.full((2,), 3 * 10 * .5))
+    assert torch.allclose(paid['reward/distance'], torch.tensor([0., -3 * 2 * 1.5 * .5]))
+    assert torch.allclose(paid['reward/failure'], torch.tensor([0., -3.]))
+    task.memory.reset([1])
+    assert task.evaluate(obs)['metrics']['reward/alive'].tolist() == [20., 5.]

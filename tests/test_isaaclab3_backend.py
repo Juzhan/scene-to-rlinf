@@ -144,16 +144,24 @@ def _with_scanner(tmp_path, **scanner):
     return path
 
 
-def test_height_scanner_targets_the_global_world_only(tmp_path):
-    # Newton casts by world, not by mesh: only "every global shape" is a faithful meshes list.
+def test_height_scanner_targets_global_or_per_environment_meshes(tmp_path):
+    """Exactly the global shapes: Newton's own global-world query. A per-environment target (a scanned map is one per
+    environment): the targeted caster, which passes through the shapes that are not targets."""
+    from shared.backends.isaaclab3.ray_caster import target_patterns
     from shared.backends.isaaclab3.scene import ray_targets
     mount = {'entity': 'world/robot', 'body': 'base'}
     settings, world, _, _ = prepare(_with_scanner(tmp_path, mount=mount, meshes=['world/ground']), 'isaaclab3')
     validate(world, settings)
-    node = world.index()['world/height_scanner'][0]
-    assert ray_targets(world, 'world/height_scanner', node) == ['/World/ground']
-    for scanner, error, match in (({'mount': mount, 'meshes': ['world/steps/first']}, NotImplementedError, 'global'),
-                                  ({'mount': mount, 'meshes': []}, NotImplementedError, 'global'),
+    assert ray_targets(world, 'world/height_scanner', world.index()['world/height_scanner'][0]) == (['/World/ground'], True)
+    settings, world, _, _ = prepare(_with_scanner(tmp_path, mount=mount, meshes=['world/ground', 'world/steps/first']),
+                                    'isaaclab3')
+    validate(world, settings)
+    paths, global_only = ray_targets(world, 'world/height_scanner', world.index()['world/height_scanner'][0])
+    assert not global_only and '/World/ground' in paths and any('{ENV_REGEX_NS}' in path for path in paths), paths
+    patterns = target_patterns(['{ENV_REGEX_NS}/map'])
+    assert patterns[0].match('/World/envs/env_12/map/collision_3') and not patterns[0].match('/World/envs/env_1/mapper')
+    for scanner, error, match in (({'mount': mount, 'meshes': []}, ValueError, 'meshes'),
+                                  ({'mount': mount, 'meshes': ['world/height_scanner']}, ValueError, 'no collision'),
                                   ({'meshes': ['world/ground']}, ValueError, 'mount')):
         with pytest.raises(error, match=match):
             settings, world, _, _ = prepare(_with_scanner(tmp_path, **scanner), 'isaaclab3')
@@ -261,5 +269,20 @@ def test_xform_colliders_move_onto_their_geometry():
     assert not collisions.IsInstanceable() and not holder.HasAPI(UsdPhysics.CollisionAPI)
     assert mesh.HasAPI(UsdPhysics.CollisionAPI)
     assert UsdPhysics.MeshCollisionAPI(mesh).GetApproximationAttr().Get() == 'convexHull'
+
+def test_the_preview_draws_through_the_camera_renderer_when_a_map_is_gaussians(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from shared.backends.isaaclab3.gaussians import has_splats
+    asset = tmp_path / 'map'
+    (asset / 'usd').mkdir(parents=True)
+    (asset / 'usd' / 'map.usdc').write_bytes(b'')
+    def scene(format, visible=True):
+        (asset / 'IMPORT.json').write_text(json.dumps({'kind': 'map', 'format': format}))
+        node = SimpleNamespace(parameters={'usd_path': str(asset / 'usd' / 'map.usdc')}, visible=visible)
+        return SimpleNamespace(index=lambda: {'world/map': (node, None)})
+    assert has_splats(scene('gaussian'))
+    assert not has_splats(scene('points')) and not has_splats(scene('gaussian', visible=False))
+
 
 pytestmark = pytest.mark.group_isaaclab3  # runs in the [isaaclab3] dependency group

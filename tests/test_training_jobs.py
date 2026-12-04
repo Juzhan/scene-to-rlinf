@@ -1,4 +1,5 @@
 """The editor's training jobs: phases in order, the run, checkpoint, evaluation and video read from what run.py prints."""
+import json
 import os
 import sys
 
@@ -124,6 +125,115 @@ def test_the_curves_come_in_groups_of_what_the_run_logged(jobs):
     assert [(item['label'], item['points'][-1]) for item in overview['items']] == [('成功率', [4, 1.0])]
     assert [item['label'] for item in training_jobs.curves(job, 'train')['items']] == ['熵']
     assert training_jobs.curves(job, 'nothing')['group'] == 'overview'
+
+
+def test_before_an_episode_ends_the_overview_shows_the_sampled_reward(jobs):
+    """A short run whose episodes have not ended has no return or success yet: 概览 shows the sampled reward."""
+    writer = pytest.importorskip('torch.utils.tensorboard').SummaryWriter(str(jobs / 'tensorboard'))
+    for step in range(3):
+        writer.add_scalar('rollout/rewards', step, step)
+        writer.add_scalar('time/step', 1, step)
+    writer.close()
+    overview = training_jobs.curves({'run': str(jobs)})
+    assert overview['group'] == 'overview' and [item['label'] for item in overview['items']] == ['采样奖励']
+
+
+def test_videos_are_recorded_from_the_view_the_training_was_started_with():
+    job = {'project': 'demo', 'snapshot': 's', 'checkpoint': 'c', 'camera': {'eye': [1, 2, 3], 'target': [0, 0, .5]}}
+    command = training_jobs.command(job, 'record')
+    assert command[command.index('--camera-eye'):] == ['--camera-eye', '1.000', '2.000', '3.000',
+                                                       '--camera-target', '0.000', '0.000', '0.500']
+    assert '--camera-eye' not in training_jobs.command({**job, 'camera': None}, 'record')
+
+
+def _terminal_run(root, epochs=4, step=4):
+    run = root / 'outputs' / 'demo' / 'runs' / 'r1'
+    source = run / 'snapshot' / 'source' / '_experiment_r1'
+    (source / '.cache').mkdir(parents=True)
+    (run / 'snapshot' / 'manifest.json').write_text('{"project": "demo", "package": "_experiment_r1"}')
+    (run / 'snapshot' / 'train.yaml').write_text(f'runner:\n  max_epochs: {epochs}\n')
+    weights = run / 'demo' / 'checkpoints' / f'global_step_{step}' / 'actor' / 'model_state_dict'
+    weights.mkdir(parents=True)
+    return run, source, weights / 'full_weights.pt'
+
+
+def test_a_run_trained_from_the_terminal_is_listed_with_the_jobs(jobs, tmp_path, monkeypatch):
+    monkeypatch.setattr(training_jobs, 'ROOT', tmp_path)
+    run, _, weights = _terminal_run(tmp_path)
+    weights.write_bytes(b'w')
+    training_jobs.adopt('demo')
+    assert training_jobs.jobs('demo') == []  # its files just changed: it may still be training
+    training_jobs.adopt('demo', settle=0)
+    training_jobs.adopt('demo', settle=0)  # once
+    [job] = [training_jobs._load(path.name) for path in training_jobs.JOBS.iterdir()]
+    assert (job['status'], job['origin'], job['run']) == ('done', 'terminal', str(run))
+    assert [item['step'] for item in training_jobs.checkpoints(job)] == [4]
+
+
+def test_a_checkpoint_downloads_as_weights_and_code_that_runs_alone(jobs, tmp_path, monkeypatch):
+    torch = pytest.importorskip('torch')
+    import io
+    import subprocess
+    import zipfile
+    from tools import policy_export
+    monkeypatch.setattr(training_jobs, 'ROOT', tmp_path)
+    run, source, weights = _terminal_run(tmp_path)
+    (source / 'policy.py').write_text(
+        'from torch import nn\nfrom .observation import PolicyObs\n\n'
+        'class Policy(nn.Module):\n    def __init__(self, config, actions):\n        super().__init__()\n'
+        '        self.head = nn.LazyLinear(actions)\n        self.scale = config.scale\n\n'
+        '    def forward(self, obs):\n        return self.head(obs.dog.joint_position) * self.scale\n\n'
+        'def decode_action(action, obs):\n    return {"dog": action + 1}\n')
+    (source / 'observation.py').write_text(
+        'from torch import Tensor\nfrom shared.assembly.objects import ObjectView\n'
+        'class PolicyObs_dog(ObjectView):\n    joint_position: Tensor\n'
+        'class PolicyObs(ObjectView):\n    dog: PolicyObs_dog\n')
+    (source / 'task.py').write_text('raise RuntimeError("not bundled")\n')
+    (source / 'scene.yaml').write_text('policy:\n  layers:\n    policy:\n      model: .policy:Policy\n')
+    (source / 'train.yaml').write_text('actor:\n  model:\n    scale: 2.0\n')
+    (source / '.cache' / 'scene_interface.json').write_text(json.dumps({'interface': {
+        'observations': {'dog.joint_position': {'shape': [3]}}, 'step_dt': 0.02,
+        'control': {'train': 'policy', 'components': [{'name': 'policy', 'dimension': 2}],
+                    'output': {'dog': {'resolved_joint_names': ['a', 'b']}}}}}))
+    head = torch.nn.Linear(3, 2)
+    torch.save({'model.head.weight': head.weight.data, 'model.head.bias': head.bias.data, 'log_std': torch.zeros(2)},
+               weights)
+    training_jobs.adopt('demo', settle=0)
+    [job_id] = [path.name for path in training_jobs.JOBS.iterdir()]
+    name, body = policy_export.bundle(job_id, 4)
+    assert name == 'demo_step4.zip'
+    zipfile.ZipFile(io.BytesIO(body)).extractall(tmp_path / 'out')
+    folder = tmp_path / 'out' / 'demo_step4'
+    assert not (folder / 'demo' / 'task.py').exists()
+    script = ('import torch, run_policy as r\nm = r.load()\nv = {"dog.joint_position": torch.ones(1, 3)}\n'
+              'a, t = r.act(m, v)\nimport json; print(json.dumps([a.tolist(), t["dog"].tolist()]))')
+    out = subprocess.run([sys.executable, '-I', '-c', f'import sys; sys.path.insert(0, {str(folder)!r}); ' + script],
+                         capture_output=True, text=True, cwd=folder, check=True).stdout
+    action, target = json.loads(out)
+    expected = head(torch.ones(1, 3)).detach() * 2  # the trained layer's weights, the recipe's config, then decode
+    assert torch.allclose(torch.tensor(action), expected, atol=1e-5)
+    assert torch.allclose(torch.tensor(target), expected + 1, atol=1e-5)
+
+
+def test_a_run_can_start_from_the_weights_another_saved(jobs, tmp_path, monkeypatch):
+    """接着训练: the project as it is now, its trained layer initialized from that epoch; scene and task may differ."""
+    monkeypatch.setattr(training_jobs, 'ROOT', tmp_path)
+    (tmp_path / 'projects' / 'demo').mkdir(parents=True)
+    (tmp_path / 'projects' / 'demo' / 'train.yaml').write_text('runner: {}\n')
+    run, _, weights = _terminal_run(tmp_path)
+    weights.write_bytes(b'w')
+    training_jobs.adopt('demo', settle=0)
+    [source] = [path.name for path in training_jobs.JOBS.iterdir()]
+    monkeypatch.setattr(training_jobs, '_spawn', lambda job: None)
+    with pytest.raises(ValueError, match='第 3 轮没有存下的权重'):
+        training_jobs.start('demo', init={'job': source, 'step': 3})
+    job = training_jobs.start('demo', init={'job': source, 'step': 4})
+    assert job['init'] == {'job': source, 'step': 4, 'checkpoint': str(weights)}
+    assert training_jobs.command(job, 'train') == ['bash', 'run.sh', 'train', 'demo', '--allow-scene-change',
+                                                   f'+actor.model.initial_checkpoint={weights}']
+    monkeypatch.setattr(training_jobs._servers, 'server', lambda name: {'name': name})
+    with pytest.raises(ValueError, match='同一台机器'):
+        training_jobs.start('demo', server='far', init={'job': source, 'step': 4})
 
 
 pytestmark = pytest.mark.group_core

@@ -14,6 +14,7 @@ import re
 import tempfile
 
 from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap
 
 
 class EditConflict(ValueError):
@@ -629,6 +630,14 @@ class SceneDocument:
             groups[name] = deepcopy(value)
         self._index()
 
+    def create_policy(self, *, model, decode, period=0.02):
+        """The first layer of a scene without a policy (a blank project): ``policy`` drives every robot and reads
+        nothing yet (scene.yaml only; policy.py holds ``model`` and ``decode``)."""
+        if 'policy' in self.data or 'control' in self.data:
+            raise ValueError('场景已经有策略')
+        self.data['policy'] = CommentedMap([('layers', CommentedMap([('policy', CommentedMap(
+            [('model', model), ('period', float(period)), ('inputs', [])]))])), ('decode', decode)])
+
     def add_layer(self, name, *, model, period, inputs):
         """Split a one-layer policy: a new layer ``name`` before it, which it then reads (scene.yaml only; the
         code of the new layer is policy.py's)."""
@@ -780,12 +789,8 @@ class SceneDocument:
         abstract = {node["name"] for node in self.data["entities"] if node.get("kind") == "abstract"}
         if set(names) - abstract:
             raise ValueError(f"Only abstract entities can be shown: {sorted(set(names) - abstract)}")
-        if names:
-            self.data.setdefault("visualization", {})["abstract"] = list(names)
-        else:
-            self.data.get("visualization", {}).pop("abstract", None)
-            if "visualization" in self.data and not self.data["visualization"]:
-                del self.data["visualization"]
+        # Written even when empty: no list at all means the default (targets.visualization), not none.
+        self.data.setdefault("visualization", {})["abstract"] = list(names)
 
     def add_entity(self, name, factory=None, *, parameters=None, pose=None, kind="entity", shape=None, size=None,
                    mount=None, meshes=None, scope=None):
@@ -912,10 +917,19 @@ class SceneDocument:
                 "variables": _plain(self.data.get("variables", {})),
                 "task_source": str(self.path.parent / "task.py") if (self.path.parent / "task.py").is_file() else None,
                 "visualization": _plain(self.data.get("visualization", {})),
+                "shown_abstract": self._shown_abstract(),
                 "connections": _plain(self.data.get("connections", [])),
                 "layout_groups": _plain(self.data.get("authoring", {}).get("groups", {})),
                 "layout_parents": _plain(self.data.get("authoring", {}).get("parents", {})),
                 "interface": self._interface()}
+
+    def _shown_abstract(self):
+        """Abstract entities the previews draw: ``visualization.abstract``, or the default (targets.visualization)."""
+        from .targets import visualization
+        try:
+            return list(visualization(_plain(self.data)))
+        except (ValueError, KeyError, TypeError):
+            return list(self.data.get("visualization", {}).get("abstract", []))
 
     def _control(self):
         """The internal control mapping (layers.control_from_policy for a ``policy:``), {} without a policy."""
@@ -989,7 +1003,7 @@ def _preview(node, directory, metadata=None):
 
 def apply_edits(path, payload):
     """Apply explicit edits from a CLI/Blender snapshot; fail on external changes."""
-    allowed = {"layers", "control_train", "control_modes", "components", "revision", "entities", "visualization", "observations", "actions", "rewards", "task", "variables", "add_entities", "connections", "layout_groups", "remove_entities", "layout_parents", "labels", "selectable", "rename"}
+    allowed = {"policy_create", "layers", "control_train", "control_modes", "components", "revision", "entities", "visualization", "observations", "actions", "rewards", "task", "variables", "add_entities", "connections", "layout_groups", "remove_entities", "layout_parents", "labels", "selectable", "rename"}
     if not isinstance(payload, dict) or payload.keys() - allowed:
         raise ValueError("Unknown edit payload fields; expected revision, entities, visualization, observations, actions, components, rewards, add_entities, connections or layout_groups")
     document = SceneDocument(path)
@@ -1015,6 +1029,8 @@ def apply_edits(path, payload):
         validate_evaluation(evaluation_config(document.data))
     for change in payload.get("entities", []):
         document.set_entity(change["path"], change["changes"], frame=change.get("frame", "local"))
+    if 'policy_create' in payload:  # {model, decode}: a blank project's first layer
+        document.create_policy(**payload['policy_create'])
     if 'layers' in payload:  # {'add': {name, model, period, inputs}} or {'remove': name}
         change = payload['layers']
         if 'add' in change:
@@ -1201,8 +1217,10 @@ RANDOMIZATION = ('env', 'train', 'init_params', 'randomization')  # what the dom
 # Starting points for a run's length and cost: choosing one fills those fields (保存 writes them like any other edit).
 # They are not stored as a name -- train.yaml holds the numbers, so a project stays readable and editable by hand.
 TIERS = (
+    # Quick: 40 × 32 = 1280 steps per environment, so episodes of a few hundred steps end a few times and the
+    # return and success curves have points (fewer steps than one episode leaves only the sampled reward).
     {'name': 'quick', 'label': '快速验证', 'hint': '几分钟跑一遍，看流程和奖励是否通',
-     'values': {'total_num_envs': 16, 'max_steps_per_rollout_epoch': 16, 'max_epochs': 20, 'save_interval': 10}},
+     'values': {'total_num_envs': 64, 'max_steps_per_rollout_epoch': 32, 'max_epochs': 40, 'save_interval': 20}},
     # Standard and long follow projects/go2_locomotion (the official IsaacLab Go2 recipe): 1024 environments, 24 steps
     # per rollout, 1500 epochs is 37 M samples; 400 epochs is a quarter of that, enough to see the task being learnt.
     {'name': 'standard', 'label': '标准', 'hint': '参照已知可用的 Go2 配方：约一千万个决策',
@@ -1382,6 +1400,68 @@ def write_simulation_settings(scene, values):
     _write_recipe_block(scene, ('env', 'train', 'init_params'), values,
                         f'{Path(scene).resolve().parent / "train.yaml"}: add an env.train.init_params block '
                         '(with backend) before choosing the physics engine or renderer')
+
+
+COLLOCATED = 'actor,env,rollout'  # cluster.component_placement key: every component on the same GPUs
+
+
+def gpu_ranks(text):
+    """GPU indices of an RLinf rank string (``"0-1,3"``; a single index may be an int)."""
+    ranks = set()
+    for part in str(text).split(','):
+        part = part.strip()
+        if not part:
+            continue
+        low, _, high = part.partition('-')
+        ranks.update(range(int(low), int(high or low) + 1))
+    return sorted(ranks)
+
+
+def rank_text(gpus):
+    """``[0, 1, 3]`` as RLinf writes ranks: ``"0-1,3"``."""
+    gpus, parts = sorted({int(gpu) for gpu in gpus}), []
+    for gpu in gpus:
+        if parts and gpu == parts[-1][1] + 1:
+            parts[-1][1] = gpu
+        else:
+            parts.append([gpu, gpu])
+    return ','.join(str(low) if low == high else f'{low}-{high}' for low, high in parts)
+
+
+def hardware_settings(scene):
+    """The GPUs a run uses, from train.yaml ``cluster.component_placement`` (else the shared PPO recipe's):
+    ``{'gpus': [...], 'custom': None}`` when every component shares them, else ``{'gpus': [], 'custom': text}`` --
+    components placed apart are shown, and edited in train.yaml."""
+    from omegaconf import OmegaConf
+    placement = OmegaConf.select(OmegaConf.load(_recipe(scene)), 'cluster.component_placement', default=None)
+    if placement is None:
+        placement = OmegaConf.select(OmegaConf.load(Path(__file__).resolve().parents[2] / 'configs' / 'state_ppo.yaml'),
+                                     'cluster.component_placement')
+    placement = OmegaConf.to_container(placement)
+    if list(placement) == [COLLOCATED]:
+        return {'gpus': gpu_ranks(placement[COLLOCATED]), 'custom': None}
+    return {'gpus': [], 'custom': '；'.join(f'{key}: {value}' for key, value in placement.items())}
+
+
+def write_hardware_settings(scene, gpus):
+    """Put every component on ``gpus`` (indices on the machine the run goes to): train.yaml
+    ``cluster.component_placement`` gets the one collocated line; a project without a cluster block gets one."""
+    gpus = sorted({int(gpu) for gpu in gpus})
+    if not gpus or gpus[0] < 0:
+        raise ValueError('至少选一块显卡')
+    if hardware_settings(scene)['custom']:
+        raise ValueError('train.yaml 把各组件放在不同的卡上，请在文件里修改')
+    recipe = _recipe(scene)
+    data = YAML().load(recipe.read_text()) or {}
+    placement = (data.get('cluster') or {}).get('component_placement') if hasattr(data.get('cluster'), 'get') else None
+    if placement is not None:
+        _write_recipe_block(scene, ('cluster', 'component_placement'), {COLLOCATED: rank_text(gpus)}, '')
+    elif 'cluster' in data:
+        raise ValueError(f'{recipe}: cluster 块里没有 component_placement，请在文件里添加')
+    else:
+        text = recipe.read_text()
+        recipe.write_text(text + ('' if text.endswith('\n') else '\n')
+                          + f'cluster:\n  component_placement:\n    {COLLOCATED}: {rank_text(gpus)}\n')
 
 
 def training_settings(scene):

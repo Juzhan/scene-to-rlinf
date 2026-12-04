@@ -11,12 +11,20 @@ from .abstract import abstract_catalog, abstract_entities
 
 
 def visualization(settings):
-    """Abstract entities drawn in the simulator viewport, validated by name."""
+    """Abstract entities drawn in the simulator viewport (preview view/record), validated by name.
+
+    ``visualization.abstract`` lists them; without it, every abstract entity but the regions things are placed or
+    wander in (a reset or wander ``region``): the points, directions and other regions a task is about show in the
+    videos, the spawn areas do not. An empty list draws none."""
+    from .abstract import region_sources
     value = settings.get('visualization', {})
     if not isinstance(value, dict) or value.keys() - {'abstract'}:
         raise ValueError('visualization only supports an abstract entity name list')
-    shown = value.get('abstract', [])
     names = abstract_entities(settings)
+    if 'abstract' not in value:
+        areas = region_sources(settings)
+        return [name for name in names if name not in areas]
+    shown = value['abstract']
     if not isinstance(shown, list) or any(not isinstance(name, str) or name not in names for name in shown):
         raise ValueError('visualization.abstract must list existing abstract entities')
     return shown

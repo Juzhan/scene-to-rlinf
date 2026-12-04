@@ -143,6 +143,43 @@ def test_alignment_guesses_centimetres_and_can_be_told_the_up_axis():
     assert abs(float(np.median(S.apply(alignment['matrix'], y_up)[:4000, 2]))) < 0.01
 
 
+def test_a_known_up_axis_is_not_tilted_onto_a_slope_and_small_tilts_are_levelled():
+    """Outdoors the largest plane is often a lawn or ramp: told the file is Z-up, only the ground's height is fitted;
+    in auto a fit within a few degrees of an axis is that axis."""
+    rng = np.random.default_rng(3)
+    street = np.c_[rng.uniform(0, 10, 3000), rng.uniform(0, 10, 3000), np.zeros(3000)]
+    lawn = np.c_[rng.uniform(10, 40, 12000), rng.uniform(0, 30, 12000), np.zeros(12000)]
+    lawn[:, 2] = np.tan(np.radians(12)) * (lawn[:, 0] - 10)  # a 12-degree slope, larger than the street
+    scan = np.concatenate([street, lawn])
+    assert S.align(scan)['tilt'] > 10  # the slope wins a free fit
+    told = S.align(scan, up='z')
+    assert told['tilt'] == 0.0 and abs(float(np.median(S.apply(told['matrix'], street)[:, 2]))) < 0.05
+    level = np.c_[rng.uniform(0, 6, 8000), rng.uniform(0, 4, 8000), np.zeros(8000)]
+    turn = np.radians(2)
+    tilted = level @ np.array([[1, 0, 0], [0, np.cos(turn), -np.sin(turn)], [0, np.sin(turn), np.cos(turn)]]).T
+    assert S.align(tilted)['tilt'] == 0.0
+
+
+def test_an_outdoor_scan_stored_upside_down_is_turned_over():
+    """Ground dense at one end and a long thin tail (trees, sky) at the other: the tail is up, whichever sign the file's
+    axis has (a splat with -Y up, as GaussGym's cute_bridge)."""
+    rng = np.random.default_rng(6)
+    ground = np.c_[rng.uniform(0, 20, 60000), rng.uniform(0, 20, 60000), rng.normal(0, 0.03, 60000)]
+    trees = np.c_[rng.uniform(0, 20, 8000), rng.uniform(0, 20, 8000), rng.exponential(3, 8000)]
+    scene = np.concatenate([ground, trees])
+    stored = np.c_[scene[:, 0], -scene[:, 2], scene[:, 1]]  # file axes: up is -y
+    placed = S.apply(S.align(stored)['matrix'], stored)
+    assert np.median(placed[60000:, 2]) > 1.0 and abs(np.median(placed[:60000, 2])) < 0.1
+
+
+def test_the_scanned_area_is_where_the_scan_is_dense_not_its_far_background():
+    rng = np.random.default_rng(5)
+    walked = np.c_[rng.uniform(0, 8, 40000), rng.uniform(0, 5, 40000)]
+    background = rng.uniform(-80, 80, (3000, 2))  # what a splat saw from there: sparse and far
+    x0, x1, y0, y1 = S.dense_extent(np.concatenate([walked, background]))
+    assert -0.6 < x0 and x1 < 8.6 and -0.6 < y0 and y1 < 5.6 and x1 - x0 > 7.5
+
+
 def test_heightfield_is_a_floor_with_solid_walls_and_no_holes():
     rng = np.random.default_rng(4)
     floor = np.c_[rng.uniform(0, 6, 30000), rng.uniform(0, 4, 30000), np.zeros(30000)]
@@ -161,6 +198,18 @@ def test_heightfield_is_a_floor_with_solid_walls_and_no_holes():
     assert float(near_wall[:, 2].max()) > 1.5
     inside = (field['vertices'][:, 0] > 3) & (field['vertices'][:, 0] < 3.6)
     assert float(field['vertices'][inside, 2].max()) < 0.05
+
+
+def test_the_robot_stands_on_the_main_flat_level_near_the_middle_of_the_scan():
+    rng = np.random.default_rng(6)
+    ground = np.c_[rng.uniform(0, 10, 60000), rng.uniform(0, 6, 60000), np.full(60000, -1.0)]
+    ground[:, 2] += rng.normal(0, .01, len(ground))
+    deck = np.c_[rng.uniform(4, 6, 8000), rng.uniform(0, 6, 8000), np.zeros(8000)]  # a bridge across the middle
+    floaters = np.c_[rng.uniform(0, 10, 300), rng.uniform(0, 6, 300), rng.uniform(-1.3, -0.6, 300)]
+    points = np.concatenate([ground[(ground[:, 0] < 4) | (ground[:, 0] > 6)], deck, floaters])
+    x, y, z = S.standing_spot(S.heightfield(points, ceiling=None))
+    # the ground most of the scan walks on, beside the bridge and near the middle, not the deck at z = 0
+    assert z == pytest.approx(-1.0, abs=.1) and abs(y - 3) < 1 and (3 < x < 4 or 6 < x < 7)
 
 
 def test_a_ceiling_is_dropped_instead_of_turning_every_cell_into_a_column():
@@ -287,6 +336,34 @@ def test_a_gaussian_map_is_imported_as_a_static_scene(tmp_path):
     assert 'heightfield' in entry['note'] and '高斯' in entry['note']
 
 
+def test_a_splatfacto_splat_is_brought_back_to_metres(tmp_path):
+    """nerfstudio trains in a normalised frame (dataparser_transforms.json): the room comes back at its own size."""
+    cloud, _ = room(points_floor=4000, ceiling=False, tilt_degrees=0.0)
+    scale, shift = 0.25, np.array([-3.0, 1.0, -1.7])
+    source = tmp_path / 'map' / 'source' / 'splatfacto'
+    source.mkdir(parents=True)
+    write_gaussian_ply(source / 'splat.ply', scale * (cloud + shift))
+    (source / 'dataparser_transforms.json').write_text(json.dumps(
+        {'transform': [[1, 0, 0, shift[0]], [0, 1, 0, shift[1]], [0, 0, 1, shift[2]]], 'scale': scale}))
+    record = import_asset(tmp_path / 'map', kind='map', progress=lambda _: None)
+    assert record['alignment']['scale'] == 1.0 and 5.5 < record['size'][0] < 6.5 and 3.5 < record['size'][1] < 4.5
+
+
+def test_lidar_coordinates_are_read_in_the_unit_their_coordinate_system_names(tmp_path):
+    """A .laz in feet (Autzen, Oregon) is not guessed from its extent: the WKT's unit says 0.3048."""
+    laspy = pytest.importorskip('laspy')
+    pytest.importorskip('lazrs')
+    header = laspy.LasHeader(point_format=3, version='1.4')
+    header.vlrs.append(laspy.vlrs.known.WktCoordinateSystemVlr(
+        'PROJCS["NAD83 / Oregon GIC Lambert (ft)",GEOGCS["NAD83",UNIT["degree",0.0174532925199433]],'
+        'UNIT["foot",0.3048,AUTHORITY["EPSG","9002"]]]'))
+    las = laspy.LasData(header)
+    cloud, _ = room(points_floor=2000, ceiling=False, tilt_degrees=0.0, scale=1 / 0.3048)
+    las.x, las.y, las.z = cloud[:, 0] + 635000, cloud[:, 1] + 849000, cloud[:, 2] + 400
+    las.write(tmp_path / 'city.laz')
+    assert abs(S.las_unit(tmp_path / 'city.laz') - 0.3048) < 1e-9
+
+
 def test_a_point_cloud_imports_without_being_told_it_is_a_map(tmp_path):
     cloud, _ = room(points_floor=4000, ceiling=False, tilt_degrees=0.0)
     source = tmp_path / 'scan' / 'source'
@@ -295,7 +372,7 @@ def test_a_point_cloud_imports_without_being_told_it_is_a_map(tmp_path):
     record = import_asset(tmp_path / 'scan', kind='object', progress=lambda _: None)  # kind ignored: it is a scan
     assert record['kind'] == 'map' and record['format'] == 'pointcloud'
     assert record['collision']['mode'] == 'heightfield'
-    assert entry_has_appearance_mesh(tmp_path / 'scan' / 'usd' / 'scan.usda')
+    assert entry_has_appearance_mesh(tmp_path / 'scan' / 'usd' / 'scan.usdc')
 
 
 def entry_has_appearance_mesh(path):
@@ -355,6 +432,20 @@ def record_usd(directory):
 
 
 pytestmark = pytest.mark.group_import  # runs in the [import] dependency group
+
+
+def test_the_preview_keeps_the_faint_splats_a_floor_is_made_of_and_drops_the_sky():
+    rng = np.random.default_rng(7)
+    floor = np.c_[rng.uniform(0, 4, 6000), rng.uniform(0, 4, 6000), np.zeros(6000)]
+    sky = np.c_[rng.uniform(-60, 60, (300, 2)), rng.uniform(10, 30, 300)]
+    placed = np.concatenate([floor, sky])
+    gaussians = {'opacities': np.r_[np.full(6000, .04), np.full(300, .9)],  # a floor is many faint splats
+                 'scales': np.r_[np.full((6000, 3), .03), np.full((300, 3), 3.0)]}
+    chosen = S._splats_worth_drawing(placed, gaussians, cap=100_000)
+    assert len(chosen) > 5500 and chosen.max() < 6000
+    # Over the cap, the ones covering most of the picture are kept.
+    gaussians['opacities'][:3000] = .5
+    assert np.mean(S._splats_worth_drawing(placed, gaussians, cap=3000) < 3000) > .95
 
 
 def test_the_preview_carries_what_the_editor_draws_as_splats(tmp_path):

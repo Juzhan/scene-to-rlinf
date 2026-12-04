@@ -394,11 +394,25 @@ class WorldSpec:
                              "it only declares shape, size, pose, mount and reset")
         if node.mount is not None:
             mount = self.resolve_mount(path, node.mount)
-            check_mount(mount)
-            if mount.body:
-                raise ValueError(f"Abstract entity {path} follows an entity root; body mounts are not supported")
-            if isinstance(result[mount.entity][0], Sensor):
-                raise ValueError(f"Abstract entity {path} must follow a physical entity, not a sensor")
+            followed = result.get(mount.entity, (None,))[0]
+            if isinstance(followed, Abstract):  # another abstract entity: its pose, wherever it comes from
+                if mount.body:
+                    raise ValueError(f"Abstract entity {path} follows {mount.entity}, which has no bodies")
+                chain, current = [path], mount.entity
+                while True:
+                    if current in chain:
+                        raise ValueError(f"Abstract entity {path}: following loops back ({' -> '.join(chain + [current])})")
+                    chain.append(current)
+                    ahead = result[current][0]
+                    if not isinstance(ahead, Abstract) or ahead.mount is None:
+                        break
+                    current = self.resolve_mount(current, ahead.mount).entity
+            else:
+                check_mount(mount)
+                if mount.body:
+                    raise ValueError(f"Abstract entity {path} follows an entity root; body mounts are not supported")
+                if isinstance(followed, Sensor):
+                    raise ValueError(f"Abstract entity {path} must follow a physical entity, not a sensor")
             if node.reset is not None:
                 raise ValueError(f"Abstract entity {path}: a mounted abstract entity cannot be randomized by reset")
         if node.reset is not None:

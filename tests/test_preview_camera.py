@@ -14,7 +14,24 @@ def at(name, factory, position, **fields):
     return {"name": name, "factory": factory, "pose": {"position": list(position)}, **fields}
 
 
-def test_framing_covers_robot_objects_and_areas_but_not_ground(tmp_path):
+def _inside(camera, point):
+    """Whether a point (same frame as the camera) is in the 45° x 16:9 picture."""
+    eye, lookat = camera["eye"], camera["lookat"]
+    forward = [l - e for l, e in zip(lookat, eye)]
+    norm = math.hypot(*forward)
+    forward = [f / norm for f in forward]
+    right = [forward[1], -forward[0], 0.]
+    right = [r / math.hypot(*right) for r in right]
+    up = [right[1] * forward[2] - right[2] * forward[1], right[2] * forward[0] - right[0] * forward[2],
+          right[0] * forward[1] - right[1] * forward[0]]
+    q = [p - e for p, e in zip(point, eye)]
+    dot = lambda axis: sum(a * b for a, b in zip(q, axis))
+    tan_v = math.tan(math.radians(22.5))
+    return dot(forward) > 0 and abs(dot(up)) <= tan_v * dot(forward) + 1e-6 and \
+        abs(dot(right)) <= tan_v * 16 / 9 * dot(forward) + 1e-6
+
+
+def test_framing_sees_robot_objects_and_areas_whole_and_close_but_not_ground(tmp_path):
     description = world(
         at("robot", "go2", (0., 0., .4), kind="robot"),
         at("ground", "ground_plane", (0., 0., 0.)),
@@ -23,20 +40,21 @@ def test_framing_covers_robot_objects_and_areas_but_not_ground(tmp_path):
          "pose": {"position": [0., 6., 0.]}},
         tmp_path=tmp_path)
     camera = preview_camera(description)
-    assert camera["follow"] == "robot"
-    # Relative to the followed robot root: the centre of x -1..4, y 0..7, z 0..0.4.
-    assert camera["lookat"] == (1.5, 3.5, -.2)
-    eye, lookat = camera["eye"], camera["lookat"]
-    distance = math.dist(eye, lookat)
-    reach = max(math.dist(lookat, (x, y, z - .4)) for x, y, z in
-                [(0, 0, .4), (4, 0, .05), (-1, 5, 0), (1, 7, 0)])
-    assert distance >= 2 * reach and eye[0] > lookat[0] and eye[1] > lookat[1] and eye[2] > lookat[2]
+    assert camera["follow"] is None  # objects and a region: framed where they are, not following the robot
+    corners = [(0, 0, .4), (4, 0, .05), (-1, 5, 0), (1, 7, 0), (-1, 7, 0), (1, 5, 0)]
+    assert all(_inside(camera, point) for point in corners)
+    assert camera["eye"][2] > camera["lookat"][2]
+    # nearer than the bounding sphere's 2.2 radii the old framing kept
+    reach = max(math.dist(camera["lookat"], point) for point in corners)
+    assert math.dist(camera["eye"], camera["lookat"]) < 2.2 * reach
 
 
-def test_small_scene_keeps_a_minimum_distance_and_scene_without_robot_uses_env_origin(tmp_path):
-    camera = preview_camera(world(at("cube", "dex_cube", (1., 0., 0.)), tmp_path=tmp_path))
-    assert camera["follow"] is None and camera["lookat"] == (1., 0., 0.)
+def test_a_robot_alone_is_followed_and_a_small_scene_keeps_a_minimum_distance(tmp_path):
+    camera = preview_camera(world(at("robot", "go2", (1., 0., .4), kind="robot"), tmp_path=tmp_path))
+    assert camera["follow"] == "robot" and camera["lookat"][:2] == (0., 0.)
     assert math.isclose(math.dist(camera["eye"], camera["lookat"]), 2.5, abs_tol=1e-3)
+    camera = preview_camera(world(at("cube", "dex_cube", (1., 0., 0.)), tmp_path=tmp_path))
+    assert camera["follow"] is None and camera["lookat"][:2] == (1., 0.)
     assert preview_camera(world(at("ground", "ground_plane", (0., 0., 0.)), tmp_path=tmp_path)) == {}
 
 

@@ -512,7 +512,9 @@ project registries and metadata are discovered for ordinary Python packages.
                 '跟随 ' + node.mount.entity if node.mount is not None else None) if part) or '固定'
             entry.update(label=labels[field][0], units=labels[field][1],
                          description=f'抽象{ABSTRACT_LABELS[node.shape]}（{state}），环境坐标；无模型、无物理。',
-                         requires=[] if node.mount is None else [entity_key(settings, node.mount.entity)],
+                         # following a physical entity needs it; another abstract entity is always there
+                         requires=[] if node.mount is None or entity_key(settings, node.mount.entity) in abstracts
+                         else [entity_key(settings, node.mount.entity)],
                          entity=settings.get('name', 'world') + '/' + abstract_name)
             if not isinstance(value, dict):
                 entry['value'] = value

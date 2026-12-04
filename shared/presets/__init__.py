@@ -37,7 +37,7 @@ MODES = {'reach': '达成', 'keep': '全程'}
 # the failure thresholds (a robot tipping over, an object dropping off its support, each only where such a subject is)
 # are constants in task.py, edited there.
 TASK_PARAMETERS = ({'name': 'hold', 'label': '时长', 'unit': 's', 'default': 0.5, 'min': 0.0, 'max': 60.0},
-                   {'name': 'speed', 'label': '奖励速率', 'unit': '/s', 'default': 10.0, 'min': 1.0, 'max': 200.0,
+                   {'name': 'speed', 'label': '存活', 'unit': '/s', 'default': 10.0, 'min': -200.0, 'max': 200.0,
                     'internal': True},
                    {'name': 'fall', 'label': '倾倒角度', 'unit': 'rad', 'default': 0.5, 'min': 0.1, 'max': 1.5,
                     'internal': True},
@@ -76,9 +76,12 @@ def subject_of(slots):
     native, _, index = rest.partition(':')
     if kind in ('entity', 'frame') and native:
         return {'kind': kind, 'native': native, 'index': None}
+    if kind == 'point' and native and index:  # a frame the robot carries (point:arm:tcp)
+        return {'kind': 'point', 'native': native, 'index': index}
     if kind == 'joint' and native and index:
         return {'kind': 'joint', 'native': native, 'index': index}
-    raise ValueError(f'任务的主体须写成 entity:<实体名>、frame:<坐标测量器> 或 joint:<机器人>:<关节名>，收到 {value!r}')
+    raise ValueError(f'任务的主体须写成 entity:<实体名>、frame:<坐标测量器>、point:<机器人>:<坐标系> 或 '
+                     f'joint:<机器人>:<关节名>，收到 {value!r}')
 
 
 def preset(kind, name):
@@ -158,14 +161,15 @@ def state(path):
 
 
 def legacy_state(path):
-    """state() of a file with a marker and a hash (policy.py; task.py written before task_code)."""
+    """state() of a file with a marker and a hash (policy.py; task.py written before task_code); ``'stub'`` for a
+    new project's policy.py whose every function still only raises NotImplementedError (nothing to lose)."""
     path = Path(path)
     if not path.is_file():
         return 'missing'
     lines = path.read_text().splitlines(keepends=True)
     end = _header_end(lines)
     if end is None:
-        return 'handwritten'
+        return 'stub' if _only_stubs(''.join(lines)) else 'handwritten'
     match = lines[end].strip().rpartition('：')[2]
     return 'generated' if match == body_hash(''.join(lines[end + 1:])) else 'edited'
 
@@ -220,6 +224,24 @@ def strip(path):
     return True
 
 
+def _only_stubs(text):
+    """True when every function in ``text`` only documents itself and raises NotImplementedError."""
+    import ast
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+    def raises(function):
+        steps = [node for node in function.body if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))
+                 and not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                          and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == '__init__')]
+        return len(steps) == 1 and isinstance(steps[0], ast.Raise) and 'NotImplementedError' in ast.unparse(steps[0])
+    return bool(functions) and all(raises(function) for function in functions
+                                   if function.name != '__init__')
+
+
 def apply(project, kind, name, slots=None, parameters=None, force=False, context=None):
     """Write the preset's file into ``project``; a hand-edited file is kept unless ``force``.
 
@@ -234,6 +256,8 @@ def apply(project, kind, name, slots=None, parameters=None, force=False, context
     if before == 'handwritten' and not force:
         return {'path': str(target), 'state': before, 'written': False, 'label': preset(kind, name).LABEL,
                 'reason': '文件不是预设生成的，未覆盖；先备份或删除，再勾选覆盖'}
+    if before in ('handwritten', 'edited', 'stub'):
+        target.with_name(target.name + '.bak').write_text(target.read_text())
     temporary = target.with_name(f'.{target.name}.preset')
     temporary.write_text(text)
     temporary.replace(target)
@@ -315,9 +339,9 @@ def task_reward(conditions, parameters=None, contexts=None, reward=None):
     reasons = [f'{str(item["thing"]).partition(":")[2]} {"倾倒" if item["kind"] == "tipped" else "掉落"}'
                for item in failures] + (['条件不成立'] if mode == 'keep' else [])
     return {'terms': [{**term, 'label': rewards.label(term, names)} for term in terms],
-            'failure': {'value': float(reward.get('failure', DEFAULTS['penalty'])), 'reasons': reasons}
+            'failure': {'value': float(reward.get('failure', DEFAULTS['failure'])), 'reasons': reasons}
             if reasons else None,
-            'success': {'value': float(reward.get('success', DEFAULTS['bonus']))} if mode == 'reach' else None}
+            'success': {'value': float(reward.get('success', DEFAULTS['success']))} if mode == 'reach' else None}
 
 
 def describe_task(lines):
@@ -325,7 +349,7 @@ def describe_task(lines):
     task.py written before task_code."""
     described = {'kind': 'task', 'conditions': [], 'parameters': {}}
     # Earlier markers named them differently (保持时间, 达到 / 保持): still read the same way.
-    task_labels = {item['label']: item['name'] for item in TASK_PARAMETERS} | {'保持时间': 'hold'}
+    task_labels = {item['label']: item['name'] for item in TASK_PARAMETERS} | {'保持时间': 'hold', '奖励速率': 'speed'}
     modes = {label: name for name, label in MODES.items()} | {'达到': 'reach', '保持': 'keep'}
 
     def pairs(text):
@@ -357,12 +381,13 @@ def describe_task(lines):
                 part = part.strip()
                 if part.startswith('failure='):
                     try:
-                        reward['failure'] = float(part.partition('=')[2])
+                        reward['failure'] = -float(part.partition('=')[2])  # the old marker's penalty
                     except ValueError:
                         pass
                 elif part and part != '默认':
                     term = rewards.decode(part)
-                    if term is not None:
+                    if term is not None:  # the old marker wrote costs (and approach as the speed away)
+                        term['weight'] *= 1 if term['kind'] == 'approach' else -1
                         reward.setdefault('terms', []).append(term)
             continue
         found = re.match(r'条件 (.+?)（(\w+)）：(.*)', text)

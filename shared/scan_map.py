@@ -39,7 +39,7 @@ UPAXES = ('auto', 'z', 'y')
 MESH_SUFFIXES = {'.obj', '.stl', '.ply', '.glb', '.gltf', '.off', '.dae', '.3mf'}
 SH_C0 = 0.28209479177387814  # the degree-0 spherical harmonic's constant: colour = 0.5 + SH_C0 * f_dc
 PREVIEW_POINTS = 200_000     # points the editor loads for display (a full map is millions)
-PREVIEW_GAUSSIANS = 120_000  # splats the editor draws: each carries a 3x3 covariance and is sorted every frame
+PREVIEW_GAUSSIANS = 1_500_000  # splats the editor draws (a browser sorts about this many each frame)
 
 PLY_TYPES = {'char': 'i1', 'int8': 'i1', 'uchar': 'u1', 'uint8': 'u1', 'short': 'i2', 'int16': 'i2',
              'ushort': 'u2', 'uint16': 'u2', 'int': 'i4', 'int32': 'i4', 'uint': 'u4', 'uint32': 'u4',
@@ -292,6 +292,8 @@ def _read_las(path):
     except ImportError:  # optional: only LiDAR scans need it
         raise ValueError(f'{Path(path).name}: 读取 .las/.laz 需要 laspy（pip install "laspy[lazrs]"）') from None
     las = laspy.read(str(path))
+    if 'classification' in set(las.point_format.dimension_names):  # ASPRS 7 / 18: low and high noise
+        las.points = las.points[~np.isin(np.asarray(las.classification), (7, 18))]
     positions = np.stack([np.asarray(las.x), np.asarray(las.y), np.asarray(las.z)], 1).astype(np.float64)
     dims = set(las.point_format.dimension_names)
     for names in (('red', 'green', 'blue'), ('Red', 'Green', 'Blue')):
@@ -301,14 +303,70 @@ def _read_las(path):
     return positions, None
 
 
+def las_unit(path):
+    """Metres per unit of a .las/.laz file's coordinates, from its coordinate system: the WKT's first linear UNIT,
+    else GeoTIFF key 3076 (ProjLinearUnits: 9001 metre, 9002 foot, 9003 US survey foot); 1.0 when it says nothing
+    (projected LiDAR is metric unless it says otherwise -- never guessed from the extent, a city in feet looks like
+    centimetres)."""
+    import re
+    import laspy
+    with laspy.open(str(path)) as reader:
+        vlrs = list(reader.header.vlrs) + list(getattr(reader.header, 'evlrs', None) or [])
+    for vlr in vlrs:
+        text = getattr(vlr, 'string', None)
+        if isinstance(text, bytes):
+            text = text.decode('utf-8', 'replace')
+        if isinstance(text, str):
+            for unit, value in re.findall(r'UNIT\["([^"]+)",\s*([0-9.eE+-]+)', text):
+                if not any(word in unit.lower() for word in ('degree', 'radian', 'grad')):
+                    return float(value)
+    for vlr in vlrs:
+        for key in getattr(vlr, 'geo_keys', None) or []:
+            if key.id == 3076:
+                return {9001: 1.0, 9002: 0.3048, 9003: 1200 / 3937}.get(key.value_offset, 1.0)
+    return 1.0
+
+
+def nerfstudio_transform(scan):
+    """``(rotation [3, 3], translation [3], scale)`` of a nerfstudio ``dataparser_transforms.json`` beside ``scan``
+    (or a folder up): nerfstudio trains in a normalised frame, ``p_trained = scale * (R p + t)``, so a splatfacto
+    ``splat.ply`` is not in metres until undone. None when there is none."""
+    import json
+    for folder in (Path(scan).parent, Path(scan).parent.parent):
+        found = folder / 'dataparser_transforms.json'
+        if found.is_file():
+            data = json.loads(found.read_text())
+            matrix = np.asarray(data['transform'], np.float64)
+            return matrix[:3, :3], matrix[:3, 3], float(data.get('scale', 1.0))
+    return None
+
+
+def _unnormalise(gaussians, transform):
+    """Gaussians from nerfstudio's normalised frame back to the capture's: ``p = R^T (p_trained / scale - t)``."""
+    rotation, translation, scale = transform
+    positions = (np.asarray(gaussians['positions'], np.float64) / scale - translation) @ rotation
+    turn = np.eye(4)
+    turn[:3, :3] = rotation.T
+    return {**gaussians, 'positions': positions.astype(np.float32),
+            'rotations': _turn(gaussians['rotations'], turn),
+            'scales': (np.asarray(gaussians['scales']) / scale).astype(np.float32)}
+
+
 # --------------------------------------------------------------------------------------------------- alignment
+
+OUTDOOR_METRES = 60.0  # import_map: a scan wider than this is taken as outdoors (no ceiling cut in its heightfield)
+SNAP_DEGREES = 3.0
+AXIS_PREFERENCE = 0.5  # align: an axis-facing floor wins unless a tilted plane scores twice as well  # align: a fitted floor this close to a file axis is levelled to that axis
+
 
 def align(points, up='auto', tolerance=None, scale=None, seed=0, sample=80_000):
     """The transform putting an axis-aligned floor at z = 0 with the scan above it, in metres.
 
     ``points`` [N, 3] in the file's own frame and units. The floor is the largest plane with almost every point
     above it and a dense band of points just above (a room's floor; a ceiling has little above it, a wall has
-    points on both sides). ``up='z'`` or ``'y'`` restricts the search to planes facing that axis.
+    points on both sides). ``up='z'`` or ``'y'`` says that axis is gravity (a phone, ARKit or LiDAR scan): the floor
+    is then only levelled in height, never tilted -- a sloped lawn or ramp is the largest plane of many outdoor
+    scans. Within :data:`SNAP_DEGREES` of a file axis the fitted floor is taken as that axis.
 
     Returns ``{'matrix': 4x4, 'normal', 'tilt' (degrees the floor was off horizontal), 'inliers' (fraction of the
     sample on the floor), 'ground' (the plane's offset in the file frame), 'scale' (metres per file unit), 'extent'
@@ -327,9 +385,27 @@ def align(points, up='auto', tolerance=None, scale=None, seed=0, sample=80_000):
     frame = np.eye(3) if up != 'y' else np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], float)  # Y-up -> Z-up
     thinned = (sample_points * scale) @ frame.T
     tolerance = float(tolerance) if tolerance else max(0.01, 0.004 * float(np.linalg.norm(extent * scale)))
-    normal, offset = _ransac_plane(thinned, tolerance, seed)
+    told = up in ('z', 'y')  # the file's axis is gravity (phones, ARKit, LiDAR record it): only the height is fitted
+    if told:
+        normal, offset = _ransac_plane(thinned, tolerance, seed, normal=(0.0, 0.0, 1.0))
+    else:
+        (normal, offset), free = _ransac_plane(thinned, tolerance, seed, scored=True)
+        # Capture pipelines record gravity along a file axis (ARKit Y, LiDAR and nerfstudio Z): the best floor facing
+        # one of them wins unless a tilted plane fits far better (a COLMAP frame, arbitrarily turned). Outdoors the
+        # largest plane is often a slope, which a free fit would level.
+        axes = [((sign * axis), _ransac_plane(thinned, tolerance, seed, normal=sign * axis, scored=True))
+                for axis in np.eye(3) for sign in (1.0, -1.0)]
+        axis, ((axis_normal, axis_offset), score) = max(axes, key=lambda item: item[1][1])
+        if score >= AXIS_PREFERENCE * free:
+            # a plain random sample: the voxel-thinned one keeps one point per voxel and loses the ground's density
+            drawn = points[np.random.default_rng(seed).choice(len(points), min(len(points), 200_000), replace=False)]
+            low, middle, high = np.percentile(((drawn * scale) @ frame.T) @ axis, [1, 50, 99])
+            if middle - low > 2 * (high - middle):  # the long thin tail is above the ground (trees, roofs, sky):
+                axis = -axis                         # here it is below, so this "floor" is the scan's top
+                axis_normal, axis_offset = next(found[0] for direction, found in axes if np.allclose(direction, axis))
+            normal, offset, told = axis_normal, axis_offset, True
     inliers = np.abs(thinned @ normal - offset) <= tolerance
-    if inliers.sum() >= 3:  # total least squares on the inliers
+    if not told and inliers.sum() >= 3:  # total least squares on the inliers
         centre = thinned[inliers].mean(0)
         normal = np.linalg.svd(thinned[inliers] - centre)[2][2]
         normal = normal / np.linalg.norm(normal)
@@ -337,12 +413,27 @@ def align(points, up='auto', tolerance=None, scale=None, seed=0, sample=80_000):
         if np.mean(thinned @ normal - offset > -tolerance) < 0.5:
             normal, offset = -normal, -offset
         inliers = np.abs(thinned @ normal - offset) <= tolerance
+        # A floor within a few degrees of a file axis is that axis: a captured frame is level to gravity, and the
+        # fit's degree or two is the floor's own unevenness, not a tilt to undo.
+        for axis in np.eye(3):
+            if abs(float(normal @ axis)) > np.cos(np.radians(SNAP_DEGREES)):
+                normal = np.sign(float(normal @ axis)) * axis
+                offset = float(np.median(thinned[inliers] @ normal)) if inliers.any() else offset
+                inliers = np.abs(thinned @ normal - offset) <= tolerance
+                break
     rotation = _turn_to_z(normal)
     levelled = (thinned - offset * normal) @ rotation.T  # the floor's plane through the origin, facing +z
     on_plane = np.abs(levelled[:, 2]) <= 3 * tolerance
     # The floor's own centre goes to the origin: a robot at (0, 0, 0) stands in the middle of the scanned floor
     # (the fit leaves a millimetre or two in z).
     shift = np.median(levelled[on_plane], axis=0) if on_plane.any() else np.zeros(3)
+    near = (levelled[:, 2] > -0.5) & (levelled[:, 2] < 2.0)
+    if on_plane.sum() > 100 and near.sum() > 100:
+        # Not the median of the whole plane: outdoors it runs far past where the scan was taken. The middle of
+        # where the scan is dense near the floor, moved onto the nearest floor point so the robot stands on it.
+        x0, x1, y0, y1 = dense_extent(levelled[near, :2])
+        floor = levelled[on_plane, :2]
+        shift[:2] = floor[np.argmin(np.linalg.norm(floor - ((x0 + x1) / 2, (y0 + y1) / 2), axis=1))]
     matrix = np.eye(4)
     matrix[:3, :3] = scale * (rotation @ frame)
     # ``offset`` and ``shift`` are already in metres (the sample was scaled): not scaled again.
@@ -368,7 +459,7 @@ def _thin(points, cap):
     return chosen if len(chosen) <= cap else chosen[np.linspace(0, len(chosen) - 1, cap).astype(np.int64)]
 
 
-def _ransac_plane(points, tolerance, seed, iterations=500):
+def _ransac_plane(points, tolerance, seed, iterations=500, normal=None, scored=False):
     """The floor's plane: most inliers among planes with most points above them and a dense band just above.
 
     A ceiling has as many inliers as the floor and, facing down, also has the room above it; it differs in what
@@ -377,18 +468,24 @@ def _ransac_plane(points, tolerance, seed, iterations=500):
     """
     rng = np.random.default_rng(seed)
     best, best_score = (np.array([0.0, 0.0, 1.0]), 0.0), -1.0
+    given = None if normal is None else np.asarray(normal, np.float64)
     for _ in range(iterations):
-        triple = points[rng.choice(len(points), 3, replace=False)]
-        normal = np.cross(triple[1] - triple[0], triple[2] - triple[0])
-        length = np.linalg.norm(normal)
-        if length < 1e-9:
-            continue
-        normal = normal / length
-        offset = float(normal @ triple[0])
+        if given is not None:  # the up axis is known: only the floor's height is sought
+            normal, offset = given, float(given @ points[rng.integers(len(points))])
+        else:
+            triple = points[rng.choice(len(points), 3, replace=False)]
+            normal = np.cross(triple[1] - triple[0], triple[2] - triple[0])
+            length = np.linalg.norm(normal)
+            if length < 1e-9:
+                continue
+            normal = normal / length
+            offset = float(normal @ triple[0])
         above = points @ normal - offset
         # On the plane counts as above it: a floor's own points are the ones on it, and a strict ">" puts half of
         # them below a fitted plane.
         share = float(np.mean(above > -tolerance))
+        if share < 0.5 and given is not None:  # told which way is up: a plane with the scan below it is a ceiling
+            continue
         if share < 0.5:  # face the side most points are on: a floor faces up, a ceiling down
             normal, offset, above = -normal, -offset, -above
             share = float(np.mean(above > -tolerance))
@@ -400,8 +497,10 @@ def _ransac_plane(points, tolerance, seed, iterations=500):
         if score > best_score:
             best, best_score = (normal, offset), score
     if best_score < 0:
+        if scored:
+            return best, -1.0
         raise ValueError('没有找到地面平面：点云可能只有墙面或过于稀疏')
-    return best
+    return (best, best_score) if scored else best
 
 
 def _turn_to_z(normal):
@@ -430,6 +529,32 @@ def apply(matrix, points):
 
 # --------------------------------------------------------------------------------------------------- collision
 
+def dense_extent(xy, cell=0.5, share=0.2):
+    """``[x0, x1, y0, y1]`` of where a scan was taken: the largest connected region of ``cell``-metre squares holding
+    at least ``share`` of a well-sampled square's points. A splat also holds what was seen from there -- the sky,
+    buildings across the street -- sparse and far, which a percentile cannot tell from the scan (Grace Cathedral's
+    splat spans 170 m around a 25 m walk)."""
+    from scipy import ndimage
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
+    low, high = np.percentile(xy, [0.1, 99.9], axis=0)
+    cell = max(cell, float((high - low).max()) / 2000)  # a city-sized cloud: at most 2000 squares a side
+    shape = np.maximum(np.ceil((high - low) / cell).astype(int), 1)
+    index = np.clip(((xy - low) / cell).astype(int), 0, shape - 1)
+    counts = np.zeros(shape, np.int64)
+    np.add.at(counts, (index[:, 0], index[:, 1]), 1)
+    occupied = counts[counts > 0]
+    if not len(occupied):
+        return (low[0], high[0], low[1], high[1])
+    dense = counts >= max(2, share * np.percentile(occupied, 95))
+    labels, found = ndimage.label(ndimage.binary_closing(dense, iterations=2) | dense, structure=np.ones((3, 3)))
+    if not found:
+        return (low[0], high[0], low[1], high[1])
+    sizes = np.bincount(labels.ravel())[1:]
+    chosen = (labels == 1 + int(np.argmax(sizes)))[index[:, 0], index[:, 1]]
+    inside = xy[chosen]  # the region's own points: its squares would reach past the scan's edge
+    return (inside[:, 0].min(), inside[:, 0].max(), inside[:, 1].min(), inside[:, 1].max())
+
+
 def heightfield(points, cell=0.1, max_cells=400, vertical=0.35, ceiling=3.0, extent=None):
     """The top surface per grid cell over the floor, as a triangle mesh (a walkable map's collision).
 
@@ -437,21 +562,22 @@ def heightfield(points, cell=0.1, max_cells=400, vertical=0.35, ceiling=3.0, ext
     the points in a cell span more than ``vertical`` metres (a wall, a cabinet) the cell is a solid column and
     keeps its highest point, so it is a cliff nothing passes. A horizontal surface that covers most of the
     footprint (a ceiling, a roof) is not an obstacle but the scan's own top: it is dropped, or every cell would be
-    a column up to it. Points above ``ceiling`` metres are dropped. Empty cells are filled from their neighbours:
-    a floor must not have a hole to fall through.
+    a column up to it. Points above ``ceiling`` metres (and over a metre below the floor) are dropped; None keeps
+    every height (outdoors). Empty cells are filled from their neighbours: a floor must not have a hole to fall
+    through.
 
-    ``points`` are metres, z up, floor at 0 (after :func:`align`); ``extent`` is ``[x0, x1, y0, y1]`` (else the
-    0.5-99.5 percentile of the points, which drops floaters).
+    ``points`` are metres, z up, floor at 0 (after :func:`align`); ``extent`` is ``[x0, x1, y0, y1]`` (else where
+    the scan is dense, :func:`dense_extent`, which drops floaters and the background a splat also holds).
     """
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if len(points) < 16:
         raise ValueError('点太少，无法生成碰撞网格')
-    points = points[(points[:, 2] >= -1.0) & (points[:, 2] <= ceiling)]
+    if ceiling is not None:  # a room: what is below the floor is noise, above the ceiling height is the roof
+        points = points[(points[:, 2] >= -1.0) & (points[:, 2] <= ceiling)]
     if len(points) < 16:
         raise ValueError('地面以上没有足够的点，无法生成碰撞网格')
     if extent is None:
-        low, high = np.percentile(points[:, :2], [0.5, 99.5], axis=0)
-        extent = (low[0], high[0], low[1], high[1])
+        extent = dense_extent(points[:, :2])
     x0, x1 = float(min(extent[0], extent[1])), float(max(extent[0], extent[1]))
     y0, y1 = float(min(extent[2], extent[3])), float(max(extent[2], extent[3]))
     points = points[(points[:, 0] >= x0) & (points[:, 0] <= x1) & (points[:, 1] >= y0) & (points[:, 1] <= y1)]
@@ -493,7 +619,58 @@ def heightfield(points, cell=0.1, max_cells=400, vertical=0.35, ceiling=3.0, ext
     return {'vertices': vertices, 'faces': faces.astype(np.int64), 'cell': round(max(cell_x, cell_y), 4),
             'columns': columns, 'rows': rows, 'coverage': round(float(seen.mean()), 4), 'holes_filled': holes,
             'extent': [round(x0, 3), round(x1, 3), round(y0, 3), round(y1, 3)],
-            'ceiling_dropped': None if covered is None else round(float(covered), 3)}
+            'ceiling_dropped': None if covered is None else round(float(covered), 3),
+            'surface': surface, 'seen': seen, 'grid': (x0, y0, cell_x, cell_y)}
+
+
+def standing_spot(field, radius=0.3, flat=0.1, level=0.3):
+    """``[x, y, z]`` where a robot can stand on a :func:`heightfield`: the scanned cell nearest the middle of the
+    scan with most of its surroundings within ``radius`` metres scanned and flat there (heights within ``flat``,
+    more for coarse outdoor cells), on the level most flat cells share (within ``level``), not a tabletop or a
+    roof. Heights are median-smoothed first: a splat's floor holds floaters a few centimetres to decimetres off
+    it. None if no cell qualifies."""
+    from scipy import ndimage
+    seen = field['seen']
+    x0, y0, cell_x, cell_y = field['grid']
+    cell = max(cell_x, cell_y)
+    surface = ndimage.median_filter(field['surface'], size=5 if cell <= 0.2 else 3, mode='nearest')
+    size = (2 * max(1, int(np.ceil(radius / cell_y))) + 1, 2 * max(1, int(np.ceil(radius / cell_x))) + 1)
+    spread = ndimage.maximum_filter(surface, size=size, mode='nearest') - \
+        ndimage.minimum_filter(surface, size=size, mode='nearest')
+    # a splat's floor is sparse (few Gaussians on a plain surface): half the surroundings scanned is enough
+    scanned = seen & (ndimage.uniform_filter(seen.astype(np.float64), size=size, mode='constant') >= 0.5)
+    flat_enough = scanned & (spread <= max(flat, 0.15 * cell))
+    rows, columns = np.nonzero(seen)
+    if not len(rows):
+        return None
+    middle = np.array([x0 + (np.median(columns) + .5) * cell_x, y0 + (np.median(rows) + .5) * cell_y])
+    if not flat_enough.any():
+        return None
+    # the main walking level: the commonest height of the flat cells (a bridge's fitted plane can be its deck,
+    # with the ground the scan walks on a metre below)
+    heights = np.round(surface[flat_enough] / level).astype(np.int64)
+    main = float(np.bincount(heights - heights.min()).argmax() + heights.min()) * level
+    for good in (flat_enough & (np.abs(surface - main) <= level), flat_enough):
+        if good.any():
+            rows, columns = np.nonzero(good)
+            xy = np.stack([x0 + (columns + .5) * cell_x, y0 + (rows + .5) * cell_y], 1)
+            best = int(np.argmin(np.linalg.norm(xy - middle, axis=1)))
+            return [float(xy[best, 0]), float(xy[best, 1]), float(surface[rows[best], columns[best]])]
+    return None
+    middle = np.array([x0 + (np.median(columns) + .5) * cell_x, y0 + (np.median(rows) + .5) * cell_y])
+    if not flat_enough.any():
+        return None
+    # the main walking level: the commonest height of the flat cells (a bridge's fitted plane can be its deck,
+    # with the ground the scan walks on a metre below)
+    heights = np.round(surface[flat_enough] / level).astype(np.int64)
+    main = float(np.bincount(heights - heights.min()).argmax() + heights.min()) * level
+    for good in (flat_enough & (np.abs(surface - main) <= level), flat_enough):
+        if good.any():
+            rows, columns = np.nonzero(good)
+            xy = np.stack([x0 + (columns + .5) * cell_x, y0 + (rows + .5) * cell_y], 1)
+            best = int(np.argmin(np.linalg.norm(xy - middle, axis=1)))
+            return [float(xy[best, 0]), float(xy[best, 1]), float(surface[rows[best], columns[best]])]
+    return None
 
 
 def _covering_height(points, flat, share=0.6, band=0.05, walking=1.0):
@@ -675,7 +852,7 @@ def write_usd(target, appearance, collision=None, name=None, color=(0.72, 0.72, 
         low, high = vertices.min(0), vertices.max(0)
     root.GetPrim().CreateAttribute('extent', Sdf.ValueTypeNames.Float3Array).Set(
         [Gf.Vec3f(*map(float, low)), Gf.Vec3f(*map(float, high))])
-    temporary = target.with_name(target.name + '.tmp')
+    temporary = target.with_name(f'.{target.stem}.tmp{target.suffix}')  # USD picks the format by the extension
     stage.GetRootLayer().Export(str(temporary))
     temporary.replace(target)
     if Sdf.Layer.Find(str(target)) is not None:  # open in this process (a re-import): show the new file
@@ -826,6 +1003,13 @@ def import_map(directory, name=None, collision='auto', up='auto', scale=None, ce
     kind = scan_kind(scan)
     progress(f'读取{"高斯" if kind == "gaussian" else "点云"} {scan.name}…')
     gaussians = read_gaussians(scan) if kind == 'gaussian' else None
+    normalised = nerfstudio_transform(scan) if gaussians else None
+    if normalised is not None:  # splatfacto: back to the capture's metres first
+        progress('按 dataparser_transforms.json 换回米制…')
+        gaussians = _unnormalise(gaussians, normalised)
+    if scan.suffix.lower() in ('.las', '.laz'):  # geo-referenced LiDAR: its unit is in the file, z is up
+        scale = las_unit(scan) if scale is None else scale
+        up = 'z' if up == 'auto' else up
     points, colours = (gaussians['positions'], gaussians['colours']) if gaussians else read_points(scan)
     if len(points) < 100:
         raise ValueError(f'{scan.name}: 只有 {len(points)} 个点')
@@ -842,12 +1026,31 @@ def import_map(directory, name=None, collision='auto', up='auto', scale=None, ce
         raise ValueError('碰撞方式 provided 需要同时上传地图网格（OBJ、STL、PLY 或 glTF），或改用 heightfield / mesh')
     progress(f'生成碰撞（{mode}）…')
     collision_mesh, collision_info = None, {'mode': mode}
+    # Outdoors (wider than a building's floor) nothing is cut by height: houses and trees are obstacles and the
+    # ground rises and falls past the fitted plane.
+    footprint = dense_extent(placed[:, :2])
+    outdoors = max(footprint[1] - footprint[0], footprint[3] - footprint[2]) > OUTDOOR_METRES
+    try:
+        field = heightfield(placed, cell=cell or 0.1, ceiling=None if outdoors else 3.0, extent=footprint)
+    except ValueError:
+        if mode == 'heightfield':
+            raise
+        field = None
+    # The robot stands at the origin: move the map so that is a flat scanned spot near the scan's middle (the
+    # fitted floor's centre can be off the walkable part, or past the collision's edge).
+    spot = standing_spot(field) if field is not None else None
+    if spot is not None:
+        shift = np.eye(4)
+        shift[:3, 3] = -np.asarray(spot)
+        matrix, placed = shift @ matrix, placed - np.asarray(spot)
+        field['vertices'] = field['vertices'] - np.asarray(spot)
+        field['extent'] = [round(v - spot[i // 2], 3) for i, v in enumerate(field['extent'])]
     if mode == 'provided':
         given = read_mesh(meshes[0])
         collision_mesh = {'vertices': apply(matrix, given['vertices']), 'faces': given['faces']}
         collision_info['source'] = meshes[0].name
     elif mode == 'heightfield':
-        field = heightfield(placed, cell=cell or 0.1)
+        collision_info['outdoors'] = bool(outdoors)
         collision_mesh = {'vertices': field['vertices'], 'faces': field['faces']}
         collision_info.update({key: field[key] for key in ('cell', 'coverage', 'holes_filled', 'extent')})
         if field['ceiling_dropped'] is not None:
@@ -869,14 +1072,18 @@ def import_map(directory, name=None, collision='auto', up='auto', scale=None, ce
             try:
                 # The picture wants a surface like the scan, not the collision grid: its own voxel size, clipped
                 # to the scan.
-                rebuilt = poisson(placed, cell=min(cell or 0.05, 0.1), bounds=_scan_bounds(placed))
+                bounds = _scan_bounds(placed)
+                area = float(np.prod(np.asarray(bounds[1][:2]) - np.asarray(bounds[0][:2])))
+                # about 300 000 samples whatever the size: a city block at 5 cm is tens of millions
+                rebuilt = poisson(placed, cell=max(min(cell or 0.05, 0.1), float(np.sqrt(area / 300_000))),
+                                  bounds=bounds)
                 surface = {'vertices': rebuilt['vertices'], 'faces': rebuilt['faces']}
             except (RuntimeError, ValueError):
                 surface = collision_mesh or heightfield(placed, cell=cell or 0.1)
         appearance = {'mesh': {'vertices': surface['vertices'], 'faces': surface['faces']},
                       'colors': _vertex_colours(surface['vertices'], placed, colours) if colours is not None else None}
     progress('写 USD…')
-    target = directory / 'usd' / f'{name}.usda'
+    target = directory / 'usd' / f'{name}.usdc'  # binary: a million Gaussians are a gigabyte of text
     written = write_usd(target, appearance, collision_mesh, name=name, tile=tile)
     if written['collision_pieces'] > 1:
         collision_info['pieces'] = written['collision_pieces']
@@ -891,7 +1098,8 @@ def import_map(directory, name=None, collision='auto', up='auto', scale=None, ce
               'usd': workspace_path(target), 'preview': workspace_path(preview), 'counts': counts,
               'alignment': {key: alignment[key] for key in ('up', 'normal', 'tilt', 'inliers', 'ground',
                                                             'scale', 'extent')}
-              | {'transform': [[round(float(v), 8) for v in row] for row in matrix]},
+              | {'transform': [[round(float(v), 8) for v in row] for row in matrix]}
+              | ({'standing_spot': [round(v, 3) for v in spot]} if spot is not None else {}),
               'collision': collision_info, 'bounds': written['bounds'], 'size': written['size']}
     return record
 
@@ -910,6 +1118,27 @@ def _preview(placed, colours, cap=PREVIEW_POINTS):
     return points, None if colours is None else np.clip(np.asarray(colours, np.float32)[index], 0, 1)
 
 
+def _splats_worth_drawing(placed, gaussians, cap):
+    """Indices of at most ``cap`` splats that show the place: not the huge sky blobs and the background past where
+    the scan is dense, which hide the room in the editor, nor the all but transparent ones. Faint splats stay: a
+    plain floor is many overlapping ones (opacity 0.04 is typical)."""
+    opacity = np.asarray(gaussians['opacities'], np.float32).reshape(-1)
+    size = np.asarray(gaussians['scales'], np.float32).max(1)
+    x0, x1, y0, y1 = dense_extent(placed[:, :2])
+    keep = (opacity >= 0.005) & (size <= max(0.25, float(np.percentile(size, 90)))) \
+        & (placed[:, 0] >= x0) & (placed[:, 0] <= x1) & (placed[:, 1] >= y0) & (placed[:, 1] <= y1)
+    chosen = np.flatnonzero(keep)
+    if len(chosen) < len(placed) // 4:  # an unusual file: fall back to all of it
+        chosen = np.arange(len(placed))
+    if len(chosen) <= cap:
+        return chosen
+    # The splats that cover most of the picture (opacity times the area of the two largest axes), not an even
+    # thinning: that keeps one in ten of the fine ones, which then leave the surfaces full of holes.
+    axes = np.sort(np.asarray(gaussians['scales'], np.float32)[chosen], axis=1)
+    significance = opacity[chosen] * axes[:, 1] * axes[:, 2]
+    return np.sort(chosen[np.argpartition(-significance, cap - 1)[:cap]])
+
+
 def _preview_index(count, cap):
     return np.arange(count) if count <= cap else np.linspace(0, count - 1, cap).astype(np.int64)
 
@@ -917,8 +1146,10 @@ def _preview_index(count, cap):
 def _preview_arrays(placed, colours, gaussians, matrix):
     """What the editor draws: the points and their colours, and for a Gaussian map also what makes a splat —
     metres-scale axes, the turn (x, y, z, w) and the opacity, thinned to the same points."""
-    cap = PREVIEW_POINTS if gaussians is None else min(PREVIEW_POINTS, PREVIEW_GAUSSIANS)
+    cap = PREVIEW_POINTS if gaussians is None else PREVIEW_GAUSSIANS
     index = _preview_index(len(placed), cap)
+    if gaussians is not None:
+        index = _splats_worth_drawing(placed, gaussians, cap)
     arrays = {'points': np.asarray(placed[index], np.float32)}
     if colours is not None:
         arrays['colors'] = np.clip(np.asarray(colours, np.float32)[index], 0, 1)
