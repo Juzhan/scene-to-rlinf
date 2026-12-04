@@ -118,6 +118,17 @@ def test_any_checkpoint_a_run_kept_can_be_tested_also_of_a_stopped_run(jobs, mon
     assert (result['num_trajectories'], result['success_once'], result['fail_once'], result['return'], result['quick']) == \
         (2, .5, 0, 2.0, True) and job['tests']['5']['status'] == 'done'
     assert job['evaluation'] is None  # the last checkpoint's result is the run's own
+    # a checkpoint evaluated in full keeps that result when tested again; the quick look goes beside it
+    full = {'success_once': .9, 'num_trajectories': 65}
+    stored = training_jobs._load('j1')
+    stored['tests']['5'] = {**stored['tests']['5'], 'evaluation': full}
+    training_jobs._save(stored)
+    with monkeypatch.context() as patched:
+        patched.setattr(training_jobs.subprocess, 'Popen', lambda *args, **kwargs: type('P', (), {'pid': os.getpid()})())
+        training_jobs.test('j1', 5)
+    assert training_jobs.drive_test('j1', 5) == 0
+    again = training_jobs._load('j1')['tests']['5']
+    assert again['evaluation'] == full and again['quick']['num_trajectories'] == 2
     with pytest.raises(ValueError, match='第 7 轮没有存下的权重'):
         training_jobs.test('j1', 7)
 

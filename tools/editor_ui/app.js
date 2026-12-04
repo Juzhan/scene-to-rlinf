@@ -1705,8 +1705,9 @@
       series: [
         {id: 'r', type: 'line', data: points, showSymbol: false, silent: true, lineStyle: {width: 1, color: accent, opacity: smoothing ? .22 : 0}},
         // a curve of few points (returns logged as episodes end) shows them, else a lone point is invisible
-        {id: 's', type: 'line', showSymbol: !!counts || xs.length <= 24, symbol: 'circle', symbolSize: 4,
-         data: xs.map((x, i) => counts ? {value: [x, ys[i]], symbol: 'circle', symbolSize: dot(counts[i]),
+        // dots only when the points are few (a run whose episodes end now and then); a dense curve is a line
+        {id: 's', type: 'line', showSymbol: xs.length <= 60, symbol: 'circle', symbolSize: 4,
+         data: xs.map((x, i) => counts && xs.length <= 60 ? {value: [x, ys[i]], symbol: 'circle', symbolSize: dot(counts[i]),
            itemStyle: {color: accent, opacity: counts[i] >= 10 ? 1 : .45, borderWidth: 0}} : [x, ys[i]]),
          lineStyle: {width: 1.8, color: accent},
          itemStyle: {color: accent},
@@ -1878,9 +1879,15 @@
         .map(([k, v]) => kv((job.reward_labels || {})[k] || k.slice(12), v, '每回合平均得分')).join('') : '';
       // the rest of what was measured, folded away
       const more = extra || paid ? `<details class="rl-more"><summary>全部指标</summary>${extra ? `<div class="rl-kvs">${extra}</div>` : ''}${paid ? `<h5 class="rl-kvh">每回合得分</h5><div class="rl-kvs">${paid}</div>` : ''}</details>` : '';
+      // a quick look beside a full evaluation: one line of how its episodes ended (the video is its)
+      const look = test && test.quick && test.quick.episodes ? (() => {
+        const q = test.quick, tally = {};
+        q.episodes.forEach(item => { tally[item.end] = (tally[item.end] || 0) + 1; });
+        const said = Object.entries(tally).map(([end, n]) => `${({success: '成功', failure: '失败', timeout: canWin ? '超时' : '跑完全程'})[end] || end} ${n}`).join('、');
+        return `<div class="rl-rnote">快速测试 ${q.num_trajectories} 个回合：${said}，回报 ${num(q.return)}（视频是这次的）</div>`; })() : '';
       const later = e && e.shared_changed && e.shared_changed.length
         ? `<div class="rl-rnote" title="${esc(e.shared_changed.join('、'))}">训练之后共享代码改过（${e.shared_changed.length} 个文件），行为可能与训练时略有不同</div>` : '';
-      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${later}${more}</div>
+      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${look}${later}${more}</div>
         ${video ? `<video class="rl-video" controls loop muted autoplay preload="metadata" src="${API}api/jobs/video?id=${encodeURIComponent(job.id)}&${video}"></video>` : '<div class="rl-video none">没有录像</div>'}</div>`;
     } else if (running) {
       body = `<div class="rl-rempty">${esc(PHASE_STATUS_TEST[testing.phase] || '准备')}中…</div>`;

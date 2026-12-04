@@ -365,9 +365,12 @@ def test(job_id, step=None):
     job['run'] = str(Path(snapshot).parent)
     step = int(step) if step is not None else _step_of(checkpoint)
     _checkpoint_of(job, step)
+    before = (job.get('tests') or {}).get(str(step)) or {}
+    # a full evaluation of this checkpoint (the run's evaluate phase) stays; a quick test only adds its look
+    full = before.get('evaluation') if not (before.get('evaluation') or {}).get('quick') else None
     job.setdefault('tests', {})[str(step)] = {'step': step, 'status': 'running', 'phase': None, 'pid': None,
                                              'started': time.time(), 'ended': None, 'error': None,
-                                             'evaluation': None, 'video': None}
+                                             'evaluation': full, 'video': None, 'quick': None}
     _save(job)
     with open(JOBS / job['id'] / 'driver.log', 'ab') as log:
         process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'run-test', job['id'], str(step)],
@@ -864,7 +867,12 @@ def drive_test(job_id, step):
                 test['error'] = reason or f'评估失败（退出码 {code}）'
         else:
             test['video'] = _video(text, job)
-            test['evaluation'] = _quick_result(text, job)
+            quick = _quick_result(text, job)
+            # a checkpoint the run evaluated in full keeps that result; the quick look is kept beside it
+            full = test.get('evaluation') if not (test.get('evaluation') or {}).get('quick') else None
+            if full is None and checkpoint == job.get('checkpoint') and job.get('evaluation'):
+                full = job['evaluation']
+            test['evaluation'], test['quick'] = (full, quick) if full else (quick, None)
             if code or not test['video']:
                 test['error'] = test['error'] or reason or _failure(text) or f'录像失败（退出码 {code}）'
         _save(job)
