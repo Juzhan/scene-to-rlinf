@@ -260,6 +260,10 @@ editor.edit_task({{'op': 'reward', 'add': 'alive'}})
 editor.edit_task({{'op': 'reward', 'failure': 7}})
 state = editor.task_state()['reward']
 assert state['alive'] == 10 and state['failure']['value'] == 7, state
+editor.undo_edit()  # the task card writes task.py at once; undo takes it back like a scene edit
+assert editor.task_state()['reward']['failure']['value'] != 7
+editor.redo_edit()
+assert editor.task_state()['reward']['failure']['value'] == 7
 editor.server.stop()
 '''
     result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=120)

@@ -1519,7 +1519,7 @@
     let rows = (training.randomization || []).map((row, index) => {
       if (!kinds[row.kind])  // a property the fields do not cover (a per-body mass, a com): shown, edited in train.yaml
         return `<div class="rl-rrow raw"><span class="rl-rkind">${esc(row.label || row.kind)}</span>
-          <span class="rl-rent">${esc(row.entity)}</span><span></span><span class="rl-rnote">${esc(row.note || '')}</span></div>`;
+          <span class="rl-rent">${esc(row.entity)}</span><span class="rl-rnote">${esc(row.note || '')}</span><span></span></div>`;
       const args = kinds[row.kind].args.map(arg => {
         if (arg.kind === 'choice')
           return dd(arg.choices, row.args[arg.name], value => editTraining({op: 'choice', index, arg: arg.name, value}), {scope: 'rg'});
@@ -1531,8 +1531,8 @@
       }).join('');
       return `<div class="rl-rrow"><span class="rl-rkind">${esc(kinds[row.kind].label)}</span>
         ${dd(entityOptions(row.kind, row), row.entity, value => editTraining({op: 'entity', index, entity: value}), {placeholder: '实体', scope: 'rg'})}
-        <button class="rl-icon sm" data-rand-remove="${index}" title="去掉">${I.x}</button>
-        <div class="rl-rargs">${args}</div></div>`;
+        <div class="rl-rargs">${args}</div>
+        <button class="rl-icon sm" data-rand-remove="${index}" title="去掉">${I.x}</button></div>`;
     }).join('');
     const menu = (training.categories || []).flatMap(category => Object.entries(kinds)
       .filter(([, kind]) => kind.category === category).map(([kind, spec]) => [kind, spec.label, '', category]));
@@ -1874,7 +1874,7 @@
     // a checkpoint can also be tested while the run still trains (a second simulation beside it), one test at a time
     const trainingNow = isLive(job.status) && job.phase === 'train' && !testingOf(job);
     const action = !here || (busyJob(job) && !trainingNow) ? ''
-      : `<button class="rl-btn" data-test-step="${step}"${trainingNow ? ' title="训练继续进行；测试另起一个仿真，占用额外显存"' : ''}>${test ? '重新测试' : '测试'}</button>`;
+      : `<button class="rl-btn" data-test-step="${step}"${trainingNow ? ' title="训练继续进行；测试另跑一两个回合，物理在 CPU 上，只有画面占约 1 GB 显存"' : ''}>${test ? '重新测试' : '测试'}</button>`;
     const head = `<h4>结果${here ? `<span class="rl-psub">第 ${step} 轮${here.full === false ? ' · 仅权重' : ''}</span>` : ''}
       ${track}<span class="rl-psub" title="这次运行存下的权重">${points.length ? `${points.length} 个存档 · ${sizeOf(total)}` : ''}</span>${action}${here && !busyJob(job) && !((jobs && jobs.jobs) || []).some(other => busyJob(other))
         ? `<button class="rl-btn" data-job-from="${step}" title="以这一轮的权重为起点，按项目现在的任务与设置再训练">接着训练</button>` : ''}${here

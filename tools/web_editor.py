@@ -4192,6 +4192,7 @@ class Editor:
         """One edit of the task card: ``op`` ``edit`` (condition ``index``: its ``subject``, ``name``, ``slots`` or
         ``parameters``), ``add`` (another condition), ``remove`` (condition ``index``) or ``task`` (the task's own
         ``parameters``). task.py is written once every condition is complete; a hand-edited file only with ``force``."""
+        self.checkpoint()
         current = copy.deepcopy(self._task_current())
         op, conditions = request.get('op', 'edit'), current['conditions']
         values = current.setdefault('parameters', {})
@@ -6275,11 +6276,16 @@ class Editor:
                     'labels': dict(self.labels), 'parameters': dict(self.parameters),
                     'pending': copy.deepcopy(self.pending), 'train': self.train_role,
                     'observations': frozenset(key for key, on in self.observation_enabled.items() if on),
-                    'selected': self.selected}
+                    'selected': self.selected, 'task': self._task_text(), 'task_draft': copy.deepcopy(self.task_draft)}
+
+    def _task_text(self):
+        """task.py as written now (the task card writes it at once; undo restores it with the scene)."""
+        path = self.task_file() if self.target is not None else None
+        return path.read_text() if path is not None and path.is_file() else None
 
     @staticmethod
     def same_state(a, b):
-        plain = ('text', 'labels', 'parameters', 'pending', 'train', 'observations')
+        plain = ('text', 'labels', 'parameters', 'pending', 'train', 'observations', 'task', 'task_draft')
         if any(a[key] != b[key] for key in plain) or a['nodes'].keys() != b['nodes'].keys():
             return False
         return all(np.allclose(a['nodes'][key], b['nodes'][key], atol=1e-9) for key in a['nodes'])
@@ -6328,6 +6334,10 @@ class Editor:
         state = source.pop()
         target.append(current)
         self.undo_tag, self.open_section = None, None
+        if state['task'] != current['task'] and state['task'] is not None:
+            self.task_file().write_text(state['task'])
+        self.task_draft = copy.deepcopy(state['task_draft'])
+        self.panel_revision += 1
         if state['text'] != self.disk_text:
             # Structural edits were applied to the working copy when made; undoing restores it too.
             temporary = self.scene.with_name(f'.{self.scene.name}.undo')
