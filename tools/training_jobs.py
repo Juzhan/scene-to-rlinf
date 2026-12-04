@@ -665,12 +665,66 @@ def _reward_label(tag):
     return KINDS[kind]['label'] + (f' · {half.group(1)}{unit} 减半' if half else '') + (f' ({count.group(1)})' if count else '')
 
 
+# The training log's per-epoch metric table (RLinf prints it as each epoch ends): its sections are the TensorBoard
+# prefixes. TensorBoard's writer flushes its file only every two minutes, so until it does the log is what is known.
+_SECTIONS = {'Time': 'time/', 'Environment': 'env/', 'Rollout': 'rollout/', 'Training/Actor': 'train/',
+             'Training/Critic': 'train/'}
+_ANSI_LOG = re.compile(r'\x1b\[[0-9;]*m')
+_CELL = re.compile(r'([\w./-]+)=(-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(?=\s*│|\s*$)')
+_LOGGED = {}  # train log path -> {'offset', 'step', 'section', 'points': {tag: [(step, value)]}}
+
+
+def _log_scalars(job):
+    """``{tag: [(step, value)]}`` from the train log's metric tables, read on from where the last call stopped.
+    A table of ``Global Step: n/N`` is step n - 1 in TensorBoard; a value the table cut short (``…``) is left out."""
+    log = _phase_log(job['id'], 'train')
+    if not log.is_file():
+        return {}
+    state = _LOGGED.setdefault(str(log), {'offset': 0, 'step': None, 'section': None, 'points': {}})
+    size = log.stat().st_size
+    if size < state['offset']:  # rewritten: start over
+        state.update(offset=0, step=None, section=None, points={})
+    with open(log, 'rb') as handle:
+        handle.seek(state['offset'])
+        data = handle.read()
+    end = data.rfind(b'\n') + 1  # whole lines only; the rest waits for the next call
+    state['offset'] += end
+    for line in _ANSI_LOG.sub('', data[:end].decode(errors='replace')).splitlines():
+        found = TRAIN_STEP.search(line)
+        if found:
+            state['step'], state['section'] = int(found.group(1)) - 1, None
+            continue
+        heading = re.match(r'[├╭]─+\s*([\w/]+)\s*─+[┤╮]', line)
+        if heading:
+            state['section'] = heading.group(1)
+            continue
+        if line.startswith('╰'):
+            state['section'] = None
+            continue
+        prefix = _SECTIONS.get(state['section'])
+        if prefix is None or state['step'] is None or not line.startswith('│'):
+            continue
+        for name, value in _CELL.findall(line):
+            state['points'].setdefault(prefix + name, []).append((state['step'], float(value)))
+    return state['points']
+
+
 def curves(job, group='overview', limit=300):
     """``{groups: [[key, label, count]], group, items: [{tag, label, points: [[step, value]]}]}`` of the run's
-    TensorBoard scalars in one group (read in place; ``limit`` points per curve, the last one always kept)."""
+    scalars in one group: TensorBoard's (read in place), continued by the epochs the train log already shows and
+    TensorBoard has not written yet (``limit`` points per curve, the last one always kept)."""
     run = job.get('run')
     events = _scalars(run) if run and (Path(run) / 'tensorboard').is_dir() else None
-    tags = events.Tags().get('scalars', []) if events else []
+    written = {tag: [(event.step, event.value) for event in events.Scalars(tag)]
+               for tag in (events.Tags().get('scalars', []) if events else [])}
+    series = dict(written)
+    if job.get('phases', {}).get('train'):
+        for tag, points in _log_scalars(job).items():
+            last = written[tag][-1][0] if written.get(tag) else -1
+            newer = [point for point in points if point[0] > last]
+            if newer:
+                series[tag] = written.get(tag, []) + newer
+    tags = list(series)
     grouped = {key: [] for key, _ in CURVE_GROUPS}
     for tag in tags:
         if _group_of(tag):
@@ -683,7 +737,7 @@ def curves(job, group='overview', limit=300):
     group = group if grouped.get(group) else next((key for key, _ in CURVE_GROUPS if grouped[key]), 'overview')
     items = []
     for tag in grouped[group]:
-        points = [(event.step, event.value) for event in events.Scalars(tag)]
+        points = series[tag]
         stride = max(1, -(-len(points) // limit))
         kept = points[::stride]
         if points and kept[-1] != points[-1]:

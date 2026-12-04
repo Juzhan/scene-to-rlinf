@@ -236,4 +236,41 @@ def test_a_run_can_start_from_the_weights_another_saved(jobs, tmp_path, monkeypa
         training_jobs.start('demo', server='far', init={'job': source, 'step': 4})
 
 
+_TABLE = """╭──────╮
+├──── Metric Table ────┤
+│ Global Step:    {n}/9 │ Progress: ░░ │   0.1%                                 │
+├──── Time ────┤
+│step=3.166                             │sync_weights=0.0…                      │
+├──── Environment ────┤
+│return=-7.5                            │success_once={s}                      │
+│task/reward/air_time=-0.03             │                                       │
+├──── Training/Actor ────┤
+│actor/approx_kl=0.040                  │                                       │
+╰──────╯
+"""
+
+
+def test_curves_show_the_epochs_the_log_has_before_tensorboard_writes_them(jobs, monkeypatch):
+    """TensorBoard's file is flushed only every two minutes; the train log's metric table has each epoch at once."""
+    job = _job()
+    log = training_jobs._phase_log('j1', 'train')
+    log.write_text(_TABLE.format(n=1, s=0.0) + 'noise\n' + _TABLE.format(n=2, s=0.5))
+    found = training_jobs.curves(job, 'overview')
+    assert {item['tag']: item['points'] for item in found['items']}['env/success_once'] == [[0, 0.0], [1, 0.5]]
+    assert ['reward', '奖励', 1] in found['groups'] and ['time', '耗时', 1] in found['groups']  # a cut value is left out
+    assert training_jobs.curves(job, 'train')['items'][0]['tag'] == 'train/actor/approx_kl'
+    with open(log, 'a') as handle:  # read on from where it stopped
+        handle.write(_TABLE.format(n=3, s=1.0))
+    points = {item['tag']: item['points'] for item in training_jobs.curves(job, 'overview')['items']}
+    assert points['env/success_once'][-1] == [2, 1.0]
+    # what TensorBoard has written comes from it; the log only adds the later epochs
+    events = type('E', (), {'Tags': lambda self: {'scalars': ['env/success_once']},
+                            'Scalars': lambda self, tag: [type('P', (), {'step': 0, 'value': .25})()]})()
+    monkeypatch.setattr(training_jobs, '_scalars', lambda run: events)
+    run = jobs / 'tensorboard'
+    run.mkdir(parents=True)
+    points = {item['tag']: item['points'] for item in training_jobs.curves({**job, 'run': str(jobs)}, 'overview')['items']}
+    assert points['env/success_once'] == [[0, .25], [1, .5], [2, 1.0]]
+
+
 pytestmark = pytest.mark.group_core

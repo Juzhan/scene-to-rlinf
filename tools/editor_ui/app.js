@@ -1840,7 +1840,11 @@
     const curves = (found.groups || []).length ? `<section class="rl-tcard rl-curves"><h4>曲线<span class="rl-curvehead" data-curvehead></span>
         <span class="rl-cright"><span data-curvezoom></span><span class="rl-clbl">平滑</span>${nf('smooth', smoothStart, {step: 0.05, digits: 2})}
         <button class="rl-btn" data-job-board title="这个项目的全部运行，可对比">TensorBoard</button></span></h4>
-      <div class="rl-charts" data-chartbox></div></section>` : '';
+      <div class="rl-charts" data-chartbox></div></section>`
+      // training but nothing logged yet: the environments are still starting, the first epoch's numbers come next
+      : job.phases && job.phases.train && ['pending', 'running'].includes(job.phases.train.status) && busyJob(job)
+        ? `<section class="rl-tcard rl-curves"><h4>曲线</h4><div class="rl-rempty">${job.phases.train.status === 'running'
+          ? '正在启动仿真和训练进程，第一轮训练结束后出现曲线（通常 1–2 分钟）' : '训练开始后出现曲线'}</div></section>` : '';
     const phaseLabel = job.log_label || (phases.find(([key]) => key === job.log_phase) || [])[1] || '';
     // Folded by default (its last line shows); opened or folded by its title, remembered by the browser.
     const lastLine = (job.log || '').trimEnd().split('\n').pop() || '';
