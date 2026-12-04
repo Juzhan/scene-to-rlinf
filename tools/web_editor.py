@@ -4523,7 +4523,8 @@ class Editor:
             if runs:
                 last = runs[0]
                 card['run'] = {'status': last['status'], 'when': last['created'], 'server': last.get('server'),
-                               'success': (last.get('evaluation') or {}).get('success_once')}
+                               'success': (last.get('evaluation') or {}).get('success_once')
+                               if training_jobs.task_has_success(last) else None}
             projects.append({**card, 'path': str(scene), 'current': scene.resolve() == current,
                              'modified': scene.stat().st_mtime})
         projects.sort(key=lambda card: -max(card['modified'], (card.get('run') or {}).get('when') or 0))

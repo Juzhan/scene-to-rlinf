@@ -24,6 +24,7 @@ def parse_options(arguments, operation):
     parser.add_argument("--steps", type=int, default=600)
     parser.add_argument("--actions", choices=("hold", "zero", "random", "policy"),
                         help="hold (default): repeat the executor's initial action (its initial pose); zero: all-zero actions")
+    parser.add_argument("--episodes", type=int, help="Stop once this many episodes have ended (--steps still caps it)")
     parser.add_argument("--random-scale", type=float, default=0.1)
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--snapshot", type=Path, help="Use a saved project's frozen source (handled by run.py)")
@@ -40,6 +41,8 @@ def parse_options(arguments, operation):
         parser.error("--num-envs must be between 1 and 16")
     if options.steps < 0 or (operation == "record" and options.steps == 0):
         parser.error("--steps must be positive; only view accepts 0 for continuous preview")
+    if options.episodes is not None and options.episodes < 1:
+        parser.error("--episodes must be positive")
     if not math.isfinite(options.random_scale) or not 0 < options.random_scale <= 1:
         parser.error("--random-scale must be finite and in (0, 1]")
     for vector in (options.camera_eye, options.camera_target):
@@ -221,9 +224,16 @@ def preview(cfg, options, *, recording):
                                        codec="libx264", macro_block_size=1)
             report["video"] = str(video)
         print(f"Preview ready: actions={options.actions}, envs={options.num_envs}, output={destination}", flush=True)
+        # Each episode that ends: how (the task's success / failure at its last step, else its time ran out), its return
+        # (the rewards as the environment pays them, × step_dt) and length.
+        returns = torch.zeros(options.num_envs, device=environment.device)
+        lengths = torch.zeros(options.num_envs, dtype=torch.long, device=environment.device)
+        report["episodes"] = []
         with torch.inference_mode():
             while (application is None or application.is_running()) and not stop_requested:
                 if options.steps and report["steps"] >= options.steps:
+                    break
+                if options.episodes and len(report["episodes"]) >= options.episodes:
                     break
                 if application is not None and native.sim.is_stopped():
                     break
@@ -263,6 +273,18 @@ def preview(cfg, options, *, recording):
                 states = checked_states(observations, options.num_envs, parameters.obs_dim, adapter)
                 if not torch.isfinite(rewards).all():
                     raise ValueError("Non-finite preview rewards")
+                returns += rewards.reshape(-1).to(returns.dtype)
+                lengths += 1
+                if bool(dones.any()):
+                    outcome = (getattr(native, "extras", None) or {}).get("metrics") or {}
+                    for index in torch.nonzero(dones.reshape(-1)).reshape(-1).tolist():
+                        flag = lambda name: bool(torch.as_tensor(outcome[name]).reshape(-1)[index]) if name in outcome else None
+                        success, failure = flag("success"), flag("failure")
+                        report["episodes"].append({
+                            "end": "success" if success else "failure" if failure else
+                                   "timeout" if bool(truncated.reshape(-1)[index]) else "ended",
+                            "return": round(float(returns[index]), 4), "steps": int(lengths[index])})
+                        returns[index], lengths[index] = 0, 0
                 report["steps"] += 1
                 report["resets"] += int((terminated | truncated).sum())
                 report["terminated"] += int(terminated.sum())
@@ -283,7 +305,8 @@ def preview(cfg, options, *, recording):
                     remaining = native.step_dt - (time.monotonic() - started)
                     if remaining > 0:
                         time.sleep(remaining)
-        report["status"] = "completed" if options.steps and report["steps"] == options.steps else "stopped"
+        report["status"] = "completed" if (options.steps and report["steps"] == options.steps) or (
+            options.episodes and len(report["episodes"]) >= options.episodes) else "stopped"
         report["simulated_seconds"] = report["steps"] * native.step_dt
     except BaseException as error:
         report["error"] = repr(error)

@@ -54,11 +54,33 @@ def _load(job_id):
     return json.loads(path.read_text())
 
 
+def _test_progress(test):
+    """How far a checkpoint's test has come: a later start (重新测试) first, then its status, phase and results."""
+    status = {'running': 0, 'stopping': 1}.get(test.get('status'), 2)
+    phase = {'evaluate': 1, 'record': 2}.get(test.get('phase'), 0)
+    return (test.get('started') or 0, status, phase, bool(test.get('evaluation')), bool(test.get('video')))
+
+
 def _save(job):
+    """Write the record. A run's driver and a test of one of its checkpoints (边训练边测试) each save their own copy:
+    under a lock, the tests on disk are merged in, each checkpoint's furthest along kept, so neither undoes the other."""
+    import fcntl
     path = _path(job['id'])
-    temporary = path.with_name('.job.json.tmp')
-    temporary.write_text(json.dumps(job, indent=2, ensure_ascii=False) + '\n')
-    os.replace(temporary, path)
+    with open(path.with_name('.lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            disk = json.loads(path.read_text()).get('tests') or {}
+        except (OSError, ValueError):
+            disk = {}
+        tests = dict(job.get('tests') or {})
+        for step, theirs in disk.items():
+            if step not in tests or _test_progress(theirs) > _test_progress(tests[step]):
+                tests[step] = theirs
+        if tests:
+            job['tests'] = tests
+        temporary = path.with_name('.job.json.tmp')
+        temporary.write_text(json.dumps(job, indent=2, ensure_ascii=False) + '\n')
+        os.replace(temporary, path)
 
 
 def _alive(pid):
@@ -157,9 +179,10 @@ def adopt(project, settle=120.0):
                'progress': None, 'tests': {}, 'camera': None})
 
 
-def command(job, phase, checkpoint=None):
+def command(job, phase, checkpoint=None, episodes=None):
     """The run.py command of a phase, as a person would type it (``run.sh`` picks the interpreter the same way);
-    evaluate and record use ``checkpoint`` (default: the training's last)."""
+    evaluate and record use ``checkpoint`` (default: the training's last). A record of ``episodes`` (a quick test)
+    runs until that many episodes have ended, at most their full length."""
     project = job['project']
     if phase == 'check':
         return ['bash', 'run.sh', 'check', project]
@@ -185,8 +208,56 @@ def command(job, phase, checkpoint=None):
     view = job.get('camera') or {}
     camera = [*('--camera-eye', *(f'{float(value):.3f}' for value in view['eye'])),
               *('--camera-target', *(f'{float(value):.3f}' for value in view['target']))] if view.get('eye') else []
+    if episodes:
+        steps = episodes * (_episode_steps(job) or RECORD_STEPS) + 1
+        # One environment needs no GPU for its physics: on the CPU it leaves a training run beside it its GPU (only the
+        # picture is drawn there, ~1 GB). Isaac Lab 3's Newton runs there; mjlab is not checked on the CPU yet.
+        device = ['env.train.init_params.device=cpu'] if _backend(job) == 'isaaclab3' else []
+        return ['bash', 'run.sh', 'record', project, '--snapshot', snapshot, '--actions', 'policy',
+                '--checkpoint', checkpoint, '--episodes', str(episodes), '--steps', str(steps), *camera, *device]
     return ['bash', 'run.sh', 'record', project, '--snapshot', snapshot, '--actions', 'policy',
             '--checkpoint', checkpoint, '--steps', str(RECORD_STEPS), *camera]
+
+
+def _backend(job):
+    """The simulator backend the run's recipe names (env.train.init_params.backend), isaaclab3 when it names none."""
+    try:
+        import yaml
+        recipe = yaml.safe_load((Path(job['snapshot']) / 'train.yaml').read_text()) or {}
+        return recipe['env']['train']['init_params'].get('backend') or 'isaaclab3'
+    except (OSError, KeyError, TypeError, AttributeError):
+        return 'isaaclab3'
+
+
+def _episode_steps(job):
+    """The longest an episode of the run's recipe lasts (env.train.max_episode_steps of its snapshot), or None."""
+    try:
+        import yaml
+        recipe = yaml.safe_load((Path(job['snapshot']) / 'train.yaml').read_text()) or {}
+        return int(recipe['env']['train']['max_episode_steps'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+QUICK_STEPS = 600  # a quick test watches two episodes when they are this short, one when longer
+
+
+def _quick_result(text, job=None):
+    """A quick test's outcome from the record's report: ``{episodes: [{end, return, steps}], success_once, fail_once,
+    return, episode_len, num_trajectories, quick}`` in the evaluation's terms, or None."""
+    found = re.findall(r'^Report: (\S+)', text, re.M)
+    try:
+        episodes = json.loads(Path(_here(job, found[-1])).read_text()).get('episodes') if found else None
+    except (OSError, ValueError):
+        episodes = None
+    if not episodes:
+        return None
+    count = len(episodes)
+    mean = lambda values: sum(values) / count
+    return {'episodes': episodes, 'num_trajectories': count, 'quick': True,
+            'success_once': mean([item['end'] == 'success' for item in episodes]),
+            'fail_once': mean([item['end'] == 'failure' for item in episodes]),
+            'return': mean([item['return'] for item in episodes]), 'episode_len': mean([item['steps'] for item in episodes])}
 
 
 # ------------------------------------------------------------------------------------------------------------ start
@@ -251,7 +322,10 @@ def checkpoints(job):
 
 
 def _checkpoint_of(job, step):
-    found = [folder for folder in Path(job['run']).glob(f'*/checkpoints/global_step_{int(step)}')
+    run = job.get('run') or (str(Path(_trained(job)[0]).parent) if _trained(job)[0] else None)
+    if not run:
+        raise ValueError(f'第 {step} 轮没有存下的权重')
+    found = [folder for folder in Path(run).glob(f'*/checkpoints/global_step_{int(step)}')
              if (folder / 'actor' / 'model_state_dict' / 'full_weights.pt').is_file()]
     if not found:
         raise ValueError(f'第 {step} 轮没有存下的权重')
@@ -263,13 +337,19 @@ def test(job_id, step=None):
     part way), in the background; the result is the run's ``tests[step]``."""
     job = _settled(_load(job_id))
     busy = _busy(job['project'])
-    if busy:
+    training = job['status'] in RUNNING and job.get('phase') == 'train'
+    if busy and not (busy == job_id and training and not _testing(job['project'])):
         raise ValueError(f'{job["project"]} 有训练或测试在进行（{busy}）；等它结束或先停止')
-    job['snapshot'], job['checkpoint'] = _trained(job)
-    if not job['checkpoint']:
+    snapshot, checkpoint = _trained(job)
+    if not checkpoint:
         raise ValueError('这次运行没有存下检查点，不能测试')
-    job['run'] = str(Path(job['snapshot']).parent)
-    step = int(step) if step is not None else _step_of(job['checkpoint'])
+    if training:  # a second simulation beside the training: only when the GPU has room for it
+        _room_for_test(job, snapshot)
+    else:  # the run's own result is its last checkpoint; while it trains that is not decided yet
+        job['snapshot'], job['checkpoint'] = snapshot, checkpoint
+    job['snapshot'] = job.get('snapshot') or snapshot
+    job['run'] = str(Path(snapshot).parent)
+    step = int(step) if step is not None else _step_of(checkpoint)
     _checkpoint_of(job, step)
     job.setdefault('tests', {})[str(step)] = {'step': step, 'status': 'running', 'phase': None, 'pid': None,
                                              'started': time.time(), 'ended': None, 'error': None,
@@ -282,6 +362,32 @@ def test(job_id, step=None):
     job['tests'][str(step)]['pid'] = process.pid
     _save(job)
     return job
+
+
+def _testing(project):
+    """The run of ``project`` with a test going on, or None."""
+    return next((other['id'] for other in jobs(project)
+                 if any(test['status'] in ('running', 'stopping') for test in other.get('tests', {}).values())), None)
+
+
+QUICK_TEST_MB = 1536  # a quick test on the CPU (isaaclab3) still draws its picture on the GPU: ~1.1 GB measured
+
+
+def _room_for_test(job, snapshot):
+    """Raise when a quick test would not fit beside the training in GPU memory: ~1.5 GB when its physics runs on the
+    CPU (isaaclab3), else what every run of the project takes regardless of its environments (memory_need's fixed
+    part), against the GPU with most room."""
+    if _server(job):
+        return
+    if _backend({**job, 'snapshot': snapshot}) == 'isaaclab3':
+        needed = QUICK_TEST_MB
+    else:
+        need = memory_need(job['project'], job.get('envs') or 1)
+        needed = need['base_mb'] if need else None
+    free = max((gpu['free_mb'] for gpu in gpu_status()), default=None)
+    if needed and free is not None and needed > free * .92:
+        raise ValueError(f'显存不够边训练边测试：空闲 {free / 1024:.1f} GB，测试约需 {needed / 1024:.1f} GB；'
+                         '等训练结束再测，或关掉占用显卡的程序')
 
 
 def _step_of(checkpoint):
@@ -711,15 +817,24 @@ def _keep_pulling(job, every=20):
 
 
 def drive_test(job_id, step):
-    """The process of ``test``: evaluate, then record, the run's checkpoint of ``step``."""
+    """The process of ``test``: a quick look at the run's checkpoint of ``step`` -- one simulation, one environment,
+    recorded until one episode (two when they are short) has ended, its outcome read from the record. The full
+    evaluation (many environments) is the run's own evaluate phase."""
     job = _load(job_id)
     key = str(int(step))
     checkpoint = _checkpoint_of(job, step)
-    for phase in ('evaluate', 'record'):
+    for _ in range(60):  # a checkpoint the training is still writing: wait until it is left alone
+        if time.time() - Path(checkpoint).stat().st_mtime > 5:
+            break
+        time.sleep(1)
+    for phase in ('record',):
         job = _load(job_id)
-        job['tests'][key].update(phase=phase, pid=os.getpid())
+        job['tests'][key].update(phase=phase, pid=os.getpid(), quick=True)
         _save(job)
-        code, text, reason = _execute(command(job, phase, checkpoint), _test_log(job_id, key, phase), job, f'test_{key}_{phase}')
+        run_job = {**job, 'snapshot': job.get('snapshot') or _trained(job)[0]}
+        episodes = 2 if (_episode_steps(run_job) or QUICK_STEPS) <= QUICK_STEPS else 1
+        code, text, reason = _execute(command(run_job, phase, checkpoint, episodes=episodes),
+                                      _test_log(job_id, key, phase), job, f'test_{key}_{phase}')
         job = _load(job_id)
         pull(job)
         test = job['tests'][key]
@@ -735,12 +850,13 @@ def drive_test(job_id, step):
                 test['error'] = reason or f'评估失败（退出码 {code}）'
         else:
             test['video'] = _video(text, job)
+            test['evaluation'] = _quick_result(text, job)
             if code or not test['video']:
                 test['error'] = test['error'] or reason or f'录像失败（退出码 {code}）'
         _save(job)
     test.update(status='failed' if test['error'] and not test['evaluation'] else 'done', phase=None, ended=time.time())
-    if checkpoint == job.get('checkpoint'):
-        job['evaluation'], job['video'] = test['evaluation'] or job.get('evaluation'), test['video'] or job.get('video')
+    if checkpoint == job.get('checkpoint'):  # the run's own result stays its full evaluation; the video is the newest
+        job['video'] = test['video'] or job.get('video')
     _save(job)
     return 0 if test['status'] == 'done' else 1
 
@@ -912,6 +1028,59 @@ def _log_scalars(job):
     return state['points']
 
 
+# A task that can succeed says so: Task = compose(...), or ``success`` in what evaluate returns. A tracking task (follow
+# commands, only fail by falling) has no success: its success rate is 0 by design and its overview is the task's own
+# metrics instead.
+_SUCCEEDS = re.compile(r"""['"]success['"]\s*[:\]]|\bcompose\(|\bsuccess\s*=""")
+_SUCCEEDS_SEEN = {}
+
+
+def task_has_success(job):
+    """Whether the task a job trains on can succeed (read from its snapshot's task.py, else the project's); True when
+    there is no task.py to read."""
+    files = []
+    snapshot = job.get('snapshot') or (_trained(job)[0] if job.get('phases', {}).get('train') else None)
+    if snapshot:
+        try:
+            package = json.loads((Path(snapshot) / 'manifest.json').read_text())['package']
+            files.append(Path(snapshot) / 'source' / package / 'task.py')
+        except (OSError, ValueError, KeyError):
+            pass
+    if job.get('project'):
+        files.append(ROOT / 'projects' / job['project'] / 'task.py')
+    for path in files:
+        try:
+            stamp = path.stat().st_mtime
+        except OSError:
+            continue
+        if _SUCCEEDS_SEEN.get(str(path), (None,))[0] != stamp:
+            _SUCCEEDS_SEEN[str(path)] = (stamp, bool(_SUCCEEDS.search(path.read_text(errors='replace'))))
+        return _SUCCEEDS_SEEN[str(path)][1]
+    return True
+
+
+# A task metric's name in words: its last part is the unit (``_m``, ``_rad``, ``_m_s``, ``_rad_s``, ``_s``).
+_METRIC_WORDS = (('ee_position_error', '末端位置误差'), ('ee_orientation_error', '末端朝向误差'),
+                 ('lin_vel_xy_error', '线速度误差'), ('ang_vel_z_error', '转向角速度误差'), ('base_height', '机身高度'),
+                 ('distance', '距离'), ('heading', '朝向差'), ('held', '保持时长'), ('angle_error', '角度误差'),
+                 ('outside', '离区域'), ('angle', '夹角'))
+_METRIC_UNITS = (('_rad_s', 'rad/s'), ('_m_s', 'm/s'), ('_rad', 'rad'), ('_m', 'm'), ('_s', 's'))
+
+
+def _metric_label(tag):
+    """``env/task/ee_position_error_m`` -> ``末端位置误差 (m)``; None for a name it does not know."""
+    if not tag.startswith('env/task/') or tag.startswith('env/task/reward'):
+        return None
+    name = tag[len('env/task/'):]
+    word = next((said for key, said in _METRIC_WORDS if name.startswith(key)), None)
+    if word is None:
+        return None
+    rest = name[len(next(key for key, said in _METRIC_WORDS if name.startswith(key))):]
+    unit = next((said for key, said in _METRIC_UNITS if rest.startswith(key)), None)
+    count = re.search(r'_(\d+)$', rest)
+    return word + (f' ({unit})' if unit else '') + (f' {count.group(1)}' if count else '')
+
+
 def curves(job, group='overview', limit=300):
     """``{groups: [[key, label, count]], group, items: [{tag, label, points: [[step, value]]}]}`` of the run's
     scalars in one group: TensorBoard's (read in place), continued by the epochs the train log already shows and
@@ -933,6 +1102,12 @@ def curves(job, group='overview', limit=300):
         if _group_of(tag):
             grouped[_group_of(tag)].append(tag)
     grouped['overview'] = [tag for tag, _ in OVERVIEW if tag in grouped['overview']]
+    if grouped['overview'] and not task_has_success(job):  # no success rate: how well it tracks, from its metrics
+        own = [tag for tag in tags if tag.startswith('env/task/') and not tag.startswith(('env/task/reward', 'env/task/reward_'))]
+        rank = lambda tag: (0 if 'position' in tag else 1 if 'lin_vel' in tag else 2, tag)
+        errors = sorted((tag for tag in own if 'error' in tag), key=rank)[:2]
+        grouped['overview'] = [tag for tag in ('env/return', 'env/fail_once') if tag in tags] + errors + \
+            [tag for tag in ('env/episode_len', 'env/reward') if tag in tags]
     if not grouped['overview']:  # no episode has ended yet (short runs): the sampled reward says how it goes
         grouped['overview'] = [tag for tag in ('rollout/rewards', 'rollout/returns_mean') if tag in tags]
     for key in ('reward', 'task', 'train', 'rollout', 'time'):
@@ -949,7 +1124,7 @@ def curves(job, group='overview', limit=300):
         kept = points[::stride]
         if points and kept[-1] != points[-1]:
             kept.append(points[-1])
-        label = LABELS.get(tag) or _reward_label(tag) or tag.split('/', 1)[1].replace('task/', '', 1)
+        label = LABELS.get(tag) or _reward_label(tag) or _metric_label(tag) or tag.split('/', 1)[1].replace('task/', '', 1)
         item = {'tag': tag, 'label': label, 'points': [[step, round(value, 6)] for step, value in kept]}
         if tag.startswith('env/') and tag != 'env/num_trajectories' and episodes:
             item['episodes'] = [int(episodes.get(step) or 0) for step, _ in kept]
@@ -962,9 +1137,11 @@ def detail(job_id, log_lines=60, group='overview'):
     """A job with what the page shows: training progress, one group of curves and the current (or last) phase's log
     tail."""
     job = _settled(_load(job_id))
+    job['has_success'] = task_has_success(job)
     found = [job.get('evaluation') or {}, *((test.get('evaluation') or {}) for test in job.get('tests', {}).values())]
-    job['reward_labels'] = {key: _reward_label('env/' + key) for result in found for key in result
-                            if key.startswith('task/reward/')}
+    job['reward_labels'] = {key: _reward_label('env/' + key) or _metric_label('env/' + key) for result in found
+                            for key in result if key.startswith('task/') and (_reward_label('env/' + key)
+                                                                              or _metric_label('env/' + key))}
     if not job.get('run') and _trained(job)[0]:  # still training: the run folder is named in its log already
         job['run'] = str(Path(_trained(job)[0]).parent)
     running = next((test for test in job.get('tests', {}).values() if test['status'] in ('running', 'stopping')), None)

@@ -96,8 +96,13 @@ def test_any_checkpoint_a_run_kept_can_be_tested_also_of_a_stopped_run(jobs, mon
     training_jobs._save(job)
     training_jobs._phase_log('j1', 'train').write_text(f'Frozen project: {run / "snapshot"}\n')
     used = []
-    monkeypatch.setattr(training_jobs, 'command', lambda job, phase, checkpoint=None: used.append(checkpoint) or _script(
-        "print(\"{'eval/success_once': 0.5}\")"))
+    report = run / 'report.json'  # the record's: how its episodes ended
+    report.write_text(json.dumps({'episodes': [{'end': 'success', 'return': 3.0, 'steps': 100},
+                                               {'end': 'timeout', 'return': 1.0, 'steps': 300}]}))
+    (run / 'snapshot').mkdir(parents=True, exist_ok=True)
+    (run / 'snapshot' / 'train.yaml').write_text('env:\n  train:\n    max_episode_steps: 300\n')
+    monkeypatch.setattr(training_jobs, 'command', lambda job, phase, checkpoint=None, episodes=None: used.append(
+        (phase, checkpoint, episodes)) or _script(f"print('Report: {report}')"))
     with monkeypatch.context() as patched:  # the test's process: this one, so it counts as running
         patched.setattr(training_jobs.subprocess, 'Popen', lambda *args, **kwargs: type('P', (), {'pid': os.getpid()})())
         job = training_jobs.test('j1', 5)
@@ -106,8 +111,12 @@ def test_any_checkpoint_a_run_kept_can_be_tested_also_of_a_stopped_run(jobs, mon
     assert [(item['step'], item['full']) for item in training_jobs.checkpoints(job)] == [(5, False), (10, True)]
     assert training_jobs.drive_test('j1', 5) == 0
     job = training_jobs.detail('j1')
-    assert [path for path in used if path] == [str(run / 'demo/checkpoints/global_step_5/actor/model_state_dict/full_weights.pt')] * 2
-    assert job['tests']['5']['evaluation'] == {'success_once': 0.5} and job['tests']['5']['status'] == 'done'
+    # a quick look: one record, one environment, two episodes as they are short
+    assert [call for call in used if call[2]] == [  # (the page also lists the commands of the run's phases)
+        ('record', str(run / 'demo/checkpoints/global_step_5/actor/model_state_dict/full_weights.pt'), 2)]
+    result = job['tests']['5']['evaluation']
+    assert (result['num_trajectories'], result['success_once'], result['fail_once'], result['return'], result['quick']) == \
+        (2, .5, 0, 2.0, True) and job['tests']['5']['status'] == 'done'
     assert job['evaluation'] is None  # the last checkpoint's result is the run's own
     with pytest.raises(ValueError, match='第 7 轮没有存下的权重'):
         training_jobs.test('j1', 7)
@@ -343,6 +352,83 @@ def test_a_training_phase_records_the_most_gpu_memory_its_processes_took(tmp_pat
     process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(.7)'])
     assert training_jobs._watch(process, log, usage=usage, every=.2) == (0, None)
     assert usage['peak'] == 2200
+
+
+def test_a_task_without_success_shows_how_well_it_tracks_instead_of_a_success_rate(jobs, tmp_path, monkeypatch):
+    """A tracking task (follow commands, only fail by falling) has no success: its success rate is 0 by design."""
+    monkeypatch.setattr(training_jobs, 'ROOT', tmp_path)
+    task = tmp_path / 'projects' / 'demo' / 'task.py'
+    task.parent.mkdir(parents=True)
+    task.write_text("def evaluate(obs):\n    return {'reward': r, 'failure': fallen, 'metrics': {}}  # no success here\n")
+    job = _job()
+    tags = {'env/success_once': .0, 'env/return': 5., 'env/fail_once': .0, 'env/episode_len': 1000.,
+            'env/task/ang_vel_z_error_rad_s': .1, 'env/task/ee_position_error_m': .05, 'env/task/lin_vel_xy_error_m_s': .09,
+            'env/task/base_height_m': .3, 'env/task/reward_torques': -1.}
+    events = type('E', (), {'Tags': lambda self: {'scalars': list(tags)},
+                            'Scalars': lambda self, tag: [type('P', (), {'step': 0, 'value': tags[tag]})()]})()
+    monkeypatch.setattr(training_jobs, '_scalars', lambda run: events)
+    (jobs / 'tensorboard').mkdir(parents=True)
+    job['run'] = str(jobs)
+    assert not training_jobs.task_has_success(job)
+    shown = [item['label'] for item in training_jobs.curves(job, 'overview')['items']]
+    assert shown == ['回报', '失败率', '末端位置误差 (m)', '线速度误差 (m/s)', '回合长度'], shown
+    task.write_text('from shared.tasks import Near, compose\nTask = compose(Near("dog", "goal"))\n')
+    assert training_jobs.task_has_success(job)
+    assert training_jobs.curves(job, 'overview')['items'][0]['label'] == '成功率'
+
+
+def test_a_checkpoint_can_be_tested_while_its_run_still_trains(jobs, monkeypatch):
+    """边训练边测试: one test at a time, beside the training; it does not decide the run's own result."""
+    run = jobs
+    weights = run / 'demo' / 'checkpoints' / 'global_step_5' / 'actor' / 'model_state_dict'
+    weights.mkdir(parents=True)
+    (weights / 'full_weights.pt').write_bytes(b'w')
+    job = _job()
+    job.update(status='running', phase='train', pid=os.getpid(), envs=1024)
+    job['phases']['train']['status'] = 'running'
+    training_jobs._save(job)
+    training_jobs._phase_log('j1', 'train').write_text(f'Frozen project: {run / "snapshot"}\n')
+    monkeypatch.setattr(training_jobs, 'adopt', lambda project, settle=120.0: None)
+    monkeypatch.setattr(training_jobs, 'gpu_status', lambda: [{'free_mb': 1000, 'apps': []}])  # < the ~1.5 GB it needs
+    with pytest.raises(ValueError, match='显存不够边训练边测试'):
+        training_jobs.test('j1', 5)
+    monkeypatch.setattr(training_jobs, 'gpu_status', lambda: [{'free_mb': 9000, 'apps': []}])
+    with monkeypatch.context() as patched:  # the test's process: this one, so it counts as running
+        patched.setattr(training_jobs.subprocess, 'Popen', lambda *args, **kwargs: type('P', (), {'pid': os.getpid()})())
+        tested = training_jobs.test('j1', 5)
+        with pytest.raises(ValueError, match='有训练或测试在进行'):  # still one test at a time
+            training_jobs.test('j1', 5)
+    assert tested['tests']['5']['status'] == 'running' and tested['checkpoint'] is None
+
+
+def test_the_run_and_a_test_saving_their_own_copies_do_not_undo_each_other(jobs):
+    job = _job()
+    stale = training_jobs._load('j1')  # the driver's copy, from before the test began
+    tested = training_jobs._load('j1')
+    tested['tests'] = {'5': {'step': 5, 'status': 'running', 'phase': 'record', 'started': 10.0, 'evaluation': {'x': 1}}}
+    training_jobs._save(tested)
+    stale['phases']['train']['status'] = 'done'
+    training_jobs._save(stale)
+    saved = training_jobs._load('j1')
+    assert saved['phases']['train']['status'] == 'done' and saved['tests']['5']['phase'] == 'record'
+    older = {**saved['tests']['5'], 'phase': 'evaluate', 'evaluation': None}  # a copy from before the record began
+    training_jobs._save({**saved, 'tests': {'5': older}})
+    assert training_jobs._load('j1')['tests']['5']['phase'] == 'record'
+    again = {'step': 5, 'status': 'running', 'phase': None, 'started': 20.0}  # 重新测试: a later start wins
+    training_jobs._save({**saved, 'tests': {'5': again}})
+    assert training_jobs._load('j1')['tests']['5'] == again
+
+
+def test_a_quick_test_records_whole_episodes_with_its_physics_on_the_cpu(tmp_path):
+    snapshot = tmp_path / 'snapshot'
+    snapshot.mkdir()
+    (snapshot / 'train.yaml').write_text('env:\n  train:\n    max_episode_steps: 1000\n    init_params: {backend: isaaclab3}\n')
+    job = {'id': 'j1', 'project': 'demo', 'snapshot': str(snapshot), 'checkpoint': 'w.pt'}
+    quick = training_jobs.command(job, 'record', episodes=1)
+    assert quick[quick.index('--episodes') + 1] == '1' and quick[quick.index('--steps') + 1] == '1001'
+    assert quick[-1] == 'env.train.init_params.device=cpu'
+    (snapshot / 'train.yaml').write_text('env:\n  train:\n    max_episode_steps: 1000\n    init_params: {backend: mjlab}\n')
+    assert 'env.train.init_params.device=cpu' not in training_jobs.command(job, 'record', episodes=1)
 
 
 pytestmark = pytest.mark.group_core

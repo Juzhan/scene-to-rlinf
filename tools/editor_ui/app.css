@@ -168,6 +168,11 @@ body.rl-classic #rl-app { display: none; }
 .rl-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
 .rl-stat { padding: 10px 12px; border-radius: 10px; background: var(--rl-soft); display: flex; flex-direction: column; }
 .rl-stat b { font-size: 20px; } .rl-stat span { font-size: 11.5px; color: var(--rl-mute); }
+.rl-stat em { font-style: normal; font-size: 11px; color: var(--rl-faint, #9aa1ab); margin-top: 2px; }
+.rl-more { margin-top: 10px; font-size: 12px; }
+.rl-more summary { cursor: pointer; color: var(--rl-mute); user-select: none; width: max-content; }
+.rl-more summary:hover { color: var(--rl-text); }
+.rl-more[open] summary { margin-bottom: 6px; }
 .rl-kvs { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 2px 16px; }
 .rl-kv { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; border-bottom: 1px dashed var(--rl-line); }
 .rl-kv span { color: var(--rl-mute); }

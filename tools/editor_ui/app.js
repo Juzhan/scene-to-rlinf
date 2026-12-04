@@ -1840,25 +1840,45 @@
     const here = points.find(item => item.step === step);
     const total = points.reduce((sum, item) => sum + item.size, 0);
     const running = testing && testing.step === step;
-    const action = !here || busyJob(job) ? ''
-      : `<button class="rl-btn" data-test-step="${step}">${test ? '重新测试' : '测试'}</button>`;
+    // a checkpoint can also be tested while the run still trains (a second simulation beside it), one test at a time
+    const trainingNow = isLive(job.status) && job.phase === 'train' && !testingOf(job);
+    const action = !here || (busyJob(job) && !trainingNow) ? ''
+      : `<button class="rl-btn" data-test-step="${step}"${trainingNow ? ' title="训练继续进行；测试另起一个仿真，占用额外显存"' : ''}>${test ? '重新测试' : '测试'}</button>`;
     const head = `<h4>结果${here ? `<span class="rl-psub">第 ${step} 轮${here.full === false ? ' · 仅权重' : ''}</span>` : ''}
       ${track}<span class="rl-psub" title="这次运行存下的权重">${points.length ? `${points.length} 个存档 · ${sizeOf(total)}` : ''}</span>${action}${here && !busyJob(job) && !((jobs && jobs.jobs) || []).some(other => busyJob(other))
         ? `<button class="rl-btn" data-job-from="${step}" title="以这一轮的权重为起点，按项目现在的任务与设置再训练">接着训练</button>` : ''}${here
         ? `<a class="rl-btn" download href="${API}api/jobs/download?id=${encodeURIComponent(job.id)}&step=${step}" title="这一轮的权重与调用代码（zip，内含 run_policy.py，只需 torch）">下载</a>` : ''}</h4>`;
     let body;
     if (e || video) {
-      const big = [['成功率', e && e.success_once, v => `${(100 * v).toFixed(1)}%`], ['失败率', e && e.fail_once, v => `${(100 * v).toFixed(1)}%`],
-        ['平均回合步数', e && e.episode_len, v => v.toFixed(0)], ['回合数', e && e.num_trajectories, v => v.toFixed(0)]]
-        .filter(([, v]) => v !== undefined && v !== null)
-        .map(([label, v, f]) => `<div class="rl-stat"><b>${f(v)}</b><span>${label}</span></div>`).join('');
+      // Four boxes: how the episodes ended, their return, length and how many there were. An episode ends one of three
+      // ways: success (the task's goal held), failure (it fell, dropped...) or its time ran out -- so the success and
+      // failure rates need not add up to 100%. A task without success (tracking commands) only fails or runs out.
+      const pct = v => v < .0005 ? '0%' : `${(100 * v).toFixed(v < .1 ? 1 : 0)}%`;
+      const canWin = job.has_success !== false, done = e && e.num_trajectories;
+      const timeout = done ? Math.max(0, 1 - (canWin ? e.success_once || 0 : 0) - (e.fail_once || 0)) : null;
+      const box = (value, label, sub = '', tip = '') => `<div class="rl-stat"${tip ? ` title="${esc(tip)}"` : ''}><b>${value}</b><span>${label}</span>${sub ? `<em>${sub}</em>` : ''}</div>`;
+      const one = e && e.quick && e.num_trajectories === 1 ? e.episodes[0] : null;
+      // the time running out: short of the goal for a task that can succeed, the whole way for one that only can fail
+      const OUT = canWin ? '超时' : '跑完全程';
+      const END = {success: '成功', failure: '失败', timeout: OUT, ended: '结束'};
+      const ending = !done ? '' : one
+        ? box(END[one.end] || one.end, '这个回合', '', canWin ? '成功：达到任务目标；失败：摔倒等失败条件；超时：到回合时长还没完成'
+          : '这个任务没有成功判定：没有失败（摔倒等）就跑完全程')
+        : canWin
+          ? box(pct(e.success_once || 0), '成功', `失败 ${pct(e.fail_once || 0)} · 超时 ${pct(timeout)}`, '每个回合以三种方式之一结束：成功、失败（摔倒等）或超时（到回合时长还没完成）')
+          : box(pct(e.fail_once || 0), '失败', `跑完全程 ${pct(timeout)}`, '这个任务没有成功判定（跟踪命令）：回合要么失败（摔倒等），要么跑完全程');
+      const big = e ? [ending,
+        e.return != null ? box(num(e.return), '回报', '每回合平均', '每回合得到的奖励总和') : '',
+        e.episode_len != null ? box(e.episode_len.toFixed(0), '回合步数', '平均') : '',
+        done ? box(e.num_trajectories.toFixed(0), e.quick ? '快速测试' : '评估', '个回合', e.quick ? '一个环境跑一两个回合看看效果' : '多个环境的完整评估') : ''].join('') : '';
       const kv = (label, v, title = '') => `<div class="rl-kv"${title ? ` title="${esc(title)}"` : ''}><span>${esc(label)}</span><b>${(+v).toPrecision(3)}</b></div>`;
       const extra = e ? Object.entries(e).filter(([k]) => k.startsWith('task/') && !k.startsWith('task/reward/'))
-        .map(([k, v]) => kv(k.slice(5), v)).join('') : '';
-      // what one episode's return is made of, term by term (shared/tasks.py logs each term's points)
+        .map(([k, v]) => kv((job.reward_labels || {})[k] || k.slice(5), v)).join('') : '';
       const paid = e ? Object.entries(e).filter(([k]) => k.startsWith('task/reward/'))
         .map(([k, v]) => kv((job.reward_labels || {})[k] || k.slice(12), v, '每回合平均得分')).join('') : '';
-      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${extra ? `<div class="rl-kvs">${extra}</div>` : ''}${paid ? `<h5 class="rl-kvh">每回合得分</h5><div class="rl-kvs">${paid}</div>` : ''}</div>
+      // the rest of what was measured, folded away
+      const more = extra || paid ? `<details class="rl-more"><summary>全部指标</summary>${extra ? `<div class="rl-kvs">${extra}</div>` : ''}${paid ? `<h5 class="rl-kvh">每回合得分</h5><div class="rl-kvs">${paid}</div>` : ''}</details>` : '';
+      body = `<div class="rl-resbody"><div class="rl-resnum">${big ? `<div class="rl-stats">${big}</div>` : '<div class="rl-rnote">没有评估结果</div>'}${more}</div>
         ${video ? `<video class="rl-video" controls loop muted autoplay preload="metadata" src="${API}api/jobs/video?id=${encodeURIComponent(job.id)}&${video}"></video>` : '<div class="rl-video none">没有录像</div>'}</div>`;
     } else if (running) {
       body = `<div class="rl-rempty">${esc(PHASE_STATUS_TEST[testing.phase] || '准备')}中…</div>`;
@@ -1867,7 +1887,7 @@
     }
     return `<section class="rl-tcard rl-result">${head}${body}</section>`;
   }
-  const PHASE_STATUS_TEST = {evaluate: '评估', record: '录像'};
+  const PHASE_STATUS_TEST = {evaluate: '评估', record: '运行一回合并录像'};
   // A run that started from another's weights names it: that run's time and the epoch.
   const startOf = init => { const from = ((jobs && jobs.jobs) || []).find(item => item.id === init.job);
     return `${from ? whenOf(from.created) : init.job} 第 ${init.step} 轮`; };
