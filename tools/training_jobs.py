@@ -15,6 +15,7 @@ and records one checkpoint of a run (by default the last it saved, also of a sto
 of the project for comparison (one server per runs folder, reused).
 """
 from datetime import datetime
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -375,7 +376,7 @@ def test(job_id, step=None):
     with open(JOBS / job['id'] / 'driver.log', 'ab') as log:
         process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'run-test', job['id'], str(step)],
                                    cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+                                   start_new_session=True, env={**os.environ, JOB_TAG: f'{job["id"]}/test/{step}'})
     job['tests'][str(step)]['pid'] = process.pid
     _save(job)
     return job
@@ -415,7 +416,7 @@ def _spawn(job):
     with open(JOBS / job['id'] / 'driver.log', 'ab') as log:
         process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'run', job['id']], cwd=ROOT,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+                                   start_new_session=True, env={**os.environ, JOB_TAG: job['id']})
     job['pid'] = process.pid
     _save(job)
 
@@ -433,8 +434,9 @@ def stop(job_id):
     _save(job)
     if _server(job):
         _remote_kill(job)
-    for pid in [job['pid']] * (job['status'] == 'stopping') + [test['pid'] for test in testing]:
-        _kill_group(pid)
+    for pid, tag in [(job['pid'], job['id'])] * (job['status'] == 'stopping') + \
+            [(test['pid'], f'{job["id"]}/test/{test["step"]}') for test in testing]:
+        _kill_group(pid, tag)
     return _settled(_load(job_id))
 
 
@@ -463,15 +465,34 @@ def _group_alive(pgid):
     return True
 
 
-def _kill_group(pid):
-    """End the whole process group: SIGTERM, then SIGKILL for whatever of it is still there after 5 s."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+# Every process a job starts carries this variable (its value the job, or ``<job>/test/<step>`` for a test): Ray's
+# workers leave the process group the job leads (a stopped run left a training actor holding 1 GB of GPU memory,
+# reparented to systemd), the environment they inherit does not.
+JOB_TAG = 'RLINF_JOB'
+
+
+def _tagged(tag):
+    """The processes whose environment says they belong to ``tag`` (exactly), from /proc; [] where there is none."""
+    marker, found = f'{JOB_TAG}={tag}'.encode() + b'\0', []
+    for entry in Path('/proc').glob('[0-9]*'):
         try:
+            if int(entry.name) != os.getpid() and marker in (entry / 'environ').read_bytes():
+                found.append(int(entry.name))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def _kill_group(pid, tag=None):
+    """End the whole process group, then whatever still carries the job's tag: SIGTERM, then SIGKILL after 5 s."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError, PermissionError, TypeError):
             os.killpg(pid, sig)
-        except (ProcessLookupError, PermissionError, TypeError):
-            return
+        for straggler in _tagged(tag) if tag else ():
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(straggler, sig)
         for _ in range(50):
-            if not _group_alive(pid):
+            if not _group_alive(pid) and not (tag and _tagged(tag)):
                 return
             time.sleep(.1)
 
@@ -744,10 +765,10 @@ def _group_members(group):
 
 def _end_others():
     """End every other process of this driver's group (the phase's run.py, Ray's workers), not the driver itself."""
-    group, me = os.getpgrp(), os.getpid()
+    group, me, tag = os.getpgrp(), os.getpid(), os.environ.get(JOB_TAG)
 
-    def members():
-        return [pid for pid in _group_members(group) if pid != me]
+    def members():  # and the job's workers that left the group (Ray's), by the tag they inherited
+        return [pid for pid in {*_group_members(group), *(_tagged(tag) if tag else ())} if pid != me]
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in members():
             try:

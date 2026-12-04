@@ -445,4 +445,28 @@ def test_a_quick_test_records_whole_episodes_with_its_physics_on_the_cpu(tmp_pat
     assert 'env.train.init_params.device=cpu' not in training_jobs.command(job, 'record', episodes=1)
 
 
+def test_stopping_a_job_also_ends_workers_that_left_its_process_group():
+    """Ray's workers leave the group the job leads; they still carry the job's tag and are ended with it."""
+    import os
+    import subprocess
+    import sys
+    import time
+    from tools import training_jobs as T
+    leader = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True,
+                              env={**os.environ, T.JOB_TAG: 'zz_job'})
+    escaped = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True,
+                               env={**os.environ, T.JOB_TAG: 'zz_job'})
+    other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True,
+                             env={**os.environ, T.JOB_TAG: 'zz_job/test/5'})
+    try:
+        time.sleep(.3)
+        assert {leader.pid, escaped.pid} <= set(T._tagged('zz_job')) and other.pid not in T._tagged('zz_job')
+        T._kill_group(leader.pid, 'zz_job')
+        assert leader.wait(5) is not None and escaped.wait(5) is not None
+        assert other.poll() is None  # a test of the run is its own
+    finally:
+        for process in (leader, escaped, other):
+            process.kill()
+
+
 pytestmark = pytest.mark.group_core
