@@ -214,7 +214,7 @@
 
 ## 依赖组与解释器
 
-- 环境按用途分组（`core`、`editor`、`import`、`usd`、`isaaclab3`、`train`、`deploy`，以及冻结的 `isaac`、`mjlab`）；
+- 环境按用途分组（`core`、`editor`、`import`、`scan`、`usd`、`isaaclab3`、`train`、`deploy`，以及冻结的 `isaac`、`mjlab`）；
   组名、每组必装模块、命令 → 组、解释器查找都在 `shared/assembly/runtimes.py`，PyPI 部分在 `pyproject.toml` 的 extras，
   安装脚本 `tools/setup_env.py`（锁文件在 `requirements/`）。设计与实施状态见 `docs/PACKAGING_PLAN.md`。
 - 新增命令或模块时先判断它属于哪一组：只读场景/生成类型的代码不得导入 torch、仿真 SDK 或训练框架（后端只经

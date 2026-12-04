@@ -6,7 +6,7 @@ can consult it before anything is installed, and it is the single place that
 knows interpreter locations. ``RLINF_PYTHON`` overrides every choice.
 
 Groups (docs/PACKAGING_PLAN.md): ``core`` is installed with the project itself;
-``editor``, ``import``, ``usd``, ``isaaclab3``, ``train``, ``deploy`` and the frozen
+``editor``, ``import``, ``scan``, ``usd``, ``isaaclab3``, ``train``, ``deploy`` and the frozen
 ``isaac``/``mjlab`` backends are extras. ``isaaclab3`` and ``train`` also need
 source checkouts, which ``tools/setup_env.py`` installs (PyPI cannot express them).
 """
@@ -17,10 +17,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
-GROUPS = ("core", "editor", "import", "usd", "isaaclab3", "train", "deploy", "isaac", "mjlab")
+GROUPS = ("core", "editor", "import", "scan", "usd", "isaaclab3", "train", "deploy", "isaac", "mjlab")
 # A group includes its parents: installing it installs theirs too.
 INCLUDES = {
-    "editor": ("core",), "import": ("core",), "deploy": ("core",),
+    "editor": ("core",), "import": ("core",), "scan": ("core",), "deploy": ("core",),
     "isaaclab3": ("core",), "mjlab": ("core",), "isaac": ("core",), "train": ("isaaclab3",),
 }
 # Modules that must be importable; ``ruamel.yaml`` is the distribution's import name.
@@ -28,6 +28,7 @@ MODULES = {
     "core": ("hydra", "omegaconf", "ruamel.yaml", "numpy"),
     "editor": ("viser", "trimesh", "PIL", "numpy"),
     "import": ("pxr", "trimesh", "PIL", "mujoco", "numpy"),
+    "scan": ("open3d", "laspy", "lazrs"),  # scanned maps: Poisson reconstruction, .las/.laz clouds
     "usd": ("pxr", "mujoco_usd_converter"),  # Kit-free MJCF -> USD; owns its ``mujoco`` (core 4.x)
     "isaaclab3": ("torch", "isaaclab", "isaaclab_newton"),
     "mjlab": ("torch", "mjlab"),

@@ -35,6 +35,8 @@ def test_every_group_declares_where_it_comes_from():
             assert pyproject()["project"]["dependencies"], "core is the base dependency set"
             continue
         assert group in extras or group in FROZEN, f"{group} has neither an extra nor a frozen requirements file"
+    # an extra the registry does not know cannot be installed or checked (setup_env.py --with rejects it)
+    assert not set(extras) - set(runtimes.GROUPS), f"extras missing from runtimes.GROUPS: {set(extras) - set(runtimes.GROUPS)}"
 
 
 def test_includes_are_known_groups():

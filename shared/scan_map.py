@@ -25,7 +25,7 @@ its convex hull, and one hull of a whole room encloses the space a robot walks i
 appearance, and the map belongs to each environment rather than to the scene as a whole: Newton gives a global static
 mesh no collision masks once a scene has several environments (docs/SCENE_BACKENDS.md).
 
-Poisson needs Open3D (``pip install open3d``, the ``scan`` extra): the other modes work without it.
+Poisson needs Open3D (the ``scan`` group: ``tools/setup_env.py --with scan``): the other modes work without it.
 """
 from pathlib import Path
 
@@ -290,7 +290,8 @@ def _read_las(path):
     try:
         import laspy
     except ImportError:  # optional: only LiDAR scans need it
-        raise ValueError(f'{Path(path).name}: 读取 .las/.laz 需要 laspy（pip install "laspy[lazrs]"）') from None
+        from shared.assembly.runtimes import message
+        raise ValueError(f'{Path(path).name}: 读取 .las/.laz {message(("scan",))}') from None
     las = laspy.read(str(path))
     if 'classification' in set(las.point_format.dimension_names):  # ASPRS 7 / 18: low and high noise
         las.points = las.points[~np.isin(np.asarray(las.classification), (7, 18))]
@@ -735,7 +736,8 @@ def poisson(points, cell=None, depth=9, density_quantile=0.02, bounds=None):
     try:
         import open3d as o3d
     except ImportError:
-        raise RuntimeError('点云重建需要 Open3D：pip install open3d（或把碰撞方式改为 heightfield / provided）') from None
+        from shared.assembly.runtimes import message
+        raise RuntimeError(f'点云重建{message(("scan",))}；或把碰撞方式改为 heightfield / provided') from None
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if len(points) < 100:
         raise ValueError('点太少，无法重建网格')

@@ -68,6 +68,7 @@ IL3 与 RLinf 目前都从源码安装（固定提交），不能全靠 PyPI 的
 | `core` | `new`、`check`、终端编辑 scene.yaml、生成 observation.py | hydra-core、omegaconf、ruamel.yaml、numpy | 基本可行，缺 hydra 即可 |
 | `editor` | 网页编辑器（无仿真时用示意代理） | viser、trimesh、pillow | 可行；需要问题 1 理顺后才稳定 |
 | `import` | 导入网格 / USD / URDF / xacro / MJCF | usd-exchange、urdf-usd-converter、trimesh、mujoco、xacro | 网格、USD、URDF 可行（URDF 转换已不依赖 Isaac Sim，见 3.1 实施）；MJCF 转换在 `usd` 组 |
+| `scan` | 扫描地图：点云 / 高斯中心的 Poisson 重建、`.las/.laz` 读取 | open3d、laspy、lazrs | 可行；锁文件从 `.venv-il3` 冻结。拾取自带网格或高度场作碰撞时不需要 |
 | `usd` | 不启动 Kit 的 MJCF → USD | mujoco-usd-converter（自带 mujoco-core 4.x、usd-exchange） | 可行（见 3.1 实施）；必须单独一个环境，与 `import` 组的 mujoco 3.12 不能同装 |
 | `isaaclab3` | `view` / `record` / `smoke` / `evaluate`（未训练策略或项目自带权重），编辑器原生网格 | torch、Isaac Lab 3（源码）、newton、warp；可选 ovphysx | 可行；需要问题 2 理顺后才不必装 RLinf |
 | `train` | `train`、用训练检查点 `evaluate` | RLinf（源码）、ray、tensorboard | 现状 |
@@ -75,7 +76,7 @@ IL3 与 RLinf 目前都从源码安装（固定提交），不能全靠 PyPI 的
 | `mjlab`、`isaac` | 冻结后端 | 各自 SDK | 保持现状，不扩展 |
 | `blender` | Blender 插件 | bpy（Blender 自带） | 不入库，保持外置 |
 
-依赖关系：`editor`、`import`、`isaaclab3`、`deploy` 都含 `core`；`train` 含 `isaaclab3`（或另一个仿真组）。
+依赖关系：`editor`、`import`、`scan`、`isaaclab3`、`deploy` 都含 `core`；`train` 含 `isaaclab3`（或另一个仿真组）。
 
 ## 3. 分阶段计划
 
