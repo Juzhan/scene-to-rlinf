@@ -115,6 +115,13 @@ class Condition:
         return []
 
 
+def _close(kind, term):
+    """A condition's own reward: points a second for being close (the reward card's catalog numbers,
+    shared/presets/rewards.py ``close`` and ``half``)."""
+    from shared.presets.rewards import KINDS
+    return KINDS[kind]['close'] * Closeness(term, KINDS[kind]['half'])
+
+
 class All(Condition):
     def __init__(self, *parts):
         self.parts = parts
@@ -142,7 +149,7 @@ class Near(Condition):
         return predicates.distance(_node(self.thing, obs), _node(self.target, obs))
 
     def rewards(self):
-        return [-4.0 * Distance(self.thing, self.target)]
+        return [_close('distance', Distance(self.thing, self.target))]
 
 
 class Inside(Condition):
@@ -159,7 +166,7 @@ class Inside(Condition):
         return predicates.inside_gap(_node(self.thing, obs), getattr(obs, self.region))
 
     def rewards(self):
-        return [-20.0 * Outside(self.thing, self.region), -5.0 * OffCentre(self.thing, self.region)]
+        return [_close('outside', Outside(self.thing, self.region)), _close('centre', OffCentre(self.thing, self.region))]
 
 
 class Aligned(Condition):
@@ -173,7 +180,7 @@ class Aligned(Condition):
         return _angle(self.thing, self.axis, obs)
 
     def rewards(self):
-        return [-10.0 * Angle(self.thing, self.axis)]
+        return [_close('angle', Angle(self.thing, self.axis))]
 
 
 class Facing(Condition):
@@ -187,7 +194,7 @@ class Facing(Condition):
         return _heading(self.thing, self.axis, obs)
 
     def rewards(self):
-        return [-5.0 * Heading(self.thing, self.axis)]
+        return [_close('heading', Heading(self.thing, self.axis))]
 
 
 class JointAt(Condition):
@@ -201,7 +208,7 @@ class JointAt(Condition):
         return (self.joint(obs) - self.angle).abs()
 
     def rewards(self):
-        return [-10.0 * JointError(self.joint, self.angle)]
+        return [_close('joint_error', JointError(self.joint, self.angle))]
 
 
 class Then:

@@ -311,7 +311,7 @@ def default_rewards(conditions):
         for kind, args in module.REWARDS:
             args = {name: _arg(source, slots, values) for name, source in args.items()}
             term = rewards.check({'kind': kind, 'args': {name: _target(kind, name, value) for name, value in args.items()},
-                                  'weight': rewards.KINDS[kind]['weight']})
+                                  **rewards.start(kind)})
             key = rewards.encode({**term, 'weight': 0})
             if key not in seen:
                 seen.add(key)

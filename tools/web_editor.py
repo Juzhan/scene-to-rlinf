@@ -4262,7 +4262,7 @@ class Editor:
                     if kind == 'height':  # where it stands now
                         now = self._task_point(args['of'])
                         args['height'] = round(float(now[2]), 3) if now is not None else 0.5
-                    terms.append({'kind': kind, 'args': args, 'weight': spec['weight']})
+                    terms.append({'kind': kind, 'args': args, **rewards.start(kind)})
                 elif request.get('remove') is not None:
                     index = int(request['remove'])
                     if not 0 <= index < len(terms):
@@ -4274,12 +4274,17 @@ class Editor:
                         raise ValueError('没有这个奖励项')
                     if request.get('weight') is not None:
                         terms[index]['weight'] = float(request['weight'])
+                    # A shape change keeps the term's sense: 贴近 pays for being close (positive), 按量 takes away per
+                    # unit of distance (negative); a weight of the other sign starts again from the catalog's.
+                    spec = rewards.KINDS[terms[index]['kind']]
                     if request.get('shape') == 'amount':
-                        terms[index].pop('half', None)
+                        if terms[index].pop('half', None) is not None and terms[index]['weight'] > 0:
+                            terms[index]['weight'] = spec['weight']
                     elif request.get('shape') == 'closeness':  # weight × Closeness: full at zero, halving every half
-                        spec = rewards.KINDS[terms[index]['kind']]
                         if 'half' not in spec:
                             raise ValueError(f'奖励项「{spec["label"]}」只能按量计')
+                        if 'half' not in terms[index] and terms[index]['weight'] < 0:
+                            terms[index]['weight'] = spec.get('close', -terms[index]['weight'])
                         terms[index].setdefault('half', spec['half'])
                     if request.get('half') is not None:
                         terms[index]['half'] = float(request['half'])

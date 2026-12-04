@@ -252,8 +252,12 @@ assert editor.reward_marker == []
 editor.edit_task({{'op': 'reward', 'index': distance, 'shape': 'closeness', 'weight': 6}})
 reward = editor.task_state()['reward']
 close, now = reward['terms'][distance], reward['preview'][distance]
-assert close['half'] == 0.1 and abs(now['rate'] - 6 * 2 ** (-now['value'] / 0.1)) < 1e-3, (close, now)
+assert close['half'] == 0.5 and abs(now['rate'] - 6 * 2 ** (-now['value'] / 0.5)) < 1e-3, (close, now)
 assert 'Closeness(Distance(' in open({str(project / 'task.py')!r}).read()
+editor.edit_task({{'op': 'reward', 'index': distance, 'shape': 'amount'}})  # back to 按量: a cost per metre again
+assert editor.task_state()['reward']['terms'][distance]['weight'] == -4
+editor.edit_task({{'op': 'reward', 'index': distance, 'shape': 'closeness'}})  # 贴近 from a cost: points for being close
+assert editor.task_state()['reward']['terms'][distance]['weight'] == 10
 editor.edit_task({{'op': 'reward', 'remove': 'alive'}})
 assert editor.task_state()['reward']['alive'] == 0 and 'alive=0' in open({str(project / 'task.py')!r}).read()
 editor.edit_task({{'op': 'reward', 'add': 'alive'}})
@@ -313,6 +317,7 @@ assert editor.reward_choices()['contact'] == [['entity:feet', 'feet']]
 editor.edit_task({{'op': 'reward', 'add': 'height'}})
 height = editor.task_state()['reward']['terms'][-1]
 assert abs(height['args']['height'] - editor._task_point('entity:anymal_c')[2]) < 1e-3, height
+assert (height['weight'], height['half']) == (2, 0.05), height  # a new term starts as points for being close
 code = open({str(project / 'task.py')!r}).read()
 assert "AirTime('feet', 'anymal_c', 0.5)" in code and 'BodyHeight(' in code, code
 editor.server.stop()
@@ -1583,9 +1588,9 @@ try:
     assert {{item['kind']: item['category'] for item in card['offered']}}['action'] == '机器人'
     assert 'destination' in [key for key, _ in card['choices']['target']]
     editor.outliner_post('task', {{'op': 'reward', 'add': 'action'}})
-    editor.outliner_post('task', {{'op': 'reward', 'index': 0, 'weight': -6}})
+    editor.outliner_post('task', {{'op': 'reward', 'index': 0, 'weight': 6}})
     text = task_py.read_text()
-    assert "terms=[-6 * Distance('robot', 'destination'), -0.01 * ActionChange()]," in text, text
+    assert "terms=[6 * Closeness(Distance('robot', 'destination'), half=0.5), -0.01 * ActionChange()]," in text, text
     editor.outliner_post('task', {{'op': 'reward', 'remove': 0}})
     assert 'terms=[-0.01 * ActionChange()],' in task_py.read_text()
     assert [term['kind'] for term in editor.ui_scene()['task']['reward']['terms']] == ['action']

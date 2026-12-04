@@ -61,6 +61,8 @@ bash run.sh evaluate piper_pick env.eval.total_num_envs=16   # 约 1 分钟，su
 ## 常用命令
 
 ```bash
+bash run.sh edit --host 0.0.0.0               # 直接启动编辑面板，可以在里面创建项目，设置场景和训练
+
 bash run.sh new my_task                       # 从模板 go2_goal 生成项目，train.yaml 写明 backend: isaaclab3
 bash run.sh new my_arm --template piper_pick  # 机械臂模板：Piper X 抓方块，带已训练的权重
 bash run.sh edit my_task                      # 网页编辑器

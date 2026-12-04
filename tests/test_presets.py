@@ -120,7 +120,10 @@ def test_the_reward_is_catalog_terms_the_conditions_bring_by_default(tmp_path):
         ('outside', '区域外距离 ball · zone'), ('centre', '离区域中心 ball · zone'),
         ('joint_error', '关节角度误差 arm · joint3 0.5')]
     assert card['failure']['reasons'] == ['ball 掉落', 'arm 倾倒', '条件不成立'] and card['failure']['value'] == -5
-    assert [term['weight'] for term in card['terms']] == [-20, -5, -10]
+    # being close pays (positive, as closeness), and the runtime's own default terms are the same numbers
+    assert [(term['weight'], term['half']) for term in card['terms']] == [(10, 0.15), (2, 0.1), (2, 0.3)]
+    from shared.tasks import Inside
+    assert [(term.weight, term.term.half) for term in Inside('ball', 'zone').rewards()] == [(10, 0.15), (2, 0.1)]
     terms = [{'kind': 'distance', 'args': {'from': 'entity:ball', 'to': 'zone'}, 'weight': 8},
              {'kind': 'action', 'args': {}, 'weight': 0.02}, {'kind': 'speed', 'args': {'of': 'entity:ball'}}]
     _, text = write(tmp_path, conditions, {'mode': 'keep'}, contexts,
