@@ -324,4 +324,36 @@ def test_scene_edit_layer_moves_an_object_and_its_collider(tmp_path, monkeypatch
     with pytest.raises(ValueError, match='moved.Meshes/chair'):
         formats.scene_edit_layer(source, moved={'Meshes/chair': {'position': [1, 2]}})
 
+def test_a_moving_body_gets_convex_colliders_and_its_mass_scaled(tmp_path, monkeypatch):
+    """A scaled SimReady-like body: an sdf collider becomes a convex hull, the authored mass shrinks with the volume,
+    and inertia and centre of mass are left to the engine (they were authored for the unscaled object)."""
+    import math
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+    import shared.asset_formats as formats
+    monkeypatch.setattr(formats, 'ROOT', tmp_path)
+    stage = Usd.Stage.CreateNew(str(tmp_path / 'box.usda'))
+    top = UsdGeom.Xform.Define(stage, '/Root')
+    stage.SetDefaultPrim(top.GetPrim())
+    UsdPhysics.RigidBodyAPI.Apply(top.GetPrim())
+    mesh = triangle(stage, '/Root/mesh', collider=True).GetPrim()
+    UsdPhysics.MeshCollisionAPI.Apply(mesh).CreateApproximationAttr('sdf')
+    mass = UsdPhysics.MassAPI.Apply(mesh)
+    mass.CreateMassAttr(.65)
+    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(.04, .04, .05))
+    mass.CreateCenterOfMassAttr(Gf.Vec3f(0, 0, .17))
+    stage.Save()
+    layer = formats.rigid_body_layer(tmp_path / 'box.usda', (.2, .2, .2))
+    opened = Usd.Stage.Open(str(layer))
+    edited = opened.GetPrimAtPath('/Root/mesh')
+    assert UsdPhysics.MeshCollisionAPI(edited).GetApproximationAttr().Get() == 'convexHull'
+    api = UsdPhysics.MassAPI(edited)
+    assert api.GetMassAttr().Get() == pytest.approx(.65 * .008)
+    assert tuple(api.GetDiagonalInertiaAttr().Get()) == (0, 0, 0)
+    assert all(math.isinf(value) for value in api.GetCenterOfMassAttr().Get())
+    # unscaled: only the collider changes
+    unscaled = Usd.Stage.Open(str(formats.rigid_body_layer(tmp_path / 'box.usda')))
+    plain = unscaled.GetPrimAtPath('/Root/mesh')
+    assert UsdPhysics.MassAPI(plain).GetMassAttr().Get() == pytest.approx(.65)
+
+
 pytestmark = pytest.mark.group_import  # runs in the [import] dependency group

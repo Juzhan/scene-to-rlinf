@@ -1931,6 +1931,71 @@ def object_layer(path, prim, convex=False):
     return output
 
 
+def rigid_body_layer(path, scale=(1., 1., 1.)):
+    """A cached USD layer over ``path``, a single dynamic rigid body (``usd_object`` without joints): its mesh
+    colliders as convex hulls, and with a ``scale`` its mass properties scaled with it. Returns the layer path.
+
+    - A triangle-mesh or ``sdf`` collider (SimReady authors PhysX's ``sdf``) on a body that moves lets thin
+      parts pass through on Newton: closing Franka fingers cut through a 5 cm SimReady box and squeezed it out.
+      A convex hull holds (as imported objects get, shared/asset_import.py); a hollow object (a bowl, a crate)
+      loses its cavity, so keep such objects fixed (``fix_root_link``: unchanged) or give them a convex
+      decomposition in the USD (kept).
+    - The spawn ``scale`` shrinks the geometry but not an authored mass, inertia or centre of mass: a SimReady
+      box scaled 0.2 kept 0.65 kg, its 26 cm box's inertia (~1000x a 5 cm cube's) and a centre of mass 17 cm
+      off. The mass is multiplied by the volume factor (``scale`` x*y*z); inertia and centre of mass are left
+      for the engine to compute from the scaled colliders."""
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+    path = Path(path).resolve()
+    scale = tuple(float(value) for value in scale)
+    factor = scale[0] * scale[1] * scale[2]
+    key = hashlib.sha256(json.dumps({'source': source_hashes(path), 'scale': [round(v, 9) for v in scale],
+                                     'writer': digest(__file__)}, sort_keys=True).encode()).hexdigest()[:12]
+    output = ROOT / '.cache/usd_objects' / f'{path.stem}_rigid_{key}.usda'
+    if output.is_file():
+        return output
+    stage = Usd.Stage.Open(str(path))
+    top = stage.GetDefaultPrim()
+    if not top:
+        raise ValueError(f'{workspace_path(path)}: no default prim')
+    layer = Sdf.Layer.CreateAnonymous('.usda')
+    out = Usd.Stage.Open(layer)
+    UsdGeom.SetStageUpAxis(out, UsdGeom.GetStageUpAxis(stage))
+    UsdGeom.SetStageMetersPerUnit(out, UsdGeom.GetStageMetersPerUnit(stage))
+    wrapper = out.DefinePrim(top.GetPath(), top.GetTypeName() or 'Xform')
+    wrapper.GetReferences().AddReference(str(path))
+    out.SetDefaultPrim(wrapper)
+
+    def wanted(prim):
+        collider = prim.IsA(UsdGeom.Mesh) and prim.HasAPI(UsdPhysics.CollisionAPI) and (
+            not prim.HasAPI(UsdPhysics.MeshCollisionAPI)
+            or UsdPhysics.MeshCollisionAPI(prim).GetApproximationAttr().Get() in (None, 'none', 'sdf', 'meshSimplification'))
+        return collider, prim.HasAPI(UsdPhysics.MassAPI) and factor != 1.
+    edits = [(prim.GetPath(), *wanted(prim)) for prim in Usd.PrimRange(top, Usd.TraverseInstanceProxies()) if any(wanted(prim))]
+    for prim_path, _, _ in edits:  # overrides cannot reach inside an instance
+        for prefix in prim_path.GetPrefixes():
+            if stage.GetPrimAtPath(prefix).IsInstanceable():
+                out.OverridePrim(prefix).SetInstanceable(False)
+    for prim_path, collider, mass in edits:
+        override = out.OverridePrim(prim_path)
+        if collider:
+            UsdPhysics.MeshCollisionAPI.Apply(override).CreateApproximationAttr(UsdPhysics.Tokens.convexHull)
+        if mass:
+            authored = UsdPhysics.MassAPI(stage.GetPrimAtPath(prim_path))
+            api = UsdPhysics.MassAPI.Apply(override)
+            if authored.GetMassAttr().Get():
+                api.CreateMassAttr(float(authored.GetMassAttr().Get()) * factor)
+            api.CreateDiagonalInertiaAttr(Gf.Vec3f(0., 0., 0.))  # 0 and -inf: computed by the engine
+            api.CreateCenterOfMassAttr(Gf.Vec3f(-math.inf, -math.inf, -math.inf))
+    del out, stage, top
+    layer.GetPrimAtPath(wrapper.GetPath()).referenceList.prependedItems = [
+        Sdf.Reference(os.path.relpath(path, output.parent))]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = output.with_suffix(f'.{os.getpid()}.usda')
+    layer.Export(str(staging))
+    staging.replace(output)
+    return output
+
+
 def joint_spring_layer(path, springs):
     """A cached USD layer over ``path`` whose named joints get these drive springs (``usd_object.springs``).
 

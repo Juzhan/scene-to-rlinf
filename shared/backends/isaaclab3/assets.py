@@ -325,7 +325,7 @@ def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dic
     when the USD authors none."""
     import isaaclab.sim as sim
     from isaaclab.assets import ArticulationCfg, AssetBaseCfg, RigidObjectCfg
-    from shared.asset_formats import (authored_top_scale, joint_coupling_layer, joint_spring_layer, object_layer, scene_edit_layer,
+    from shared.asset_formats import (authored_top_scale, joint_coupling_layer, joint_spring_layer, object_layer, rigid_body_layer, scene_edit_layer,
                                       recorded_joint_order, usd_authored_mass, usd_body_structure, usd_joint_order,
                                       usd_root_offset, usd_zero_outside_limits)
 
@@ -351,7 +351,7 @@ def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dic
         raise ValueError(f'{usd_path}: its root body is moved ({[round(v, 3) for v in offset]} m) or turned from the asset '
                          'frame; Isaac Lab would place that body, not the asset, at the scene pose. Wrap it with '
                          '`run.py asset simready` (which moves the body frame onto the asset origin)')
-    scale = tuple(scale) if isinstance(scale, (list, tuple)) else (float(scale),) * 3
+    scale = given = tuple(scale) if isinstance(scale, (list, tuple)) else (float(scale),) * 3
     # Isaac Lab replaces the top prim's scale with the spawn scale; keep the one the file authors
     # (e.g. the 0.01 unit conversion of a centimetre environment wrapper).
     scale = tuple(a * b for a, b in zip(scale, authored_top_scale(path)))
@@ -359,6 +359,8 @@ def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dic
         raise ValueError(f'{usd_path}: springs and couplings act on movable joints; this object has none')
     layer = scene_edit_layer(path, exclude, moved) if exclude or moved else path
     layer = joint_spring_layer(layer, springs) if springs else layer
+    if structure == 'rigid' and not fix_root_link:  # a body that moves: convex colliders, mass scaled with it
+        layer = rigid_body_layer(layer, given)
     spawn = sim.UsdFileCfg(usd_path=str(joint_coupling_layer(layer, couplings) if couplings else layer), scale=scale)
     if structure == 'articulation':
         if mass is not None:
