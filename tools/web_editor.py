@@ -2791,6 +2791,12 @@ class Editor:
                 counts[role] = counts.get(role, 0) + 1
         return uses
 
+    def drivable_robots(self):
+        """Native keys of the robots a policy could drive (articulated, not kinematic), whether or not the scene has a
+        policy yet: what 添加模型 needs (robot_modes is empty until there is one)."""
+        from shared.assembly.control import actuated
+        return [item['native_key'] for item in self.items.values() if item.get('native_key') and actuated(item)]
+
     def robot_modes(self):
         """native key -> control mode of every robot (``none``: not driven by the policy). Older scenes with
         control.output: the asset of each binding and its type."""
@@ -4752,7 +4758,8 @@ class Editor:
                 out.append(entry)
             return sorted(out, key=lambda g: g['path'] is None)  # scene entities, then outside the scene
         return {'components': [{**component, 'inputs': inputs(component['role'])} for component in context['components']],
-                'robots': context['robots'], 'automatic': context['automatic'], 'lens': self.lens, 'role': self.lens_role,
+                'robots': context['robots'], 'drivable': self.drivable_robots(),
+                'automatic': context['automatic'], 'lens': self.lens, 'role': self.lens_role,
                 'layered': context['layered'], 'network': context['network'], 'models': context['models'],
                 'task': context['task'], 'entities': len(self.items)}
 
@@ -4843,8 +4850,7 @@ class Editor:
         policy.py; it drives every robot and reads nothing until inputs are added in its card."""
         if self.snapshot.get('policy') or self.snapshot.get('control'):
             raise ValueError('场景已经有策略')
-        from shared.assembly.control import actuated
-        if not any(item.get('native_key') and actuated(item) for item in self.items.values()):
+        if not self.drivable_robots():
             raise ValueError('先添加机器人：策略要有控制的对象')
         payload = self.collect()
         payload['policy_create'] = {'model': '.policy:Policy', 'decode': '.policy:decode_action'}

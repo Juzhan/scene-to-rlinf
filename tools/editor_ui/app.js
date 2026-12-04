@@ -2103,7 +2103,7 @@
     // holds both in order, an arrow between them (its tooltip: what the first hands the second, from policy.py).
     const out = [], layers = s.components, two = layers.length > 1;
     if (!layers.length) {  // a blank project: no policy until a model is added
-      const ready = (s.robots || []).length > 0;
+      const ready = (s.drivable || s.robots || []).length > 0;  // robots a policy could drive (it has none yet)
       out.push(['policy', `<span class="mod">${I.network}</span>策略`, `<button class="rl-btn wide subtle above" data-act="add_model"${ready ? '' : ' disabled'}
         title="${ready ? '新建一层策略，用标准网络：读哪些输入在它的卡片里选，驱动场景里的机器人' : '先添加机器人'}">${I.plus}<span>添加模型</span></button>
         ${ready ? '' : '<div class="rl-hint">先添加机器人，策略才有要控制的对象</div>'}`]);

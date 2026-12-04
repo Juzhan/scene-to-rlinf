@@ -317,6 +317,35 @@ editor.server.stop()
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
 
 
+def test_a_blank_project_with_a_robot_can_add_its_model(tmp_path):
+    """A blank project has no policy; once a robot is in, 添加模型 is offered (robot_modes is empty without a policy,
+    so the card asks drivable_robots) and writes the standard network reading the robot."""
+    import yaml
+    from tools.create import create_project
+    target, _ = create_project('blank_robot', 'blank', destination=tmp_path)
+    scene = yaml.safe_load((target / 'scene.yaml').read_text())
+    scene['entities'].append({'name': 'franka_panda', 'factory': 'franka_panda', 'kind': 'robot',
+                              'pose': {'position': [0., 0., 0.], 'orientation': [1., 0., 0., 0.]}})
+    (target / 'scene.yaml').write_text(yaml.safe_dump(scene, sort_keys=False))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from tools.web_editor import Editor
+editor = Editor({str(target / 'scene.yaml')!r}, port=0, native_preview=False)
+card = editor.ui_get('inspector', {{}})['scene']
+assert card['components'] == [] and card['drivable'] == ['franka_panda'], card
+editor._ui_add_model({{}})
+card = editor.ui_get('inspector', {{}})['scene']
+assert [component['role'] for component in card['components']] == ['policy'], card['components']
+inputs = [item['key'] for item in card['components'][0]['inputs']]
+assert inputs == ['franka_panda', 'policy'], inputs  # the robot's own readings and its last action
+assert 'ObsNet' in open({str(target / 'policy.py')!r}).read()
+editor.server.stop()
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+
 def test_an_empty_scene_says_what_to_add():
     """A blank project is a room with nothing in it: the load message must not leave the empty view unexplained."""
     from types import SimpleNamespace
