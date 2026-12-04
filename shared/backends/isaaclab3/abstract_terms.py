@@ -108,7 +108,13 @@ def _config_type():
             if entity.get('mount_abstract'):
                 command = self._env.command_manager.get_command(term_name(entity['mount']))
                 return command[:, :3], command[:, 3:7]
-            data = self._env.scene[entity['mount']].data
+            asset = self._env.scene[entity['mount']]
+            if entity.get('mount_body'):  # one of its bodies (a robot's link)
+                if not hasattr(self, '_body'):
+                    self._body = asset.find_bodies(entity['mount_body'])[0][0]
+                return (asset.data.body_link_pos_w.torch[:, self._body] - self._env.scene.env_origins,
+                        wxyz(asset.data.body_link_quat_w.torch[:, self._body]))
+            data = asset.data
             return data.root_link_pos_w.torch - self._env.scene.env_origins, wxyz(data.root_link_quat_w.torch)
 
         def _update_command(self):

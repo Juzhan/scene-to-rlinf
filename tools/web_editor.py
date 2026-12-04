@@ -2574,7 +2574,7 @@ class Editor:
         payload['layout_parents'] = {path: None}
         payload['entities'].append({'path': path, 'changes': changes})
         if sensor or abstract:
-            changes.update(mount={'entity': target} if abstract else {'entity': target, 'body': body},
+            changes.update(mount={'entity': target, **({'body': body} if body else {})} if abstract else {'entity': target, 'body': body},
                            pose=F.matrix_pose(np.linalg.inv(parent.world()) @ world))
             if abstract:
                 changes['reset'] = None  # a followed entity is positioned by its parent
@@ -3543,8 +3543,8 @@ class Editor:
             project = self.project_name()
             if not project:
                 raise ValueError('新项目先保存，再训练')
-            with self.lock:
-                if self.unsaved():
+            with self.lock:  # 不保存 (saved_only): train what was last saved; the edits stay in the editor
+                if self.unsaved() and not request.get('saved_only'):
                     raise ValueError('有未保存的修改：训练用的是磁盘上的项目，先保存')
             init = {'job': request['from'], 'step': request['step']} if request.get('from') else None
             job = training_jobs.start(project, server=request.get('server') or None, camera=self._view_camera(), init=init)
@@ -4947,7 +4947,17 @@ class Editor:
         self._apply({'revision': self.snapshot['revision'], 'layout_groups': {self.selected[1]: None}},
                     select=None, record=False)
 
+    def _discard_first(self, request):
+        """不保存: drop the unsaved edits (as 重新加载 does) before leaving this project."""
+        if request.get('discard') and (self.unsaved() or self.draft):
+            self.reload.__wrapped__(self)
+
+    def _ui_discard(self, request):
+        """放弃修改: every unsaved edit of the scene and the training page goes; scene.yaml is read again."""
+        self.reload.__wrapped__(self)
+
     def _ui_new_project(self, request):
+        self._discard_first(request)
         from shared.assembly.starter import DEFAULT_TEMPLATE
         self.new_name.value, self.new_template.value = str(request.get('name', '')).strip(), request.get('template') or DEFAULT_TEMPLATE
         self._new_environment.__wrapped__(self)
@@ -4957,6 +4967,7 @@ class Editor:
         self.start_screen = False
 
     def _ui_open_project(self, request):
+        self._discard_first(request)
         self.open_path.value = str(request.get('path', ''))
         self._open_environment.__wrapped__(self)
 
@@ -4964,6 +4975,7 @@ class Editor:
         """The app shows viser's own panels (or hides them): only then are they kept up to date."""
         self.classic = bool(request.get('on'))
         self._rebuild_inspector()
+        self._show_simulation()
 
     def _ui_map_display(self, request):
         path = self._selected_path()
@@ -5014,11 +5026,12 @@ class Editor:
         return {'target': target, 'label': (self.labels.get(target) or target_item['label']), 'bodies': bodies, 'groups': groups,
                 'modes': [*([['physical', physical]] if physical else []), ['layout', '仅摆放']], 'mode': mode,
                 'body': root if mode == 'physical' and item['category'] != 'abstract' else '',
-                'linkable': item['category'] != 'abstract'}
+                # an abstract entity follows the root ('') or one of the target's bodies (a point on the gripper)
+                'linkable': item['category'] != 'abstract' or bool(bodies)}
 
     def _ui_attach(self, request):
         """Parent the selection on ``target``: physically (a sensor on a body, an abstract entity following the
-        root, two physical assets fixed together) or only laid out with it; ``place`` keeps where it is
+        root or one of its bodies, two physical assets fixed together) or only laid out with it; ``place`` keeps where it is
         (``keep``), moves it to the parent's origin keeping its turn (``origin``) or onto the parent's frame
         (``align``)."""
         path, target = self._selected_path(), request.get('target')
@@ -5321,6 +5334,15 @@ class Editor:
 
     def _ui_focus(self, request):
         self.focus_selection.__wrapped__(self)
+
+    def _ui_unhide_all(self, request):
+        """Show every entity hidden in the editor (H); editor-only, nothing is saved."""
+        for owner in list(self.hidden):
+            self._toggle_one(owner)
+
+    def _ui_deselect(self, request):
+        """Select nothing: the right panel shows the scene's task and policy."""
+        self.select.__wrapped__(self, None)
 
     def _ui_delete(self, request):
         # The app asked ui/delete (deletion_message) and the user confirmed in its own dialog.
@@ -6528,8 +6550,8 @@ class Editor:
     def _show_simulation(self):
         """The 项目 tab's physics engine and renderer (train.yaml env.train.init_params), from the backend's
         ``project.SIMULATION_CHOICES``; a choice is pending until saved, like scene edits."""
-        if not hasattr(self, 'simulation_folder'):
-            return
+        if not hasattr(self, 'simulation_folder') or not getattr(self, 'classic', False):
+            return  # the classic panel only (the app's training page has these): kept up to date while it is shown
         from shared.assembly.editing import simulation_settings
         for handle in self.simulation_items:
             handle.remove()
@@ -8738,7 +8760,7 @@ class Editor:
 
     def attach_to(self, path, target, body, physical, matrix=None):
         """Give ``path`` the parent ``target``: a physical relation (sensors mount on ``body``, abstract entities
-        follow the root, two physical assets are fixed together) or a layout one. ``matrix`` is the child's pose
+        follow the root or ``body``, two physical assets are fixed together) or a layout one. ``matrix`` is the child's pose
         in the parent body's frame; by default it keeps its current place."""
         item, info, node = self.items[path], self.info[path], self.info[path]['node']
         abstract, sensor = item['category'] == 'abstract', item['category'] == 'sensor'
@@ -8770,7 +8792,7 @@ class Editor:
                 world = np.linalg.inv(logical['node'].world()) @ world
             changes['pose'] = F.matrix_pose(world)
         elif sensor or abstract:
-            changes.update(mount={'entity': target} if abstract else {'entity': target, 'body': body},
+            changes.update(mount={'entity': target, **({'body': body} if body else {})} if abstract else {'entity': target, 'body': body},
                            pose=F.matrix_pose(matrix))
             if abstract:
                 changes['reset'] = None  # A followed entity is positioned by its parent.

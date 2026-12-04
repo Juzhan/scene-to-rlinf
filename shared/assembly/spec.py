@@ -408,9 +408,9 @@ class WorldSpec:
                         break
                     current = self.resolve_mount(current, ahead.mount).entity
             else:
-                check_mount(mount)
-                if mount.body:
-                    raise ValueError(f"Abstract entity {path} follows an entity root; body mounts are not supported")
+                check_mount(mount)  # a body (a robot's link) must be one of the entity's, by its plain name
+                if mount.body and any(char in mount.body for char in '*?[]().|+'):
+                    raise ValueError(f"Abstract entity {path} follows one body: name it, not a pattern ({mount.body})")
                 if isinstance(followed, Sensor):
                     raise ValueError(f"Abstract entity {path} must follow a physical entity, not a sensor")
             if node.reset is not None:

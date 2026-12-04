@@ -275,6 +275,8 @@ body.rl-classic #rl-app { display: none; }
 .rl-icon:disabled { opacity: .3; cursor: default; }
 #rl-save { height: 32px; padding: 0 16px; border: 0; border-radius: 7px; background: var(--rl-soft); color: var(--rl-mute); font-weight: 600; margin-left: 4px; }
 #rl-save.dirty { background: var(--rl-accent); color: #fff; }
+#rl-discard { height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: none; color: var(--rl-mute); font-size: 12.5px; margin-left: 4px; }
+#rl-discard:hover { background: var(--rl-soft); color: #c92a2a; }
 
 /* ---------------------------------------------------------------- viewport tools (over the canvas) */
 /* wraps to a second row rather than run under the axes at the right (#rl-nav) */

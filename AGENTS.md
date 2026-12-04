@@ -94,7 +94,7 @@
   与物体同等地添加、选中、编辑、删除和选作观察（`<名>.position/orientation`，另有 size 或 direction），
   只是没有模型和物理。没有 goal/随机区域类型，含义由 Task 或模型代码决定；不再有 `regions:` 段。
   抽象体可用 `reset`（region/yaw_range/interval）随机放置；任何实体的 `reset.region` 引用静态矩形/长方体
-  抽象体的场景路径 `world/<名>`。`mount` 只让抽象体读数跟随实体根部或另一个抽象体（如方向跟随随机放置的目标点；不能循环跟随），不是物理约束，且不能再随机复位。
+  抽象体的场景路径 `world/<名>`。`mount` 只让抽象体读数跟随实体根部、实体的某个连杆（`mount.body` 写连杆名，不用通配，如跟随夹爪的点；经机器人接口 frame_pose 读）或另一个抽象体（如方向跟随随机放置的目标点；不能循环跟随），不是物理约束，且不能再随机复位。
   相对量在模型或 Task 代码计算；仿真显示开关为 `visualization.abstract: [名称]`，两后端形状尺寸共用一份规格，仅在项目预览 view/record 画出（显式 --backend 的物理查看器不画）。
   回合内移动分两种来源，经同一后端写入口：场景本身的运动（宠物游走、车沿路径、移动的木箱）写成实体的
   `motion`（`wander` 区域内游走 / `path` 沿路径 / `custom` 调用项目函数，如 NPC 避障；`shared/assembly/motion.py`，编辑器“运动”栏可设，前两种可预览），

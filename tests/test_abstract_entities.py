@@ -69,12 +69,12 @@ def test_reset_region_must_be_a_static_abstract_area(tmp_path):
         RootReset(region="world/area", pose_range={"x": [0, 1]})
 
 
-def test_abstract_mount_follows_an_entity_root_and_cannot_be_randomized(tmp_path):
+def test_abstract_mount_follows_an_entity_root_or_body_and_cannot_be_randomized(tmp_path):
     robot = {"name": "robot", "factory": "dex_cube"}
     point = {"name": "tip", "kind": "abstract", "shape": "point", "mount": {"entity": "world/robot"}}
     world(robot, point, tmp_path=tmp_path)
-    with pytest.raises(ValueError, match="body mounts"):
-        world(robot, {**point, "mount": {"entity": "world/robot", "body": "base"}}, tmp_path=tmp_path)
+    with pytest.raises(ValueError, match="name it, not a pattern"):
+        world(robot, {**point, "mount": {"entity": "world/robot", "body": ".*_hand"}}, tmp_path=tmp_path)
     with pytest.raises(ValueError, match="cannot be randomized"):
         world(robot, area(), {**point, "reset": {"region": "world/area"}}, tmp_path=tmp_path)
     with pytest.raises(ValueError, match="static"):
@@ -329,5 +329,27 @@ def test_assembly_override_replaces_reset_mode(tmp_path):
     cube = {"name": "cube", "assembly": "cube.yaml", "overrides": {".": {"reset": {"region": "world/area"}}}}
     body = world(area(), cube, tmp_path=tmp_path).index()["world/cube"][0]
     assert body.reset.region == "world/area" and not body.reset.pose_range
+
+def test_an_abstract_entity_can_follow_a_robots_link(tmp_path):
+    """A point on the gripper: mounted on one body, it reads that body's pose (the robot interface's frame_pose) and
+    its own pose is in the body's frame."""
+    arm = {"name": "arm", "factory": "franka_panda", "kind": "robot"}
+    grip = {"name": "grip", "kind": "abstract", "shape": "point", "mount": {"entity": "world/arm", "body": "panda_hand"},
+            "pose": {"position": [0., 0., .1], "orientation": [1., 0., 0., 0.]}}
+    world(arm, grip, tmp_path=tmp_path)
+    settings = {"name": "world", "entities": [arm, grip]}
+    assert commanded_entity(settings, abstract_entities(settings)["grip"])["mount_body"] == "panda_hand"
+    asked = []
+
+    class Arm:
+        def frame_pose(self, frame):
+            asked.append(frame)  # the hand 1 m up, turned 90 degrees about x: its local z is world -y
+            return torch.tensor([[0., 0., 1.]]), torch.tensor([[sqrt(.5), sqrt(.5), 0., 0.]])
+    env = SimpleNamespace(device="cpu", num_envs=1)
+    read = bind_common(env, settings, "grip.position", bind_physical=None, bind_sampled_target=None,
+                       robots=lambda key: Arm())
+    torch.testing.assert_close(read(), torch.tensor([[0., -.1, 1.]]))
+    assert asked == ["panda_hand"]
+
 
 pytestmark = pytest.mark.group_isaaclab3  # runs in the [isaaclab3] dependency group

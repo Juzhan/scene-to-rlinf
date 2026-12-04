@@ -2,14 +2,14 @@
 
 A point, direction, rectangle or box is an ordinary top-level entry in the
 scene ``entities`` list with ``kind: abstract``. It has a pose, can follow a
-physical entity's root through ``mount`` and can be randomized by ``reset`` like
-an asset. The scene only stores geometry and the initial placement; Task and
+physical entity's root -- or one of its bodies, a robot's link (``mount.body``) -- through ``mount`` and can be
+randomized by ``reset`` like an asset. The scene only stores geometry and the initial placement; Task and
 model code decide what an abstract entity means (target, workspace, keep-out
 area, approach direction), and the Task may move it every environment step by
 returning ``set`` (see ``python_task.Runtime``).
 
 Poses use metres and wxyz quaternions in the local environment frame, or in the
-mounted entity's root frame when mounted. Rectangle sizes are full X/Y lengths,
+mounted entity's root (or body) frame when mounted. Rectangle sizes are full X/Y lengths,
 box sizes full X/Y/Z lengths. A direction is the local +X axis of its pose.
 """
 from math import isfinite
@@ -110,6 +110,7 @@ def abstract_catalog(settings):
             elif name in held or node.mount is not None:
                 value = {'abstract': name, 'field': field, 'commanded': name in held,
                          'mount': None if node.mount is None else entity_key(settings, node.mount.entity),
+                         'mount_body': (node.mount.body or None) if node.mount is not None else None,
                          'pose': {'position': list(node.pose.position), 'orientation': list(node.pose.orientation)}}
             else:
                 value = list(pose_field(node.pose, field))
@@ -244,6 +245,7 @@ def commanded_entity(settings, node):
                                                              reset_region=node.reset.region if node.reset else None,
                                                              has_reset=node.reset is not None),
             'mount': None if node.mount is None else entity_key(settings, node.mount.entity),
+            'mount_body': (node.mount.body or None) if node.mount is not None else None,
             **followed_abstract(settings, node)}
 
 

@@ -346,6 +346,26 @@ editor.server.stop()
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
 
 
+def test_unsaved_edits_can_be_dropped_instead_of_saved(tmp_path):
+    """放弃修改 / 不保存: the edits go and the project is as last saved."""
+    project = tmp_path / 'reach'
+    shutil.copytree(ROOT / 'projects/go2_reach', project, ignore=shutil.ignore_patterns('.cache', '__pycache__'))
+    script = f'''
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+from tools.web_editor import Editor
+editor = Editor({str(project / 'scene.yaml')!r}, port=0, native_preview=False)
+before = sorted(editor.items)
+editor.delete_entities([next(path for path, item in editor.items.items() if item.get('category') == 'abstract')])
+assert editor.unsaved() and len(editor.items) == len(before) - 1
+editor._ui_discard({{}})
+assert not editor.unsaved() and sorted(editor.items) == before
+editor.server.stop()
+'''
+    result = subprocess.run([str(EDITOR_PYTHON), '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+
 def test_an_empty_scene_says_what_to_add():
     """A blank project is a room with nothing in it: the load message must not leave the empty view unexplained."""
     from types import SimpleNamespace

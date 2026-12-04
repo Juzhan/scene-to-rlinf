@@ -87,6 +87,7 @@
       <button class="rl-icon" id="rl-log" title="消息：提示和错误都留在这里，可展开看详细输出">${I.log}</button>
       <button class="rl-icon" id="rl-undo" title="撤回 Ctrl+Z">${I.undo}</button>
       <button class="rl-icon" id="rl-redo" title="重做 Ctrl+Shift+Z">${I.redo}</button>
+      <button id="rl-discard" hidden title="放弃全部未保存的修改，回到上次保存的状态（可撤回）">放弃修改</button>
       <button id="rl-save" title="保存到 scene.yaml（Ctrl+S）">保存</button>
     </header>
     <div id="rl-nav" title="点轴：沿该轴看；拖动：绕视点旋转"></div>
@@ -260,6 +261,7 @@
     renderJobs();
     $('rl-project').innerHTML = `${esc(ui.project)}${I.chev}`;
     $('rl-save').classList.toggle('dirty', ui.dirty);
+    $('rl-discard').hidden = !ui.dirty;
     $('rl-undo').disabled = !ui.undo; $('rl-redo').disabled = !ui.redo;
     $('rl-preview').hidden = !ui.command;
     $('rl-problem').hidden = !ui.problem; $('rl-problem').title = ui.problem || '';
@@ -302,6 +304,8 @@
   }
   $('rl-problem').onclick = () => toast(ui.problem, true);
   $('rl-save').onclick = () => act('ui/save', {});
+  $('rl-discard').onclick = () => dialog('放弃修改', '<p>放弃全部未保存的修改，回到上次保存的状态？之后仍可撤回。</p>', [
+    ['取消', '', closeDialog], ['放弃修改', 'danger', () => { closeDialog(); act('ui/discard', {}); }]]);
   $('rl-undo').onclick = () => act('ui/undo', {});
   $('rl-redo').onclick = () => act('ui/redo', {});
   $('rl-preview').onclick = async () => {
@@ -482,6 +486,18 @@
   }, true);
   $('rl-dialog').addEventListener('mousedown', e => { if (e.target.id === 'rl-dialog') closeDialog(); });
 
+  // Unsaved edits before something that needs the project on disk: 取消 / 不保存 / 保存 -> null | 'discard' | 'save'.
+  // What 不保存 means is the caller's (leave the project: drop the edits; train: the version last saved).
+  function settleUnsaved(what, without) {
+    const dirty = (ui && ui.dirty) || (training && training.dirty);
+    if (!dirty) return Promise.resolve('clean');
+    return new Promise(resolve => dialog('有未保存的修改', `<p>${what}之前，要保存这些修改吗？</p>
+      <p class="rl-hint">不保存：${without}</p>`, [
+      ['取消', '', () => { closeDialog(); resolve(null); }],
+      ['不保存', '', () => { closeDialog(); resolve('discard'); }],
+      ['保存', 'primary', async () => { closeDialog(); resolve(await act('ui/save', {}) ? 'save' : null); }]]));
+  }
+  const LEAVE = '修改会丢掉（之前保存的内容不变）';
   // A project was created or opened (from a dialog or the home page): its scene, the home page gone.
   function enterProject() {
     kick(); if (ui) ui.start = false;
@@ -503,9 +519,12 @@
       <p class="rl-dialog-error" id="rl-np-error" hidden></p>`,
       [['取消', '', closeDialog], ['新建', 'primary', async () => {
         // Said in the dialog itself: a toast would sit behind it.
-        const error = $('rl-np-error');
-        try { await api('ui/new_project', {name: $('rl-np-name').value.trim(), template}); closeDialog(); enterProject(); }
-        catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
+        const error = $('rl-np-error'), name = $('rl-np-name').value.trim();
+        closeDialog();
+        const settled = await settleUnsaved('新建项目', LEAVE);
+        if (!settled) return;
+        try { await api('ui/new_project', {name, template, discard: settled === 'discard'}); enterProject(); }
+        catch (failure) { toast(failure.message, true); }
       }]], box => {
         const slot = () => { $('rl-np-template').innerHTML = dd(data.templates, template, v => { template = v; slot(); }, {scope: 'g'}); };
         slot(); box.querySelector('input').select();
@@ -519,9 +538,11 @@
     // Pick one, then 打开 (or double-click it); what goes wrong is said in the dialog, where a toast would be hidden.
     const open = async () => {
       if (!chosen) return;
-      const error = $('rl-op-error');
-      try { await api('ui/open_project', {path: chosen}); closeDialog(); enterProject(); }
-      catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
+      closeDialog();
+      const settled = await settleUnsaved('打开其他项目', LEAVE);
+      if (!settled) return;
+      try { await api('ui/open_project', {path: chosen, discard: settled === 'discard'}); enterProject(); }
+      catch (failure) { toast(failure.message, true); }
     };
     dialog('打开项目', `<label class="find">${I.search}<input id="rl-op-find" placeholder="搜索项目"></label><div class="rl-list" id="rl-op-list"></div>
       <p class="rl-dialog-error" id="rl-op-error" hidden></p>`,
@@ -601,14 +622,18 @@
     if (button.dataset.hmBlank !== undefined) { if (ui) ui.start = false; api('ui/start_done', {}).catch(() => {}); return setMain('scene'); }
     if (button.dataset.open) {
       if (button.classList.contains('current')) return setMain(mainTab);
-      try { await api('ui/open_project', {path: button.dataset.open}); enterProject(); }
+      const settled = await settleUnsaved('打开其他项目', LEAVE);
+      if (!settled) return;
+      try { await api('ui/open_project', {path: button.dataset.open, discard: settled === 'discard'}); enterProject(); }
       catch (failure) { toast(failure.message, true); }
       return;
     }
     if (button.dataset.hmCreate !== undefined) {
       const name = $('rl-hm-name').value.trim(), error = $('rl-hm-error');
+      const settled = await settleUnsaved('新建项目', LEAVE);
+      if (!settled) return;
       try {
-        await api('ui/new_project', {name, template: homeTemplate === 'map' ? 'blank' : homeTemplate});
+        await api('ui/new_project', {name, template: homeTemplate === 'map' ? 'blank' : homeTemplate, discard: settled === 'discard'});
         enterProject();
         if (homeTemplate === 'map') setTimeout(() => $('rl-import').click(), 600);
       } catch (failure) { error.textContent = failure.message.replace(/^⚠️\s*/, '').replace(/^'|'$/g, ''); error.hidden = false; }
@@ -652,13 +677,6 @@
     if (on) { bar.style.left = (on.offsetLeft + 8) + 'px'; bar.style.width = Math.max(on.offsetWidth - 16, 8) + 'px'; }
   }
   new ResizeObserver(() => placeStepBar()).observe($('rl-steps'));
-  // An object's sections: one open at a time, opening one folds the others (to focus). The task and the policy are
-  // read together, so they stay as they are (folding one when the other opens made the panel jump).
-  const TOGETHER = new Set(['task', 'policy']);
-  function openOnly(key, keys = [...document.querySelectorAll('#rl-right .rl-sec')].map(section => section.dataset.sec)) {
-    if (!TOGETHER.has(key)) for (const other of keys) if (!TOGETHER.has(other)) folded.add(other);
-    folded.delete(key);
-  }
   function focusSection(key) {
     if ((sides.right || {}).off) toggleSide('right');
     folded.delete(key);
@@ -905,6 +923,16 @@
       ['删除', confirmDelete, false, 'danger', 'Del']];
   }
 
+  // Right-click on nothing (the 3D view where it hits no entity, the tree's empty space): the same menu everywhere.
+  function emptyMenu() {
+    const anyHidden = tree.rows.some(r => r.hidden), anySelected = tree.rows.some(r => r.selected);
+    return [['添加…', () => openDrawer(), false, '', 'Shift+A'],
+      ['导入文件…', () => $('rl-files').click()], ['导入文件夹…', () => $('rl-folder').click()],
+      ...(anyHidden || anySelected ? [null] : []),
+      ...(anyHidden ? [['全部显示', () => act('ui/unhide_all', {})]] : []),
+      ...(anySelected ? [['取消选择', () => act('ui/deselect', {}), false, '', 'Esc']] : [])];
+  }
+
   // ------------------------------------------------------------------ tree
   let tree = {revision: null, rows: [], lens: 'scene', role: null, roles: [], train: null, counts: {}};
   const objects = {};
@@ -1091,7 +1119,8 @@
     else if (row.dataset.id) act('outliner/focus', {id: row.dataset.id});
   });
   $('rl-tree').addEventListener('contextmenu', async event => {
-    const row = event.target.closest('.rl-row'); if (!row) return;
+    const row = event.target.closest('.rl-row');
+    if (!row) { menu(event, emptyMenu()); return; }  // the tree's empty space
     event.preventDefault();
     if (row.dataset.object !== undefined) {
       await act('outliner/select_object', {id: row.dataset.entity, object: row.dataset.object});
@@ -1167,8 +1196,8 @@
     await new Promise(resolve => setTimeout(resolve, 260));
     await loadTree(true);
     const r = tree.rows.find(x => x.active);
-    if (!r) return;
     const box = {left: at.x, bottom: at.y};
+    if (!r) { menu(null, emptyMenu(), false, box); return; }  // nothing under the pointer
     if (r.selected_object) {
       const o = (objects[r.id]?.rows || []).find(x => x.id === r.selected_object) || {kind: 'object'};
       menu(null, objectMenu(o, r.id, r.selected_object), false, box);
@@ -1628,8 +1657,9 @@
           await editTraining({op: 'set', name: 'total_num_envs', value: fit}); startTraining(true); }]] : []),
         ['仍然开始', fit ? '' : 'primary', () => { closeDialog(); startTraining(true); }]]);
     }
-    if (ui && ui.dirty) { const saved = await act('ui/save', {}); if (!saved) return; }
-    const job = await act('jobs/start', {server: runAt || null});
+    const settled = await settleUnsaved('开始训练', '训练上次保存的版本，修改留在编辑器里');
+    if (!settled) return;
+    const job = await act('jobs/start', {server: runAt || null, saved_only: settled === 'discard'});
     if (job && job.id) { await loadJobs(); showJob(job.id); }
   }
   async function testStep(step) {
@@ -2089,8 +2119,9 @@
       <p>任务、奖励可以改；策略的输入和动作要和那次一样，否则启动时报错。</p>`, [
       ['取消', '', closeDialog], ['开始', 'primary', async () => {
         closeDialog();
-        if (ui && ui.dirty) { const saved = await act('ui/save', {}); if (!saved) return; }
-        const job = await act('jobs/start', {server: runAt || null, from: id, step});
+        const settled = await settleUnsaved('接着训练', '训练上次保存的版本，修改留在编辑器里');
+        if (!settled) return;
+        const job = await act('jobs/start', {server: runAt || null, from: id, step, saved_only: settled === 'discard'});
         if (job && job.id) { await loadJobs(); showJob(job.id); }
       }]]);
   }
@@ -2465,7 +2496,7 @@
     const PLACES = [['keep', '保持原位'], ['origin', '移到父物体原点'], ['align', '对齐父物体（位置与朝向）']];
     const draw = box => {
       dropScope('g');
-      const links = [...(choice.mode === 'layout' ? [['', '整体（根部）']] : []), ...options.groups.map(([pattern, label]) => [pattern, label]),
+      const links = [...(choice.mode === 'layout' || d.category === 'abstract' ? [['', '整体（根部）']] : []), ...options.groups.map(([pattern, label]) => [pattern, label]),
                      ...options.bodies.map(b => [b, b])];
       if (choice.mode !== 'layout' && !links.some(([v]) => v === choice.body)) choice.body = options.body;
       box.querySelector('.content').innerHTML = `
@@ -2477,7 +2508,7 @@
         <div class="rl-field col"><span class="rl-lbl">位置</span><div class="rl-seg" data-group="place">${PLACES.map(([m, l]) =>
           `<button data-v="${m}" class="${choice.place === m ? 'on' : ''}">${l}</button>`).join('')}</div></div>
         <p class="rl-hint">${choice.mode === 'layout' ? '只一起摆放：移动父物体时它跟着走，仿真里没有连接。' :
-          d.category === 'sensor' ? '传感器装在连杆上，随连杆运动。' : d.category === 'abstract' ? '读数跟随父物体根部，不是物理约束。' :
+          d.category === 'sensor' ? '传感器装在连杆上，随连杆运动。' : d.category === 'abstract' ? `读数跟随${choice.body ? `连杆 ${esc(choice.body)}` : '父物体根部'}，不是物理约束。` :
           '两个物体在仿真里固定连接；它自己的随机复位会去掉。'}</p>`;
     };
     dialog(`设置 ${d.label} 的父物体`, '', [['取消', '', () => { closeDialog(); act('ui/parent_choice', {}); }],
@@ -2607,7 +2638,8 @@
   right.addEventListener('click', event => {
     const t = event.target, d = inspector;
     const head = t.closest('.rl-sec > h4');
-    if (head) { const key = head.parentElement.dataset.sec; folded.has(key) ? openOnly(key) : folded.add(key); saveSections(); renderInspector(); return; }
+    // each section opens and folds on its own; several can be open at once
+    if (head) { const key = head.parentElement.dataset.sec; folded.has(key) ? folded.delete(key) : folded.add(key); saveSections(); renderInspector(); return; }
     const tab = t.closest('[data-tab]');
     if (tab) return tab.disabled ? undefined : showTab(tab.dataset.tab);
     const a = t.closest('[data-act]')?.dataset.act;

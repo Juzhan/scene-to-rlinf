@@ -59,6 +59,12 @@ def _config_type():
             elif entity.get('mount_abstract'):  # another abstract entity: its own command term
                 followed = self._env.command_manager.get_command(term_name(entity['mount']))
                 position, orientation = followed[:, :3], followed[:, 3:7]
+            elif entity.get('mount_body'):  # one of its bodies (a robot's link)
+                asset = self._env.scene[entity['mount']]
+                if not hasattr(self, '_body'):
+                    self._body = asset.find_bodies(entity['mount_body'])[0][0]
+                position = asset.data.body_link_pos_w[:, self._body] - self._env.scene.env_origins
+                orientation = asset.data.body_link_quat_w[:, self._body]
             else:
                 data = self._env.scene[entity['mount']].data
                 position, orientation = data.root_link_pos_w - self._env.scene.env_origins, data.root_link_quat_w

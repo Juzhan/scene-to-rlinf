@@ -19,8 +19,14 @@ def bind_common(env, settings, path, *, bind_physical, bind_sampled_target, robo
         if isinstance(value, dict) and value['commanded']:
             return bind_sampled_target(value)
         if isinstance(value, dict):
-            # A mounted abstract entity follows its entity's root, or another abstract entity (read the same way,
-            # wherever its pose comes from); a reading only, composed from the backend's physical root readers.
+            # A mounted abstract entity follows its entity's root, one of its bodies (a robot's link, read through the
+            # robot interface like frame_pose), or another abstract entity (read the same way, wherever its pose comes
+            # from); a reading only, composed from the backend's physical readers.
+            if value.get('mount_body'):
+                kinematics = robots(value['mount'])
+                body = value['mount_body']
+                return lambda: tensor_field(mounted_pose(*kinematics.frame_pose(body), value['pose']), value['field'])
+
             def followed(field):
                 key = value['mount'] + '.' + field
                 if key in targets:
