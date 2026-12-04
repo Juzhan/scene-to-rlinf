@@ -196,6 +196,13 @@ def test_a_physics_blowup_in_some_environments_ends_them_as_failures():
         runtime.compute()
 
 
+def test_a_diverged_environment_leaves_a_finite_last_observation_other_rows_untouched():
+    from shared.backends.terminal import finite_rows
+    observation = {'policy': {'joints': torch.tensor([[float('nan'), 1.], [2., 3.], [float('inf'), 4.]])}}
+    cleaned = finite_rows(observation, torch.tensor([0]))['policy']['joints']
+    assert cleaned[:2].tolist() == [[0., 1.], [2., 3.]] and torch.isinf(cleaned[2, 0])  # row 2 is not being reset
+
+
 def _set_runtime(monkeypatch, value):
     from shared.backends.isaaclab3.python_task import Runtime
     modules={'example.task':SimpleNamespace(evaluate=lambda obs:{'set':value}),

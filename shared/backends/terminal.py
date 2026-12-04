@@ -23,6 +23,20 @@ def snapshot(value):
     return deepcopy(value)
 
 
+def finite_rows(value, env_ids):
+    """``value`` with the non-finite numbers of rows ``env_ids`` set to 0: an environment whose simulation diverged
+    (shared/assembly/python_task.py ends it as a failure) leaves NaN in its last observation, which is not used to
+    bootstrap a terminated episode; other rows keep theirs, so a NaN elsewhere still fails the observation check."""
+    if isinstance(value, dict):
+        return {key: finite_rows(item, env_ids) for key, item in value.items()}
+    if isinstance(value, torch.Tensor) and value.is_floating_point() and value.ndim and len(env_ids):
+        rows = value[env_ids]
+        if not torch.isfinite(rows).all():
+            value = value.clone()
+            value[env_ids] = torch.nan_to_num(rows, nan=0., posinf=0., neginf=0.)
+    return value
+
+
 def validate_terminal_observations(manager):
     required = ("_group_obs_term_history_buffer", "_obs_buffer",
                 "_group_obs_class_instances", "_group_obs_class_term_cfgs")
@@ -75,7 +89,8 @@ class TerminalObservationMixin:
                 chain = self.action_manager.get_term('control_chain').chain
             state = chain.snapshot_state() if chain is not None else None
             try:
-                self._terminal_observation = snapshot_terminal_observations(self.observation_manager, self.device)
+                self._terminal_observation = finite_rows(
+                    snapshot_terminal_observations(self.observation_manager, self.device), env_ids)
             finally:
                 if chain is not None:
                     chain.restore_state(state)
