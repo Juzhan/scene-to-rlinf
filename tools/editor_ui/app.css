@@ -209,7 +209,9 @@ body.rl-classic #rl-app { display: none; }
                        transition: transform .15s; }
 .rl-logcard.open .rl-fold { transform: none; }
 .rl-logcard .rl-fold svg { width: 14px; height: 14px; }
-.rl-logtail { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/1.4 ui-monospace, monospace;
+.rl-logcard h4 > :not(.rl-logtail) { flex: none; white-space: nowrap; }
+.rl-logcard h4 > .grow { flex: 1; }
+.rl-logtail { min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/1.4 ui-monospace, monospace;
               color: var(--rl-mute); font-weight: 400; }
 .rl-log { margin: 0; max-height: 280px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: #1e2126; color: #d0d4da;
           font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }

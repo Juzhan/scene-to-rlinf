@@ -1845,8 +1845,8 @@
     // Folded by default (its last line shows); opened or folded by its title, remembered by the browser.
     const lastLine = (job.log || '').trimEnd().split('\n').pop() || '';
     const log = `<section class="rl-tcard rl-logcard${logOpen ? ' open' : ''}"><h4 data-log-toggle title="${logOpen ? '收起' : '展开'}日志">
-      <i class="rl-fold">${I.chev}</i>日志<span class="rl-psub">${esc(phaseLabel)}</span>
-      ${logOpen ? '' : `<span class="rl-logtail">${esc(lastLine)}</span>`}<span class="grow"></span>
+      <i class="rl-fold">${I.chev}</i><span class="rl-logname">日志</span><span class="rl-psub">${esc(phaseLabel)}</span>
+      ${logOpen ? '<span class="grow"></span>' : `<span class="rl-logtail" title="${esc(lastLine)}">${esc(lastLine)}</span>`}
       ${job.commands && job.commands[job.log_phase] ? `<button class="rl-link" data-copy="${esc(job.commands[job.log_phase])}">复制命令</button>` : ''}</h4>
       ${logOpen ? `<pre class="rl-log">${esc(job.log || '')}</pre>` : ''}</section>`;
     return {head, result, curves, log};
