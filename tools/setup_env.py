@@ -30,7 +30,7 @@ from shared.assembly import runtimes  # noqa: E402 - the registry is the single 
 
 # Where each group is installed by default; these are the environments runtimes.py searches.
 ENV_DIRS = {
-    "core": ".venv-core", "editor": ".venv-editor", "import": ".venv-import",
+    "core": ".venv-core", "editor": ".venv-editor", "import": ".venv-import", "scan": ".venv-import", "usd": ".venv-usd",
     "deploy": ".venv-deploy", "isaaclab3": ".venv-il3", "train": ".venv-il3",
     "isaac": ".venv", "mjlab": ".venv-mjlab",
 }

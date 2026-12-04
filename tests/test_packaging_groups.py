@@ -39,6 +39,15 @@ def test_every_group_declares_where_it_comes_from():
     assert not set(extras) - set(runtimes.GROUPS), f"extras missing from runtimes.GROUPS: {set(extras) - set(runtimes.GROUPS)}"
 
 
+def test_setup_env_installs_every_group_where_run_py_finds_it():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("setup_env", ROOT / "tools/setup_env.py")
+    setup_env = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup_env)
+    assert set(runtimes.GROUPS) <= set(setup_env.ENV_DIRS), set(runtimes.GROUPS) - set(setup_env.ENV_DIRS)
+    assert set(setup_env.ENV_DIRS.values()) <= set(runtimes.ENVIRONMENTS)
+
+
 def test_includes_are_known_groups():
     for group, parents in runtimes.INCLUDES.items():
         assert group in runtimes.GROUPS

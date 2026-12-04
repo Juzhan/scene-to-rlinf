@@ -47,7 +47,7 @@
 | `assets/`（机器人、物体、地形、地面、天空盒，约 157 MiB 压缩包） | `python3 tools/asset_bundle.py fetch`，见第 5 节 |
 | `third_party/RLinf-upstream` | `git clone` 后 checkout 固定提交 |
 | Isaac Lab 3 源码 | `git clone` 后 checkout 固定提交，可放在仓库外 |
-| `.venv-il3`（唯一的 Python 环境） | 按第 2 节创建 |
+| `.venv-il3`（主环境）、可选的 `.venv-usd`（MJCF 转换） | 按第 2 节创建 |
 | `outputs/`、`.cache/` | 运行时生成（训练记录、预览、编辑器网格缓存） |
 
 项目权重 `projects/*/weights/*.pt` 很小（各 1–3 MB），随 git 同步；来源记录在同目录的 `WEIGHTS.json`。
@@ -77,7 +77,8 @@ IL3=$HOME/repos/IsaacLab-3.0
 git clone -b release/3.0.0 https://github.com/isaac-sim/IsaacLab.git $IL3
 git -C $IL3 checkout 961760bcb91e3af48e7d116292e57e8ecaefc31e
 
-# 4. 环境：按冻结列表逐包安装（--no-deps 保证与验证环境一致），仿真、训练和网页编辑器都在这一个环境里
+# 4. 环境：按冻结列表逐包安装（--no-deps 保证与验证环境一致）；仿真、训练、网页编辑器、
+#    URDF/xacro 导入（不需要 Isaac Sim）和扫描地图（Open3D、.las/.laz）都在这一个环境里
 uv venv --python 3.12 .venv-il3
 uv pip install --python .venv-il3/bin/python --no-deps \
     --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match \
@@ -85,6 +86,9 @@ uv pip install --python .venv-il3/bin/python --no-deps \
     $(for p in isaaclab isaaclab_assets isaaclab_contrib isaaclab_experimental isaaclab_newton isaaclab_ov \
                isaaclab_physx isaaclab_ppisp isaaclab_rl isaaclab_tasks isaaclab_tasks_experimental \
                isaaclab_visualizers; do echo "-e $IL3/source/$p"; done)
+
+# 5.（可选）导入 MJCF 机器人：转换器自带的 MuJoCo 4.x 与上面环境的 3.12 冲突，单独一个环境，导入时自动找到它
+python3 tools/setup_env.py --with usd          # 创建 .venv-usd，按 requirements/usd.lock.txt 安装
 ```
 
 冻结列表本身不能由解析器重新求解（验证环境是增量安装的，numpy 2.5.1 与 cmeel-boost 的声明范围不符，实际运行正常），
@@ -100,9 +104,11 @@ bash run.sh check piper_pick                                   # 静态检查，
 bash run.sh evaluate piper_pick env.eval.total_num_envs=16     # 约 1 分钟，success_once 应为 1.0
 ```
 
-以上步骤已在全新目录、全新 `.venv-il3` 上复现（2026-10-28）：4 个项目 check 通过，`new` + `smoke` 通过，
+以上步骤（不含第 5 步）已在全新目录、全新 `.venv-il3` 上复现（2026-10-28）：4 个项目 check 通过，`new` + `smoke` 通过，
 piper_pick 评估 147 回合成功率 1.0，go2_chase 评估碰到率 1.0、摔倒 0，
 go2_piper_wholebody（OvPhysX）16 条回合全部跑满 1000 步、失败 0。
+之后冻结列表补了 URDF 转换（urdf-usd-converter 及其依赖）、xacro、laspy/lazrs，与现在的验证环境逐包一致（2026-12-04，
+已核对能从 PyPI 解析；未在全新目录上重装）。
 
 ### 网络
 

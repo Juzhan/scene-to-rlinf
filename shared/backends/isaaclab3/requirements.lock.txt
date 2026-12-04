@@ -98,6 +98,8 @@ jsonschema-specifications==2025.9.1
 jupyter-core==5.9.1
 jupyterlab-widgets==3.0.16
 kiwisolver==1.4.9
+laspy==2.7.0
+lazrs==0.8.2
 lazy-loader==0.5
 libcoal==3.0.2
 libpinocchio==3.9.0
@@ -127,6 +129,7 @@ newton==1.6.1
 newton-usd-schemas==0.5.0
 numba==0.64.0
 numpy==2.5.1
+numpy-stl==4.1.4
 nvidia-cublas==13.1.0.3
 nvidia-cuda-cupti==13.0.85
 nvidia-cuda-nvrtc==13.0.88
@@ -198,6 +201,7 @@ pyquaternion==0.9.9
 pytest==9.1.1
 python-dateutil==2.9.0.post0
 python-discovery==1.6.4
+python-utils==4.2.2
 pyvers==0.2.3
 pyyaml==6.0.3
 qpsolvers==4.13.0
@@ -230,7 +234,8 @@ tensorboard==2.21.0
 tensorboard-data-server==0.7.2
 tensordict==0.14.2
 threadpoolctl==3.6.0
-tokenizers==0.23.0rc0
+tinyobjloader==2.0.0rc13
+tokenizers==0.22.2
 torch==2.11.0+cu130
 torchdata==0.11.0
 torchvision==0.26.0+cu130
@@ -242,6 +247,7 @@ triton==3.6.0
 typer==0.27.2
 typing-extensions==4.16.0
 typing-inspection==0.4.2
+urdf-usd-converter==0.4.0
 urllib3==2.8.0
 usd-exchange==3.0.1
 virtualenv==21.14.5
@@ -252,6 +258,7 @@ websockets==16.1.1
 werkzeug==3.1.8
 widgetsnbextension==4.0.15
 wrapt==2.5.1
+xacro==2.1.1
 xxhash==4.0.2
 yarl==1.25.1
 zipp==4.1.0

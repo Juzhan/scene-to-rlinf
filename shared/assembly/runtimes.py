@@ -46,7 +46,7 @@ COMMAND_GROUPS = {
     "train": ("train",), "assess": ("train",),  # assess runs a project evaluation through the trainer entry
 }
 # Workspace environments searched in this order; the backend's own declaration comes first.
-ENVIRONMENTS = (".venv", ".venv-il3", ".venv-editor", ".venv-mjlab", ".venv-usd")
+ENVIRONMENTS = (".venv", ".venv-il3", ".venv-editor", ".venv-mjlab", ".venv-usd", ".venv-import", ".venv-core", ".venv-deploy")
 OVERRIDE = "RLINF_PYTHON"
 _REEXEC_MARKER = "RLINF_GROUP_INTERPRETER"
 

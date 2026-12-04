@@ -26,3 +26,10 @@ imageio-ffmpeg==0.6.0
 ovrtx==0.5.1.385782
 # Web scene editor (run.py edit) in the same environment; adds only msgspec, websockets, zstandard.
 viser==1.1.1
+# Asset import without Kit in the same environment: URDF -> USD (urdf-usd-converter, with numpy-stl, tinyobjloader,
+# python-utils) and ROS .urdf.xacro sources. MJCF -> USD needs mujoco-core 4.x and lives in .venv-usd (the usd group).
+urdf-usd-converter==0.4.0
+xacro==2.1.1
+# Scanned maps: .las/.laz LiDAR clouds (open3d, for Poisson reconstruction, is already in the lock through Newton).
+laspy==2.7.0
+lazrs==0.8.2
