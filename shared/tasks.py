@@ -358,6 +358,17 @@ class BodyHeight(Term):
         return (_node(self.thing, obs).position[:, 2] - self.height).abs()
 
 
+class Lifted(Term):
+    """1 while the thing is more than ``above`` m above the ground (environment z), else 0: a fixed reward for having
+    picked it up, paid from the first centimetres (a goal high above pays little for them)."""
+
+    def __init__(self, thing, above):
+        self.thing, self.above = thing, float(above)
+
+    def __call__(self, obs):
+        return (_height(self.thing, obs) > self.above).float()
+
+
 class AirTime(Term):
     """Steps of the feet a contact sensor ``feet`` touches with (its mount body matching every foot): each foot that
     lands pays the seconds it was in the air less ``threshold`` (short shuffling steps cost, long strides pay), while

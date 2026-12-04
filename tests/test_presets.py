@@ -138,6 +138,22 @@ def test_the_reward_is_catalog_terms_the_conditions_bring_by_default(tmp_path):
         write(tmp_path, conditions, reward={'terms': [{'kind': 'distance', 'args': {'from': 'entity:ball'}}]})
 
 
+def test_a_lifted_thing_pays_a_fixed_amount(tmp_path):
+    """抬起: the card writes ``Lifted(thing, above)`` and reads it back; it pays 1 above that height, 0 below."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from shared.tasks import Lifted
+    conditions = [{'name': 'inside_region', 'slots': {'subject': 'entity:ball', 'region': 'zone'}}]
+    terms = [{'kind': 'lifted', 'args': {'of': 'entity:ball', 'above': 0.07}, 'weight': 5}]
+    _, text = write(tmp_path, conditions, reward={'terms': terms})
+    assert "terms=[5 * Lifted('ball', 0.07)]," in text
+    assert presets.describe(tmp_path / 'task.py')['reward']['terms'] == [terms[0] | {'weight': 5.0}]
+    obs = SimpleNamespace(ball=SimpleNamespace(position=torch.tensor([[0., 0., 0.03], [0., 0., 0.2]])))
+    assert Lifted('ball', 0.07)(obs).tolist() == [0.0, 1.0]
+
+
 def test_every_reward_row_is_signed_and_the_older_cost_spelling_still_reads(tmp_path):
     """A term's weight adds with its own sign, as an amount or as closeness (``Closeness``: the weight at zero, halving
     every ``half``); a file in the older spelling (``rewards=`` costs, ``penalty``, ``bonus``, ``speed``, ``Approach``)

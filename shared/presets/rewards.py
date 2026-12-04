@@ -53,6 +53,8 @@ KINDS = {
     'air_time': {'class': 'AirTime', 'label': '迈步', 'category': '机器人', 'weight': 1.0, 'unit': 's',
                  'args': (('feet', '足端接触', 'contact'), ('robot', '机器人', 'moving'), ('threshold', '离地', 'number')),
                  'defaults': {'threshold': 0.5}},
+    'lifted': {'class': 'Lifted', 'label': '抬起', 'category': '物体', 'weight': 5.0, 'unit': '',
+               'args': (('of', '谁', 'thing'), ('above', '高于', 'number'))},
     'speed': {'class': 'Speed', 'label': '移动速度', 'category': '物体', 'weight': -0.05, 'unit': 'm/s',
               'args': (('of', '谁', 'moving'),)},
     'approach': {'class': 'Towards', 'label': '朝目标速度', 'category': '机器人', 'weight': 5.0, 'unit': 'm/s',
