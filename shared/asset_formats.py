@@ -2155,6 +2155,23 @@ def usd_authored_mass(path):
                for prim in Usd.PrimRange(stage.GetPseudoRoot(), Usd.TraverseInstanceProxies()))
 
 
+def usd_mass(path):
+    """The mass (kg) a USD authors for its body (the sum of the MassAPI masses on its prims), or None when it
+    authors none (a density only, or nothing). Cached by file time; the editor shows it beside a scaled object."""
+    path = Path(path).resolve()
+    return _usd_mass(str(path), path.stat().st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=None)
+def _usd_mass(path, _mtime):
+    from pxr import Usd, UsdPhysics
+    stage = Usd.Stage.Open(path)
+    masses = [UsdPhysics.MassAPI(prim).GetMassAttr().Get() for prim in Usd.PrimRange(stage.GetPseudoRoot(), Usd.TraverseInstanceProxies())
+              if prim.HasAPI(UsdPhysics.MassAPI)]
+    total = sum(float(mass) for mass in masses if mass)
+    return total or None
+
+
 def usd_bounds(path):
     """``(minimum, maximum)`` corners (m) of the drawn geometry of a USD file's default prim, in that
     prim's own frame (the frame a spawned asset is placed by), or None without drawable geometry. Cheap:

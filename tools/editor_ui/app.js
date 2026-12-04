@@ -1271,6 +1271,7 @@
       if (!row) return;
       return editTraining({op: 'number', index: +index, arg, value: [value]});
     }
+    if (kind === 'mass') return value > 0 ? act('ui/parameter', {name: 'mass', value}) : renderInspector();
     if (kind === 'param') {
       const field = (d.parameters || []).find(f => f.name === a);
       if (field && field.type === 'vector') { const v = [...field.value]; v[+b] = value; field.value = v; return act('ui/parameter', {name: a, value: v}); }
@@ -2374,6 +2375,13 @@
     const out = [];
     let transform = vec3('位置', 'pos', d.position, {step: .01, digits: 4, off: d.locked}) + vec3('旋转', 'rot', d.rotation, {step: 1, digits: 2, off: d.locked});
     if (d.scale) transform += vec3('缩放', 'scale', d.scale, {step: .01, digits: 3});
+    // an object that moves: the mass it has (the asset's, which a scale keeps, unless the scene sets one)
+    if (d.mass) {
+      const own = d.mass.value != null, kg = d.mass.authored != null ? `${+d.mass.authored.toPrecision(3)} kg` : '';
+      transform += `<div class="rl-field rl-mass"><span class="rl-lbl">质量</span>${nf('mass', own ? d.mass.value : d.mass.authored, {step: .01, digits: 3, unit: 'kg'})}
+        ${own ? `<button class="rl-icon sm" data-act="mass_asset" title="${kg ? `用资产写的质量（${kg}）` : '去掉，用资产的质量'}">${I.x}</button>`
+              : `<span class="rl-note" title="资产文件写的质量；缩放不改变它，输入数值改为场景自己的质量">资产</span>`}</div>`;
+    }
     if (d.kind === 'entity') transform += parentLines(d);
     out.push(['transform', '变换', transform]);
     if (d.map) out.push(['map', '地图', `<div class="rl-field"><span class="rl-lbl">显示</span><div class="rl-seg">${d.map.choices.map(([k, l]) =>
@@ -2653,6 +2661,7 @@
     if (a === 'camera') return act('ui/camera', {});
     if (a === 'camera_view') return act('ui/camera_view', {});
     if (a === 'add_model') return act('ui/add_model', {});
+    if (a === 'mass_asset') return act('ui/parameter', {name: 'mass', value: null});
     const rpos = t.closest('[data-rpos]'), ryaw = t.closest('[data-ryaw]');
     if (rpos && d.reset) {
       if (rpos.dataset.rpos === 'fixed') return act('ui/reset', {region: null});

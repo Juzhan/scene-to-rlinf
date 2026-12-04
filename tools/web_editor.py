@@ -4752,6 +4752,9 @@ class Editor:
             else:
                 data['parameters_json'] = self.parameters.get(path, json.dumps(item.get('parameters', {}), ensure_ascii=False, indent=1))
             data['scale'] = self.scale_value(path)
+            data['mass'] = self.mass_field(path)
+            if data['mass'] and data.get('parameters'):  # shown under 缩放, not again among the raw parameters
+                data['parameters'] = [field for field in data['parameters'] if field['name'] != 'mass']
         if item.get('factory') == 'camera':
             width, height, _ = self.camera_optics(item)
             data['camera'] = {'width': width, 'height': height, 'revision': self.camera_revision, 'error': self.camera_error}
@@ -5028,6 +5031,24 @@ class Editor:
         node = self.info[path]['node']
         local = np.linalg.inv(node.parent.world()) @ world if node.parent is not None else world
         self._ui_pose({'position': [float(v) for v in _xyz(local)], 'rotation': [float(v) for v in F.matrix_euler(local)]})
+
+    def mass_field(self, path):
+        """The 质量 line under 缩放 for an imported object that moves (one rigid body, not fixed): the mass the
+        scene sets (``usd_object.mass``) and the one the asset authors, which a scale keeps (rigid_body_layer)."""
+        item = self.items[path]
+        values = self.parameter_values(item)
+        if item.get('factory') != 'usd_object' or values.get('fix_root_link') or values.get('prim') or not values.get('usd_path'):
+            return None
+        try:
+            from shared.asset_formats import usd_body_structure, usd_mass
+            from shared.assembly.assets import workspace_file
+            source = workspace_file(values['usd_path'])
+            if usd_body_structure(source) != 'rigid':
+                return None
+            authored = usd_mass(source)
+        except (ImportError, OSError, ValueError):  # no pxr in this environment, or the file is not there yet
+            return None
+        return {'value': values.get('mass'), 'authored': authored}
 
     def _ui_scale(self, request):
         path = self._selected_path()

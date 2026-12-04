@@ -354,6 +354,7 @@ def test_a_moving_body_gets_convex_colliders_and_scaled_inertia(tmp_path, monkey
     unscaled = Usd.Stage.Open(str(formats.rigid_body_layer(tmp_path / 'box.usda')))
     plain = unscaled.GetPrimAtPath('/Root/mesh')
     assert tuple(UsdPhysics.MassAPI(plain).GetDiagonalInertiaAttr().Get()) == pytest.approx((.04, .04, .05))
+    assert formats.usd_mass(tmp_path / 'box.usda') == pytest.approx(.65)  # what the editor shows beside 缩放
 
 
 pytestmark = pytest.mark.group_import  # runs in the [import] dependency group
