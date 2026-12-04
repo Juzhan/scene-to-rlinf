@@ -1648,8 +1648,12 @@
   // together (the box icon zooms to a dragged range, ↺ shows all). The raw line is faint under the smoothed one
   // (TensorBoard's debiased moving average); the run's checkpoints are dots on it (filled once tested, orange the one
   // chosen); clicking a chart picks the checkpoint nearest that step for the result above.
-  const smooth = (ys, weight) => { let last = 0, n = 0;
-    return ys.map(y => { last = last * weight + (1 - weight) * y; n++; return weight ? last / (1 - weight ** n) : y; }); };
+  // TensorBoard's debiased moving average; with ``counts`` (how many episodes each point is) a point weighs that much,
+  // so an epoch where one episode happened to end barely moves the line and one where a thousand did sets it.
+  const smooth = (ys, weight, counts) => { let sum = 0, total = 0;
+    return ys.map((y, i) => { const c = counts ? counts[i] || 0 : 1;
+      sum = sum * weight + (1 - weight) * c * y; total = total * weight + (1 - weight) * c;
+      return !weight ? y : total > 0 ? sum / total : y; }); };
   const num = v => Math.abs(v) < 1e-9 ? '0' : Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 1 ? v.toFixed(2) : Math.abs(v) >= 1e-3 || !v ? v.toPrecision(3) : v.toExponential(2);
   let echartsReady = null;
   const loadECharts = () => echartsReady || (echartsReady = new Promise((resolve, reject) => {
@@ -1664,7 +1668,10 @@
   function chartOption(curve, job) {
     const css = getComputedStyle(document.documentElement);
     const accent = css.getPropertyValue('--rl-accent').trim() || '#2e6edc', mute = '#8a919c', line = '#e6e8eb';
-    const points = curve.points || [], xs = points.map(p => p[0]), raw = points.map(p => p[1]), ys = smooth(raw, smoothing);
+    const points = curve.points || [], xs = points.map(p => p[0]), raw = points.map(p => p[1]), counts = curve.episodes;
+    const ys = smooth(raw, smoothing, counts);
+    // a point of an episode metric: its size says how many episodes it is (1 small and faint, ~1000 large)
+    const dot = c => 2.5 + 2 * Math.log10(1 + c);
     // the smoothed value at a step, between the logged points around it (so a mark sits on the line)
     const on = step => { if (!xs.length) return null; let i = 0; while (i < xs.length - 1 && xs[i + 1] < step) i++;
       if (i === xs.length - 1 || xs[i] >= step) return ys[i];
@@ -1686,7 +1693,8 @@
                 formatter: items => {
                   const smoothed = items.find(item => item.seriesId === 's'), original = items.find(item => item.seriesId === 'r');
                   const step = (smoothed || items[0]).value[0], saved = steps.includes(step);
-                  return `第 ${step} 轮${saved ? ' · 存档' : ''}<br><b>${num(smoothed ? smoothed.value[1] : items[0].value[1])}</b>` +
+                  const many = counts ? counts[xs.indexOf(step)] : null;
+                  return `第 ${step} 轮${saved ? ' · 存档' : ''}${many != null ? ` · ${many} 个回合` : ''}<br><b>${num(smoothed ? smoothed.value[1] : items[0].value[1])}</b>` +
                     (original && smoothing ? ` <span style="color:${mute}">原始 ${num(original.value[1])}</span>` : '');
                 }},
       // the box zoom is started from the chart's header (data-chart-zoom); the toolbox itself is kept out of sight
@@ -1697,7 +1705,9 @@
       series: [
         {id: 'r', type: 'line', data: points, showSymbol: false, silent: true, lineStyle: {width: 1, color: accent, opacity: smoothing ? .22 : 0}},
         // a curve of few points (returns logged as episodes end) shows them, else a lone point is invisible
-        {id: 's', type: 'line', data: xs.map((x, i) => [x, ys[i]]), showSymbol: xs.length <= 24, symbolSize: 5,
+        {id: 's', type: 'line', showSymbol: !!counts || xs.length <= 24, symbol: 'circle', symbolSize: 4,
+         data: xs.map((x, i) => counts ? {value: [x, ys[i]], symbol: 'circle', symbolSize: dot(counts[i]),
+           itemStyle: {color: accent, opacity: counts[i] >= 10 ? 1 : .45, borderWidth: 0}} : [x, ys[i]]),
          lineStyle: {width: 1.8, color: accent},
          itemStyle: {color: accent},
          markLine: chosen === null ? {data: []} : {symbol: 'none', silent: true, label: {show: false},
@@ -1780,7 +1790,7 @@
         charts.set(curve.tag, entry);
       }
       box.appendChild(entry.box);  // keeps the group's order
-      const ys = smooth((curve.points || []).map(p => p[1]), smoothing);
+      const ys = smooth((curve.points || []).map(p => p[1]), smoothing, curve.episodes);
       entry.box.querySelector('.hd b').textContent = ys.length ? num(ys[ys.length - 1]) : '';
       // only when what it shows changed: the page refreshes every 2 s, and setting the options again would end a
       // box being drawn or a zoom mode the user turned on

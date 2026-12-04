@@ -938,6 +938,10 @@ def curves(job, group='overview', limit=300):
     for key in ('reward', 'task', 'train', 'rollout', 'time'):
         grouped[key].sort(key=lambda tag: (tag not in LABELS, tag))
     group = group if grouped.get(group) else next((key for key, _ in CURVE_GROUPS if grouped[key]), 'overview')
+    # An episode's numbers (return, success, a task metric) are logged only in epochs where some episode ended, as
+    # the mean of those episodes: one episode in one epoch, a thousand in another (environments that started together
+    # time out together). Each point says how many episodes it is, so the page sizes and weighs it by that.
+    episodes = dict(series.get('env/num_trajectories', ()))
     items = []
     for tag in grouped[group]:
         points = series[tag]
@@ -946,7 +950,10 @@ def curves(job, group='overview', limit=300):
         if points and kept[-1] != points[-1]:
             kept.append(points[-1])
         label = LABELS.get(tag) or _reward_label(tag) or tag.split('/', 1)[1].replace('task/', '', 1)
-        items.append({'tag': tag, 'label': label, 'points': [[step, round(value, 6)] for step, value in kept]})
+        item = {'tag': tag, 'label': label, 'points': [[step, round(value, 6)] for step, value in kept]}
+        if tag.startswith('env/') and tag != 'env/num_trajectories' and episodes:
+            item['episodes'] = [int(episodes.get(step) or 0) for step, _ in kept]
+        items.append(item)
     return {'groups': [[key, label, len(grouped[key])] for key, label in CURVE_GROUPS if grouped[key]],
             'group': group, 'items': items}
 

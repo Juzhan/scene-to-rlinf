@@ -244,6 +244,7 @@ _TABLE = """╭──────╮
 │step=3.166                             │sync_weights=0.0…                      │
 ├──── Environment ────┤
 │return=-7.5                            │success_once={s}                      │
+│num_trajectories={n}                    │                                       │
 │task/reward/air_time=-0.03             │                                       │
 ├──── Training/Actor ────┤
 │actor/approx_kl=0.040                  │                                       │
@@ -258,6 +259,8 @@ def test_curves_show_the_epochs_the_log_has_before_tensorboard_writes_them(jobs,
     log.write_text(_TABLE.format(n=1, s=0.0) + 'noise\n' + _TABLE.format(n=2, s=0.5))
     found = training_jobs.curves(job, 'overview')
     assert {item['tag']: item['points'] for item in found['items']}['env/success_once'] == [[0, 0.0], [1, 0.5]]
+    # an episode metric's points say how many episodes each is (sized and weighed by it on the page)
+    assert {item['tag']: item.get('episodes') for item in found['items']}['env/success_once'] == [1, 2]
     assert ['reward', '奖励', 1] in found['groups'] and ['time', '耗时', 1] in found['groups']  # a cut value is left out
     assert training_jobs.curves(job, 'train')['items'][0]['tag'] == 'train/actor/approx_kl'
     with open(log, 'a') as handle:  # read on from where it stopped
