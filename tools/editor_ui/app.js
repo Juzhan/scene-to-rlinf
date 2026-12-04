@@ -1701,7 +1701,8 @@
     const points = curve.points || [], xs = points.map(p => p[0]), raw = points.map(p => p[1]), counts = curve.episodes;
     const ys = smooth(raw, smoothing, counts);
     // a point of an episode metric: its size says how many episodes it is (1 small and faint, ~1000 large)
-    const dot = c => 2.5 + 2 * Math.log10(1 + c);
+    const dot = c => 2.5 + .8 * Math.log10(1 + c);
+    const sparse = xs.length <= 20;  // a dot per point only while there are few: early in a run every curve is short
     // the smoothed value at a step, between the logged points around it (so a mark sits on the line)
     const on = step => { if (!xs.length) return null; let i = 0; while (i < xs.length - 1 && xs[i + 1] < step) i++;
       if (i === xs.length - 1 || xs[i] >= step) return ys[i];
@@ -1735,11 +1736,11 @@
       series: [
         {id: 'r', type: 'line', data: points, showSymbol: false, silent: true, lineStyle: {width: 1, color: accent, opacity: smoothing ? .22 : 0}},
         // a curve of few points (returns logged as episodes end) shows them, else a lone point is invisible
-        // dots only when the points are few (a run whose episodes end now and then); a dense curve is a line
-        {id: 's', type: 'line', showSymbol: xs.length <= 60, symbol: 'circle', symbolSize: 4,
-         data: xs.map((x, i) => counts && xs.length <= 60 ? {value: [x, ys[i]], symbol: 'circle', symbolSize: dot(counts[i]),
+        // dots only when the points are few (sparse); a denser curve is a line
+        {id: 's', type: 'line', showSymbol: sparse, symbol: 'circle', symbolSize: 3.5,
+         data: xs.map((x, i) => counts && sparse ? {value: [x, ys[i]], symbol: 'circle', symbolSize: dot(counts[i]),
            itemStyle: {color: accent, opacity: counts[i] >= 10 ? 1 : .45, borderWidth: 0}} : [x, ys[i]]),
-         lineStyle: {width: 1.8, color: accent},
+         lineStyle: {width: 1.5, color: accent},
          itemStyle: {color: accent},
          markLine: chosen === null ? {data: []} : {symbol: 'none', silent: true, label: {show: false},
            lineStyle: {color: '#e8590c', type: 'solid', width: 1, opacity: .6}, data: [{xAxis: chosen}]}},

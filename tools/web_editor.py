@@ -3113,7 +3113,8 @@ class Editor:
     def preset_context(self):
         """What the scene decides for a preset: every robot the policy drives, its control mode and nominal pose (its
         joints' default positions in joint_position order; zeros for velocity or effort control)."""
-        robots = []
+        from shared.presets.policies.mlp import gripper_columns
+        robots, grippers = [], {}
         for key, mode in self.robot_modes().items():
             path = self.native_path(key)
             if mode == 'none' or not path:
@@ -3122,8 +3123,23 @@ class Editor:
             positions = self.initial_display(path).get('joint_positions', {})
             robots.append((key, mode, [float(positions.get(row['name'], 0.)) if mode == 'joint_position' else 0.
                                        for row in rows]))
+            if mode == 'joint_position':
+                grippers[key] = gripper_columns(self._joint_shapes(path, rows))
         from shared.assembly.layers import type_name
-        return {'robots': robots, 'obs_type': f'{type_name(self.train_role or "policy")}Obs'}  # a blank project's first layer: policy
+        return {'robots': robots, 'grippers': grippers,
+                'obs_type': f'{type_name(self.train_role or "policy")}Obs'}  # a blank project's first layer: policy
+
+    def _joint_shapes(self, path, rows):
+        """Each row's joint type, limits and whether nothing movable hangs below it (a finger), for gripper_columns."""
+        joints = ((self.info.get(path) or {}).get('kinematics') or {}).get('joints') or []
+        by_name, children_of = {joint['name']: joint for joint in joints}, {}
+        for joint in joints:
+            children_of.setdefault(joint['parent'], []).append(joint)
+
+        def leaf(link):
+            return all(joint.get('type') in (None, 'fixed') and leaf(joint['child']) for joint in children_of.get(link, ()))
+        return [{'name': row['name'], 'type': row['type'], 'limits': (by_name.get(row['name']) or {}).get('limits'),
+                 'leaf': leaf(row['link'])} for row in rows]
 
     @action
     def apply_policy_preset(self, name=None, force=False, parameters=None):

@@ -154,6 +154,42 @@ def test_a_lifted_thing_pays_a_fixed_amount(tmp_path):
     assert Lifted('ball', 0.07)(obs).tolist() == [0.0, 1.0]
 
 
+def test_the_mlp_preset_opens_or_closes_a_gripper():
+    """Fingers (short sliding joints at a branch end, or named so) are only opened or closed, both mirrored fingers the
+    same way; legs, and the many fingers of a dexterous hand, stay continuous."""
+    import importlib.util
+    import sys
+    import tempfile
+    import types
+    import torch
+
+    from shared.presets.policies.mlp import gripper_columns
+    arm = [{'name': f'joint{i}', 'type': 'revolute', 'limits': (-2, 2), 'leaf': False} for i in range(2)]
+    piper = arm + [{'name': 'gripper_joint1', 'type': 'prismatic', 'limits': (0, .05), 'leaf': True},
+                   {'name': 'gripper_joint2', 'type': 'prismatic', 'limits': (-.05, 0), 'leaf': True}]
+    assert gripper_columns(piper) == [(2, 'gripper_joint1', 0, .05), (3, 'gripper_joint2', 0, -.05)]
+    legs = [{'name': 'FL_calf_joint', 'type': 'revolute', 'limits': (-2.7, -.8), 'leaf': True}]
+    hand = arm + [{'name': f'finger{i}', 'type': 'revolute', 'limits': (0, 1.5), 'leaf': True} for i in range(5)]
+    assert gripper_columns(legs) == [] and gripper_columns(hand) == []
+    context = {'robots': [('piper', 'joint_position', [0., 0., .02, -.02])], 'grippers': {'piper': gripper_columns(piper)}}
+    text = presets.render('policy', 'mlp', {}, {'scale': 0.25}, context)
+    folder = Path(tempfile.mkdtemp())
+    package = types.ModuleType('mlp_grip')
+    package.__path__ = [str(folder)]
+    sys.modules['mlp_grip'] = package
+    (folder / 'observation.py').write_text('Action = Targets = PolicyObs = object\n')
+    (folder / 'policy.py').write_text(text)
+    spec = importlib.util.spec_from_file_location('mlp_grip.policy', folder / 'policy.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    action = torch.tensor([[1., -1., .3, .3], [0., 0., -.2, -.4]])
+    targets = module.decode_action(action, None)['piper']
+    assert torch.allclose(targets[:, :2], torch.tensor([[.25, -.25], [0., 0.]]))  # the arm: nominal + SCALE x action
+    assert torch.allclose(targets[:, 2:], torch.tensor([[.05, -.05], [0., 0.]]))  # open both ways, or shut
+    shutil.rmtree(folder, ignore_errors=True)
+    sys.modules.pop('mlp_grip', None)
+
+
 def test_every_reward_row_is_signed_and_the_older_cost_spelling_still_reads(tmp_path):
     """A term's weight adds with its own sign, as an amount or as closeness (``Closeness``: the weight at zero, halving
     every ``half``); a file in the older spelling (``rewards=`` costs, ``penalty``, ``bonus``, ``speed``, ``Approach``)

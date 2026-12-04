@@ -1,16 +1,35 @@
 """预设：MLP 策略（全部输入展平后接多层感知机）。"""
+import re
+
 LABEL = '标准网络'
 MODEL = 'Policy'  # the class it writes, which a layer's `model` must name
 DESCRIPTION = ('数值输入拼接、相机图像各自先过卷积编码器，再接隐藏层输出动作（shared.policy.ObsNet）；'
-               '输入改了不用改代码。动作是每台受控机器人相对名义姿态的增量。')
+               '输入改了不用改代码。动作是每台受控机器人相对名义姿态的增量；夹爪只开或合。')
 SLOTS = ()  # the driven robots come from the scene (context), nothing to choose
 PARAMETERS = ({'name': 'scale', 'label': '动作缩放', 'unit': '', 'default': 0.25, 'min': 0.001, 'max': 5.0},)
 
 
+GRIP_NAME = re.compile(r'finger|gripper|claw|jaw', re.I)
+
+
+def gripper_columns(joints):
+    """A robot's gripper among its driven ``joints`` (``[{'name', 'type', 'limits', 'leaf'}]`` in NOMINAL order):
+    ``[(column, name, shut, open)]`` (``open`` the limit farther from 0: mirrored fingers open
+    both ways) -- short-travel sliding joints at the end of a branch (fingers), or joints named
+    like a gripper's. Only one or two: more (a dexterous hand) stay continuous."""
+    found = [(column, joint['name'], *sorted(map(float, joint['limits']), key=abs))  # (nearer 0, farther from 0)
+             for column, joint in enumerate(joints) if joint.get('limits') and (
+                 joint.get('type') == 'prismatic' and joint.get('leaf') and joint['limits'][1] - joint['limits'][0] <= 0.1
+                 or GRIP_NAME.search(joint['name']))]
+    return found if 1 <= len(found) <= 2 else []
+
+
 def render(slots, parameters, context=None) -> str:
     """``context['robots']``: ``[(name, mode, nominal)]`` of every robot the policy drives, ``nominal`` its joints'
-    default positions in joint_position order (zeros for velocity or effort control)."""
+    default positions in joint_position order (zeros for velocity or effort control). ``context['grippers']``:
+    ``{robot: [(column, name, shut, open)]}`` -- a gripper's joints, only opened or closed (``gripper_columns``)."""
     robots = (context or {}).get('robots') or []
+    grippers = {name: rows for name, rows in ((context or {}).get('grippers') or {}).items() if rows}
     obs = (context or {}).get('obs_type') or 'PolicyObs'  # the trained layer's generated type
     if not robots:
         raise ValueError('场景里没有受策略控制的机器人：先添加机器人，或把它的控制方式从“不控制”改回来')
@@ -18,10 +37,14 @@ def render(slots, parameters, context=None) -> str:
     table = '\n'.join(f"    '{name}': ({', '.join(f'{value:.4g}' for value in nominal)}{',' if len(nominal) == 1 else ''}),"
                       f'  # {len(nominal)} 个关节，{_MODES.get(mode, mode)}'
                       for name, mode, nominal in robots)
+    gripper_table = '\n'.join(f"    '{name}': {{{', '.join(f'{column}: ({shut:.4g}, {open_:.4g})' for column, _, shut, open_ in rows)}}},"
+                              f"  # {'、'.join(joint for _, joint, _, _ in rows)}" for name, rows in grippers.items())
+    gripper_table = f'{{\n{gripper_table}\n}}' if gripper_table else '{}'
     return f'''"""标准网络（由预设生成）：数值输入拼接、相机图像先过卷积编码器，再接隐藏层，输出每台受控机器人相对名义姿态的增量。
 
 输入由 scene.yaml 该层的 inputs 决定，改输入不用改这个文件；隐藏层在 train.yaml 的 actor.model.hidden_dims。
 """
+import torch
 from torch import nn
 
 from shared.policy import ObsNet
@@ -34,6 +57,10 @@ SCALE = {parameters["scale"]:g}  # 网络输出 1 单位时关节目标动多少
 NOMINAL = {{
 {table}
 }}
+# 夹爪只开或合：机器人名 -> {{关节在 NOMINAL 里的位置: (合, 开)}}。这几个关节的输出取平均，大于 0 张开，否则合上；
+# 按 SCALE 连续控制时，探索噪声会让手指每一步在全开和全合之间乱跳，抓住了也拿不稳。生成时按关节判断（末端短行程的
+# 滑动关节，或名字含 finger / gripper），每台机器人最多两个；要连续控制就删掉对应的一行。
+GRIPPER = {gripper_table}
 # 网络以它为参照：别的东西的位置、所有速度和方向换到它的坐标系，它自己的朝向换成它感到的重力方向（ObsNet body）；
 # 走向目标的机器人不必先学坐标变换。改成 None 则按场景坐标原样输入。
 BODY = {body!r}
@@ -53,10 +80,19 @@ class Policy(nn.Module):
 
 
 def decode_action(action: Action, obs: {obs}) -> Targets:
-    """动作按 NOMINAL 的顺序切给每台机器人：目标 = 名义姿态 + SCALE × 动作。第一次决策前动作为 0，机器人保持名义姿态。"""
+    """动作按 NOMINAL 的顺序切给每台机器人：目标 = 名义姿态 + SCALE × 动作（夹爪见 GRIPPER）。第一次决策前动作为 0，
+    机器人保持名义姿态。"""
     targets, start = {{}}, 0
     for name, nominal in NOMINAL.items():
-        targets[name] = action.new_tensor(nominal) + SCALE * action[:, start:start + len(nominal)]
+        part = action[:, start:start + len(nominal)]
+        target = action.new_tensor(nominal) + SCALE * part
+        grip = GRIPPER.get(name)
+        if grip:
+            columns = list(grip)
+            opened = part[:, columns].mean(-1, keepdim=True) > 0
+            target[:, columns] = torch.where(opened, action.new_tensor([grip[c][1] for c in columns]),
+                                             action.new_tensor([grip[c][0] for c in columns]))
+        targets[name] = target
         start += len(nominal)
     return targets
 '''
