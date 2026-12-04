@@ -173,6 +173,29 @@ def test_nonfinite_task_result_names_item_environments_and_metrics(monkeypatch):
         runtime.compute()
 
 
+def test_a_physics_blowup_in_some_environments_ends_them_as_failures():
+    """A scene reading that is NaN in one environment (the simulation diverged there) fails that episode and leaves
+    the others; NaN that the Task makes from finite readings still stops the run."""
+    from shared.assembly.python_task import Runtime
+    data={'ball.position':torch.tensor([[0.,0,1],[float('nan'),0,0],[0.,0,2]])}
+    def evaluate(obs):
+        height=obs.ball.position[:,2]
+        return {'reward':height,'failure':height<0,'metrics':{'height':height}}
+    modules={'example.task':SimpleNamespace(evaluate=evaluate),
+             'example.observation':SimpleNamespace(SceneInfo=ObjectView,SCENE_FIELDS=('ball.position',))}
+    env=SimpleNamespace(num_envs=3,device='cpu',common_step_counter=1,extras={})
+    runtime=Runtime(env,{'module':'example'},{},bind_reader=lambda path:(lambda:data[path]),module_loader=modules.__getitem__)
+    result=runtime.compute()
+    assert result['reward'].tolist()==[1.,0.,2.] and result['failure'].tolist()==[False,True,False]
+    assert runtime.diverged_total==1
+    data['ball.position']=torch.zeros(3,3)
+    env.common_step_counter=2
+    modules['example.task']=SimpleNamespace(evaluate=lambda obs:{'reward':obs.ball.position[:,0]/obs.ball.position[:,1]})
+    runtime=Runtime(env,{'module':'example'},{},bind_reader=lambda path:(lambda:data[path]),module_loader=modules.__getitem__)
+    with pytest.raises(ValueError,match='reward is non-finite'):
+        runtime.compute()
+
+
 def _set_runtime(monkeypatch, value):
     from shared.backends.isaaclab3.python_task import Runtime
     modules={'example.task':SimpleNamespace(evaluate=lambda obs:{'set':value}),

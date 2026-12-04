@@ -193,6 +193,9 @@ PhysX 按广度优先列出关节（Go2：4 个 hip、4 个 thigh、4 个 calf�
   `sdf` 碰撞在 Newton 上按三角网格处理，Franka 手指合拢时直接穿过 5 cm 的纸箱并把它挤开；资产写死的质量、惯量、质心不随 `scale` 变，
   缩到 0.2 的纸箱仍是 0.65 kg、惯量约为 5 cm 方块的 1000 倍、质心偏出 17 cm。修复后同一纸箱用脚本抓取（stiff Franka、差分 IK）能夹稳并抬起，
   与 Isaac Lab 的 `dex_cube` 表现一致。空心物体（碗、箱子）凸包后会被填实，需要容纳东西时设 `fix_root_link` 或在 USD 里给凸分解（保留）。
+  按体积缩小后可能很轻（这个纸箱只剩约 5 g），被夹爪挤压时 Newton 容易发散，需要时用 `mass` 指定（Isaac Lab 的 `dex_cube` 为 0.216 kg）。
+- 个别环境仿真发散（Task 读到的场景读数为 NaN/inf）时，这些环境按失败结束并复位，训练日志打印 `[task] 仿真在 N 个环境中发散…` 与累计次数，
+  其余环境不受影响；全部环境都发散，或 Task 由有限的读数算出 NaN（代码问题）时仍报错停止（`shared/assembly/python_task.py`）。
 - Isaac Lab 的 `UsdFileCfg(scale=...)` 会用 spawn 的缩放替换资产顶层 prim 自带的缩放（包括 `xformOp:scale:unitsResolve`）。isaaclab3 的 `usd_object` 把文件自带的缩放乘回 spawn 缩放；修复前，厘米单位的 GRScenes 包装在仿真里放大了 100 倍。
 
 导入场景的组成：一个场景环境（住宅、仓库）仍是一个 `usd_object` 实体，仿真里整体生成一次；编辑器把它当作一棵物体树（`shared/assembly/composition.py`）。默认 prim 下，Scope 和无类型 prim 是文件夹，路径上第一个 Xform 或几何体是物体（一面墙、一个柜子），除非它自己带了超过 8 个几何子节点（Isaac 场景里装着几千个网格的 `Root`），那它也算文件夹；灯是物体，材质跳过。显示时，超过 40 个物体的文件夹按名称词干分组（`SM_floor ×73`）；GRScenes 的哈希名显示为“文件夹名 + 序号”；只装一个物体的文件夹直接显示成该物体。

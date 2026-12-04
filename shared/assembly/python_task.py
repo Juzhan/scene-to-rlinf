@@ -23,12 +23,18 @@ class Runtime:
         self.step = None
         self.result = None
         self.pending = {}
+        self.diverged = None  # this evaluation: environments whose scene readings are not finite
+        self.diverged_total = 0
 
     def read(self, path):
         if path not in self.signals:
             reader = self.bind_reader(path)
             self.signals.register(path, Signal(reader))
-        return self.signals.read(path)
+        value = self.signals.read(path)
+        if (torch.is_tensor(value) and value.is_floating_point() and value.ndim >= 1
+                and value.shape[0] == self.env.num_envs and self.diverged is not None):
+            self.diverged |= ~torch.isfinite(value.reshape(value.shape[0], -1)).all(-1)
+        return value
 
     def info(self):
         """The project's SceneInfo view of live scene information."""
@@ -39,8 +45,10 @@ class Runtime:
         if self.step == env.common_step_counter:
             return self.result
         info = self.info()
+        self.diverged = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
         with torch.no_grad():
             result = self.evaluate(info)
+        diverged = self.diverged
         if not isinstance(result, dict) or result.keys() - {'reward','success','failure','metrics','set'}:
             raise ValueError('Task.evaluate must return reward/success/failure/metrics/set')
         def tensor(value, name, boolean=False):
@@ -49,6 +57,9 @@ class Runtime:
             if value.shape != (env.num_envs,):
                 raise ValueError(f'Task {name} must contain one value per environment, got shape {tuple(value.shape)}')
             if value.is_floating_point() and not torch.isfinite(value).all():
+                if not (~torch.isfinite(value) & ~diverged).any():
+                    # only where the simulation itself diverged: those environments end as failures (below)
+                    return torch.where(torch.isfinite(value), value, torch.zeros_like(value)).detach().clone()
                 envs = torch.nonzero(~torch.isfinite(value)).flatten()
                 # Name the metric terms that are also non-finite, e.g. one reward_* component.
                 terms = [key for key, item in result.get('metrics', {}).items()
@@ -64,6 +75,17 @@ class Runtime:
                   'success': tensor(result.get('success', False), 'success', True),
                   'failure': tensor(result.get('failure', False), 'failure', True),
                   'metrics': {key: tensor(value, 'metrics.' + key) for key, value in result.get('metrics', {}).items()}}
+        if diverged.any():
+            # A physics blow-up in a few environments (an object read as NaN) ends their episodes as failures and
+            # resets them, rather than stopping the whole run; NaN the Task makes from finite readings still raises.
+            count = int(diverged.sum())
+            if count == env.num_envs:
+                raise ValueError('the simulation diverged in every environment (scene readings are NaN or inf)')
+            result['failure'] = result['failure'] | diverged
+            self.diverged_total += count
+            print(f'[task] 仿真在 {count} 个环境中发散（场景读数为 NaN/inf，例如第 '
+                  f'{torch.nonzero(diverged).flatten()[:4].tolist()} 个），按失败结束并复位；本次运行累计 '
+                  f'{self.diverged_total} 次', flush=True)
         self.pending = pending
         env.extras['task_metrics'] = {key: {'value': value.clone(), 'valid': torch.ones_like(value,dtype=torch.bool)} for key,value in result['metrics'].items()}
         env.extras.setdefault('metrics', {}).update(success=result['success'].clone(), failure=result['failure'].clone())
