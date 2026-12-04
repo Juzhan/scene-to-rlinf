@@ -1524,6 +1524,31 @@
   }
   // 仿真与硬件: the physics engine and renderer the run (and the scene's preview) uses, and the GPUs it runs on -- of
   // this machine, or of the server chosen in 运行在 once it was checked. All go to train.yaml on 保存.
+  const gb = mb => (mb / 1024).toFixed(1);
+  // The memory a run of this recipe takes (from what this project's runs took at most), against what is free on the
+  // chosen GPUs, and what else holds their memory now.
+  function memoryShort(hw, live) {
+    const free = Math.min(...hw.gpus.map(index => (live.find(item => item.index === index) || {}).free_mb).filter(v => v != null));
+    return hw.need && isFinite(free) && hw.per_gpu_mb > free * .92 ? {free, need: hw.per_gpu_mb} : null;
+  }
+  function memoryHtml(hw, live) {
+    if (!live.length) return '';
+    const need = hw.need, short = memoryShort(hw, live);
+    const basis = need ? `按 ${whenOf(need.from.created)} 的运行实测：${need.from.envs} 个环境峰值 ${gb(need.from.peak_mb)} GB${need.fitted ? '' : '（其中约 85% 是固定开销）'}` : '';
+    const head = need
+      ? `<div class="rl-mem${short ? ' short' : ''}"><b>这次约 ${gb(hw.per_gpu_mb)} GB${hw.gpus.length > 1 ? ' / 卡' : ''}</b>
+          <span title="${esc(basis)}">${hw.envs} 个环境 · 固定约 ${gb(need.base_mb)} GB，每 100 个环境约 ${(need.per_env_mb * 100 / 1024).toFixed(2)} GB</span></div>`
+      : '<div class="rl-mem"><span>第一次训练后，按实测显示这个项目要用多少显存</span></div>';
+    const advice = !short ? '' : hw.fit
+      ? `<div class="rl-memtip">空闲 ${gb(short.free)} GB 不够。<button class="rl-btn" data-fit-envs="${hw.fit}">改为 ${hw.fit} 个环境</button>，或关掉下面占用显卡的程序</div>`
+      : `<div class="rl-memtip">空闲 ${gb(short.free)} GB 不够；固定开销就要约 ${gb(need.base_mb)} GB，减少环境数省不下来：先关掉下面占用显卡的程序</div>`;
+    const apps = live.filter(gpu => hw.gpus.includes(gpu.index)).flatMap(gpu => {
+      const listed = gpu.apps.reduce((sum, app) => sum + app.mb, 0), rest = gpu.used_mb - listed;
+      return [...gpu.apps.map(app => `<span title="进程 ${app.pid}">${esc(app.job ? `训练 ${app.job}` : app.name)} ${gb(app.mb)}</span>`),
+              ...(rest > 256 ? [`<span title="不属于任何计算进程：桌面显示、驱动">显示等 ${gb(rest)}</span>`] : [])];
+    });
+    return head + advice + (apps.length ? `<div class="rl-memapps">正在占用（GB）：${apps.join('')}</div>` : '');
+  }
   function hardwareHtml() {
     const sim = training.simulation || {}, hw = training.hardware || {gpus: []};
     const seg = name => sim[name] ? `<div class="rl-seg">${sim[name].options.map(([key, label, hint]) =>
@@ -1534,12 +1559,16 @@
       return {index, name: name.replace(/NVIDIA |GeForce /g, '').trim(), memory: memory ? `${Math.round(parseInt(memory) / 1024)} GB` : ''};
     }) : runAt ? [] : (hw.available || []);
     if (!gpus.length) gpus = hw.gpus.map(index => ({index, name: '', memory: ''}));
+    const live = runAt ? [] : (hw.status || []), liveOf = index => live.find(item => item.index === index);
     const cards = hw.custom ? `<span class="rl-rnote">${esc(hw.custom)}：各组件分开放置，在 train.yaml 里修改</span>`
-      : gpus.map(g => `<button class="rl-gpu${hw.gpus.includes(g.index) ? ' on' : ''}" data-gpu="${g.index}">
-          <b>GPU ${g.index}</b><span>${esc([g.name, g.memory].filter(Boolean).join(' · ') || (runAt ? '检查服务器后显示型号' : ''))}</span></button>`).join('');
+      : gpus.map(g => { const now = liveOf(g.index);
+          const said = now ? `空闲 ${gb(now.free_mb)} / ${gb(now.total_mb)} GB` : [g.name, g.memory].filter(Boolean).join(' · ');
+          return `<button class="rl-gpu${hw.gpus.includes(g.index) ? ' on' : ''}" data-gpu="${g.index}" title="${esc(g.name || '')}">
+          <b>GPU ${g.index}${now ? ` <small>${esc(now.name)}</small>` : ''}</b><span>${esc(said || (runAt ? '检查服务器后显示型号' : ''))}</span>
+          ${now ? `<i class="rl-gbar"><i style="width:${(100 * now.used_mb / now.total_mb).toFixed(1)}%"></i></i>` : ''}</button>`; }).join('');
     const row = (title, body) => body ? `<div class="rl-tsec flat"><h5>${title}</h5><div>${body}</div></div>` : '';
     return `<section class="rl-tcard rl-hw"><h4>仿真与硬件</h4>${row('物理', seg('physics'))}${row('渲染', seg('renderer'))}
-      ${row('显卡', `<div class="rl-gpus">${cards}</div>`)}</section>`;
+      ${row('显卡', `<div class="rl-gpus">${cards}</div>`)}${runAt || hw.custom ? '' : row('显存', memoryHtml(hw, live))}</section>`;
   }
   // ------------------------------------------------------------------ training runs (tools/training_jobs.py)
   // The page: a rail on the left (the settings, then this project's runs, newest first) and what is chosen on the
@@ -1586,7 +1615,19 @@
       renderTraining();
     } catch (error) { /* gone */ }
   }
-  async function startTraining() {
+  async function startTraining(checked) {
+    // Not enough free GPU memory for what this project's runs took: say so first (fewer environments, or as it is).
+    if (!checked && !runAt) await loadTraining(true);  // the GPUs as they are now
+    const hw = training && training.hardware, short = !checked && !runAt && hw && memoryShort(hw, hw.status || []);
+    if (short) {
+      const fit = hw.fit;
+      return dialog('显存可能不够', `<p>这次约需 ${gb(short.need)} GB，所选显卡空闲 ${gb(short.free)} GB。显存不够时训练会在启动时失败。</p>
+        <p>${fit ? `改为 ${fit} 个环境就放得下；` : '固定开销就超出了，减少环境数省不下来；'}也可以先关掉占用显卡的程序（训练设置里列出了它们）。</p>`, [
+        ['取消', '', closeDialog],
+        ...(fit ? [[`改为 ${fit} 个环境并开始`, 'primary', async () => { closeDialog();
+          await editTraining({op: 'set', name: 'total_num_envs', value: fit}); startTraining(true); }]] : []),
+        ['仍然开始', fit ? '' : 'primary', () => { closeDialog(); startTraining(true); }]]);
+    }
     if (ui && ui.dirty) { const saved = await act('ui/save', {}); if (!saved) return; }
     const job = await act('jobs/start', {server: runAt || null});
     if (job && job.id) { await loadJobs(); showJob(job.id); }
@@ -1977,6 +2018,7 @@
     if (button.dataset.jobFrom) return confirmFrom(jobView, +button.dataset.jobFrom);
     if (button.dataset.ckpt) { jobLook.step = +button.dataset.ckpt; return renderTraining(); }
     if (button.dataset.zoomReset !== undefined) return resetZoom();
+    if (button.dataset.fitEnvs) return editTraining({op: 'set', name: 'total_num_envs', value: +button.dataset.fitEnvs});
     if (button.dataset.chartZoom) {  // the next drag on that chart draws the range to zoom to
       const entry = charts.get(button.dataset.chartZoom);
       if (entry) entry.chart.dispatchAction({type: 'takeGlobalCursor', key: 'dataZoomSelect', dataZoomSelectActive: true});

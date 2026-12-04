@@ -221,6 +221,7 @@ def start(project, phases=PHASES, server=None, camera=None, init=None):
                       for phase in phases},
            'run': None, 'snapshot': None, 'checkpoint': None, 'evaluation': None, 'video': None, 'progress': None,
            'tests': {}, 'camera': camera if camera and camera.get('eye') and camera.get('target') else None,
+           'envs': recipe_envs(project),
            'init': init or None}
     job['status'] = 'running'
     _save(job)
@@ -352,6 +353,120 @@ def _kill_group(pid):
             time.sleep(.1)
 
 
+# --------------------------------------------------------------------------------------------- GPUs and memory
+def gpu_status():
+    """This machine's GPUs as they are now: ``[{index, name, total_mb, used_mb, free_mb, apps: [{pid, mb, name,
+    job}]}]`` -- what takes their memory, named (a run of this workspace by its project). [] without nvidia-smi."""
+    def query(what):
+        try:
+            out = subprocess.run(['nvidia-smi', f'--query-{what}', '--format=csv,noheader,nounits'],
+                                 capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return [[cell.strip() for cell in line.split(',')] for line in out.strip().splitlines() if line.strip()]
+    gpus = query('gpu=index,uuid,name,memory.total,memory.used')
+    apps = query('compute-apps=pid,gpu_uuid,used_memory')
+    running = {}
+    for folder in JOBS.iterdir() if JOBS.is_dir() else ():
+        try:
+            job = _load(folder.name)
+        except (KeyError, ValueError, OSError):
+            continue
+        if job.get('status') in RUNNING and job.get('pid'):
+            running[int(job['pid'])] = job['project']
+    found = []
+    for row in gpus:
+        try:
+            index, uuid, name, total, used = int(row[0]), row[1], row[2], int(row[3]), int(row[4])
+        except (ValueError, IndexError):
+            continue
+        listed = []
+        for pid, owner, memory in (app for app in apps if len(app) == 3):
+            if owner != uuid or not pid.isdigit() or not memory.isdigit():
+                continue
+            project = running.get(_pgrp(int(pid)))
+            listed.append({'pid': int(pid), 'mb': int(memory), 'name': _process_name(int(pid)),
+                           'job': project})
+        found.append({'index': index, 'name': name.replace('NVIDIA ', '').replace('GeForce ', ''), 'total_mb': total,
+                      'used_mb': used, 'free_mb': max(0, total - used),
+                      'apps': sorted(listed, key=lambda app: -app['mb'])})
+    return found
+
+
+def _pgrp(pid):
+    try:
+        return int((Path('/proc') / str(pid) / 'stat').read_text().rpartition(')')[2].split()[2])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _process_name(pid):
+    """A process as a person knows it: its script (with its folder when the name says little), or the program."""
+    try:
+        words = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+    except OSError:
+        return str(pid)
+    words = [word.decode(errors='replace') for word in words if word]
+    if not words:
+        return str(pid)
+    if words[0].startswith('ray::'):
+        return 'Ray ' + words[0][5:].split('.')[0]
+    script = next((word for word in words[1:] if word.endswith('.py')), None)
+    if script:
+        path = Path(script)
+        return f'{path.parent.name}/{path.name}' if path.name in ('serve.py', 'server.py', 'main.py', 'app.py') else path.name
+    return Path(words[0]).name
+
+
+def recipe_envs(project):
+    """The project's ``env.train.total_num_envs`` (train.yaml), or None."""
+    try:
+        import yaml
+        recipe = yaml.safe_load((ROOT / 'projects' / project / 'train.yaml').read_text()) or {}
+        return int(recipe['env']['train']['total_num_envs'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+# How a run's memory splits between what every run takes (CUDA contexts of its workers, the physics model, the
+# terrain) and what grows with the environments, when a project has been measured at one count of environments only.
+# Measured on my_scene_5 (Go2 + arm, 40 m terrain): 4958 MiB at 64 environments, 5682 at 1024.
+FIXED_SHARE = .85
+
+
+def memory_need(project, envs):
+    """The GPU memory a training run of ``project`` at ``envs`` environments takes, from what its earlier runs took
+    at most: ``{mb, base_mb, per_env_mb, from: {envs, peak_mb, created}, fitted}`` or None before the first run. Two
+    runs at different counts give the line through them (``fitted``); one is split by FIXED_SHARE."""
+    measured = {}
+    for job in jobs(project):  # newest first: the latest run at each count
+        if job.get('gpu_peak_mb') and job.get('envs') and job['envs'] not in measured:
+            measured[job['envs']] = job
+    if not measured or not envs:
+        return None
+    latest = max(measured.values(), key=lambda job: job['created'])
+    counts = sorted(measured)
+    if len(counts) >= 2:
+        low, high = measured[counts[0]], measured[counts[-1]]
+        per = max(0.0, (high['gpu_peak_mb'] - low['gpu_peak_mb']) / (high['envs'] - low['envs']))
+        base = max(0.0, low['gpu_peak_mb'] - per * low['envs'])
+    else:
+        base = FIXED_SHARE * latest['gpu_peak_mb']
+        per = (latest['gpu_peak_mb'] - base) / latest['envs']
+    return {'mb': round(base + per * envs), 'base_mb': round(base), 'per_env_mb': round(per, 3),
+            'from': {'envs': latest['envs'], 'peak_mb': latest['gpu_peak_mb'], 'created': latest['created']},
+            'fitted': len(counts) >= 2}
+
+
+def fitting_envs(need, free_mb, multiple=1, margin=.92):
+    """The most environments (a multiple of ``multiple``) whose run fits ``free_mb`` (with some room), or None when
+    even ``multiple`` do not: then the fixed part alone is too much."""
+    if not need or not need['per_env_mb']:
+        return None
+    count = int((free_mb * margin - need['base_mb']) / need['per_env_mb']) // multiple * multiple
+    return count if count >= multiple else None
+
+
 # ------------------------------------------------------------------------------------------------------- the driver
 def _phase_log(job_id, phase):
     return JOBS / job_id / f'{phase}.log'
@@ -449,7 +564,11 @@ def _execute(arguments, log_path, job=None, key=None):
         environment = {key: value for key, value in os.environ.items() if key not in ('DISPLAY', _REEXEC_MARKER)}
         process = subprocess.Popen(arguments, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                    env=environment)
-        code, reason = _watch(process, log_path, job)
+        # a training run here: how much GPU memory it takes at most (gpu_status per sample), for memory_need
+        usage = {'peak': 0} if key == 'train' and not (job is not None and _server(job)) else None
+        code, reason = _watch(process, log_path, job, usage=usage)
+    if usage is not None and job is not None and usage['peak']:
+        job['gpu_peak_mb'] = usage['peak']
     return code, _ANSI.sub('', log_path.read_text(errors='replace')), reason
 
 
@@ -459,7 +578,7 @@ FATAL = ((re.compile(r'CUDA error: out of memory|CUDA out of memory|OutOfMemoryE
           '显存不足（CUDA out of memory）：减少并行环境数（训练设置），或先关掉占用显卡的其他程序'),)
 
 
-def _watch(process, log_path, job=None, every=3.0):
+def _watch(process, log_path, job=None, every=3.0, usage=None):
     """Wait for ``process``: ``(exit code, None)``, or if its log shows a FATAL error, end it (and what it started)
     and return ``(-1, reason)``."""
     offset = log_path.stat().st_size if log_path.is_file() else 0
@@ -468,6 +587,10 @@ def _watch(process, log_path, job=None, every=3.0):
             return process.wait(timeout=every), None
         except subprocess.TimeoutExpired:
             pass
+        if usage is not None:
+            mine = set(_group_members(os.getpgrp()))
+            usage['peak'] = max(usage['peak'], sum(app['mb'] for gpu in gpu_status() for app in gpu['apps']
+                                                   if app['pid'] in mine))
         with open(log_path, 'rb') as handle:
             handle.seek(max(0, offset - 200))  # a little overlap: a message split across two reads
             text = handle.read().decode(errors='replace')
@@ -482,21 +605,26 @@ def _watch(process, log_path, job=None, every=3.0):
         return -1, reason
 
 
+def _group_members(group):
+    """Processes of a process group still running (an ended child not reaped yet is gone)."""
+    found = []
+    for entry in Path('/proc').iterdir():
+        if entry.name.isdigit():
+            try:
+                fields = (entry / 'stat').read_text().rpartition(')')[2].split()
+            except OSError:
+                continue
+            if int(fields[2]) == group and fields[0] != 'Z':
+                found.append(int(entry.name))
+    return found
+
+
 def _end_others():
     """End every other process of this driver's group (the phase's run.py, Ray's workers), not the driver itself."""
     group, me = os.getpgrp(), os.getpid()
 
     def members():
-        found = []
-        for entry in Path('/proc').iterdir():
-            if entry.name.isdigit() and int(entry.name) != me:
-                try:
-                    fields = (entry / 'stat').read_text().rpartition(')')[2].split()
-                except OSError:
-                    continue
-                if int(fields[2]) == group and fields[0] != 'Z':  # pgrp; an ended child not reaped yet is gone
-                    found.append(int(entry.name))
-        return found
+        return [pid for pid in _group_members(group) if pid != me]
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in members():
             try:
@@ -531,12 +659,15 @@ def _run_phase(job, phase):
             _save(job)
             return job, False
     syncing = _keep_pulling(job) if phase == 'train' and _server(job) else None
-    code, text, reason = _execute(command(job, phase), log_path, job, phase)
+    measured = dict(job)
+    code, text, reason = _execute(command(job, phase), log_path, measured, phase)
     if syncing:
         syncing.set()
     job = _load(job['id'])
     if reason:
         job['error'] = reason
+    if measured.get('gpu_peak_mb'):
+        job['gpu_peak_mb'] = measured['gpu_peak_mb']
     if _server(job) and phase != 'check':
         if not job.get('run') and _trained(job)[0]:
             job['run'] = str(Path(_trained(job)[0]).parent)

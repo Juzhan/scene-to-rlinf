@@ -3341,7 +3341,42 @@ class Editor:
             return {'gpus': [], 'custom': None, 'available': local_gpus(), 'error': str(error)}
         if self.pending.get('hardware') is not None:
             hardware['gpus'] = list(self.pending['hardware'])
-        return {**hardware, 'available': local_gpus()}
+        return {**hardware, 'available': local_gpus(), **self._memory_state(hardware['gpus'])}
+
+    def _memory_state(self, chosen):
+        """This machine's GPUs now (free memory, what takes it) and what a run of the recipe as edited would take:
+        ``{status, need, envs, multiple, fit}``. ``fit`` is the most environments that fit the chosen GPUs' free
+        memory when the run would not (None when it fits, or when fewer environments would not help)."""
+        from tools import training_jobs
+        from shared.assembly.editing import training_recipe
+        project = self.project_name()
+        status = training_jobs.gpu_status()
+        values = {field['name']: field['value'] for field in training_recipe(self.scene)['fields']}
+        values.update(self.pending.get('training') or {})
+        envs = values.get('total_num_envs')
+        need = training_jobs.memory_need(project, envs) if project and envs else None
+        # environments come in multiples the PPO batches divide (a fixed actor.global_batch_size) and the GPUs share
+        multiple = max(1, len(chosen))
+        try:
+            import math
+            import yaml
+            recipe = yaml.safe_load(Path(self.scene).with_name('train.yaml').read_text()) or {}
+            batch = (recipe.get('actor') or {}).get('global_batch_size')
+            steps = int(values.get('max_steps_per_rollout_epoch') or 1)
+            if isinstance(batch, int) and batch > 0:
+                unit = batch // math.gcd(batch, steps)
+                multiple = unit * multiple // math.gcd(unit, multiple)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        free = min((gpu['free_mb'] for gpu in status if gpu['index'] in chosen), default=None)
+        # Every GPU holds the fixed part (its own workers' contexts, the model); the environments are shared out.
+        gpus = max(1, len(chosen))
+        share = {**need, 'per_env_mb': need['per_env_mb'] / gpus} if need else None
+        per_gpu = round(share['base_mb'] + share['per_env_mb'] * envs) if need else None
+        fit = None
+        if need and free is not None and per_gpu > free * .92:
+            fit = training_jobs.fitting_envs(share, free, multiple)
+        return {'status': status, 'need': need, 'per_gpu_mb': per_gpu, 'envs': envs, 'multiple': multiple, 'fit': fit}
 
     def _randomization_checked(self, rows):
         """The table's rows checked against the scene the way a training run reads them (``randomization.resolve``)."""

@@ -809,3 +809,16 @@ body.rl-classic #rl-back { display: block; position: fixed; left: 50%; top: 10px
 #rl-app .rl-modeline > .rl-nf { flex: none; width: 76px; height: 30px; margin: 0; }
 #rl-app .rl-rterm .hd [data-reward-remove] { margin: 0 -6px 0 0; background: none; }  /* centred on the row; the glyph ends where the fields below end */
 .rl-rterm .rl-rline > .say:first-child { min-width: 46px; }  /* value fields line up across boxes */
+/* GPU memory: free / total on each GPU, what a run takes, what holds the memory now */
+.rl-gpu .rl-gbar { display: block; align-self: stretch; height: 3px; margin-top: 5px; border-radius: 2px; background: #e9ecef; overflow: hidden; }
+.rl-gpu .rl-gbar > i { display: block; height: 100%; background: #8a919c; }
+.rl-gpu b small { font-weight: 500; color: var(--rl-mute); margin-left: 4px; }
+.rl-mem { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+.rl-mem b { font-size: 13px; }
+.rl-mem span { color: var(--rl-mute); }
+.rl-mem.short b { color: #c92a2a; }
+.rl-memtip { margin-top: 6px; padding: 6px 10px; border-radius: 7px; background: #fff5f5; color: #a61e1e; font-size: 12.5px;
+             display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rl-memapps { margin-top: 6px; font-size: 12px; color: var(--rl-mute); display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.rl-memapps span { color: #4a5160; }
+

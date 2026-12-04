@@ -307,4 +307,39 @@ def _pgrp(entry):
         return None
 
 
+def _measured(job_id, envs, peak, created):
+    (training_jobs.JOBS / job_id).mkdir(parents=True)
+    training_jobs._save({'id': job_id, 'project': 'demo', 'created': created, 'status': 'done', 'phases': {},
+                         'envs': envs, 'gpu_peak_mb': peak})
+
+
+def test_the_memory_a_run_takes_comes_from_what_the_projects_runs_took(jobs, monkeypatch):
+    monkeypatch.setattr(training_jobs, 'adopt', lambda project, settle=120.0: None)
+    assert training_jobs.memory_need('demo', 1024) is None  # never measured
+    _measured('a', 1024, 6000, 1.0)
+    one = training_jobs.memory_need('demo', 2048)
+    assert one['base_mb'] == 5100 and one['mb'] == round(5100 + 900 / 1024 * 2048) and not one['fitted']
+    _measured('b', 64, 4958, 2.0)  # a second count: the line through both
+    two = training_jobs.memory_need('demo', 1024)
+    assert two['fitted'] and two['mb'] == 6000 and abs(two['per_env_mb'] - (6000 - 4958) / 960) < 1e-3
+    assert two['from']['envs'] == 64  # the latest run
+    # what fits 5500 MiB free (with room), in multiples of 512; nothing when the fixed part alone is too much
+    assert training_jobs.fitting_envs(two, 5500, 512) is None and training_jobs.fitting_envs(two, 5500, 64) == 128
+    assert training_jobs.fitting_envs({'base_mb': 4000, 'per_env_mb': 1.0}, 6000, 512) == 1024
+    assert training_jobs.fitting_envs({'base_mb': 7000, 'per_env_mb': 1.0}, 6000, 512) is None
+
+
+def test_a_training_phase_records_the_most_gpu_memory_its_processes_took(tmp_path, monkeypatch):
+    import subprocess
+    samples = iter([[{'pid': 11, 'mb': 900}, {'pid': 99, 'mb': 4000}], [{'pid': 11, 'mb': 1500}, {'pid': 12, 'mb': 700}]])
+    monkeypatch.setattr(training_jobs, 'gpu_status', lambda: [{'apps': next(samples, [])}])
+    monkeypatch.setattr(training_jobs, '_group_members', lambda group: [11, 12])  # 99 is someone else's
+    usage = {'peak': 0}
+    log = tmp_path / 'train.log'
+    log.write_text('')
+    process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(.7)'])
+    assert training_jobs._watch(process, log, usage=usage, every=.2) == (0, None)
+    assert usage['peak'] == 2200
+
+
 pytestmark = pytest.mark.group_core
