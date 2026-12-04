@@ -324,9 +324,9 @@ def test_scene_edit_layer_moves_an_object_and_its_collider(tmp_path, monkeypatch
     with pytest.raises(ValueError, match='moved.Meshes/chair'):
         formats.scene_edit_layer(source, moved={'Meshes/chair': {'position': [1, 2]}})
 
-def test_a_moving_body_gets_convex_colliders_and_its_mass_scaled(tmp_path, monkeypatch):
-    """A scaled SimReady-like body: an sdf collider becomes a convex hull, the authored mass shrinks with the volume,
-    and inertia and centre of mass are left to the engine (they were authored for the unscaled object)."""
+def test_a_moving_body_gets_convex_colliders_and_scaled_inertia(tmp_path, monkeypatch):
+    """A scaled SimReady-like body: an sdf collider becomes a convex hull, the authored mass stays, and inertia and
+    centre of mass are left to the engine (they were authored for the unscaled object)."""
     import math
     from pxr import Gf, Usd, UsdGeom, UsdPhysics
     import shared.asset_formats as formats
@@ -347,13 +347,13 @@ def test_a_moving_body_gets_convex_colliders_and_its_mass_scaled(tmp_path, monke
     edited = opened.GetPrimAtPath('/Root/mesh')
     assert UsdPhysics.MeshCollisionAPI(edited).GetApproximationAttr().Get() == 'convexHull'
     api = UsdPhysics.MassAPI(edited)
-    assert api.GetMassAttr().Get() == pytest.approx(.65 * .008)
+    assert api.GetMassAttr().Get() == pytest.approx(.65)
     assert tuple(api.GetDiagonalInertiaAttr().Get()) == (0, 0, 0)
     assert all(math.isinf(value) for value in api.GetCenterOfMassAttr().Get())
-    # unscaled: only the collider changes
+    # unscaled: only the collider changes, the authored inertia stays
     unscaled = Usd.Stage.Open(str(formats.rigid_body_layer(tmp_path / 'box.usda')))
     plain = unscaled.GetPrimAtPath('/Root/mesh')
-    assert UsdPhysics.MassAPI(plain).GetMassAttr().Get() == pytest.approx(.65)
+    assert tuple(UsdPhysics.MassAPI(plain).GetDiagonalInertiaAttr().Get()) == pytest.approx((.04, .04, .05))
 
 
 pytestmark = pytest.mark.group_import  # runs in the [import] dependency group

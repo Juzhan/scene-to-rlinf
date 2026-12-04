@@ -189,11 +189,11 @@ PhysX 按广度优先列出关节（Go2：4 个 hip、4 个 thigh、4 个 calf�
 - `--texture-size PIXELS`、`--simplify-visuals TRIANGLES`：外观减负，供 Newton GL 预览（view/record）和 Newton 相机使用。Newton GL 给每个 Mesh 单独上传一份带 mipmap 的贴图，不共享：GRScenes 商场 MV4AFHQK-ADY8 有 2 万个 Mesh，每个都带贴图（约 600 px），view 在 16 GB 显卡上加载时显存耗尽。贴图压缩是在 `usd/<名>.textures/` 写缩小的副本（原文件不动）。三角形减负按全场总数定一个单网格上限，超过上限的网格做顶点聚类，只保留原三角形的子集，所以 UV、法线、GeomSubset 材质都能沿用。改动都写在二进制子层 `usd/<名>.visuals.usdc`，不碰碰撞体。GRScenes 默认 128 px、1500 万三角形。上述商场：3670 万 → 1490 万三角形，1195 个网格被简化；15461 个图片中 5104 个被缩小；重新包装 87 s。record 显存峰值 9.2 GB（空闲时 1.8 GB），画面带贴图。
 - `--expand-instancers`、`--add-colliders`、`--bare REGEX`：用于没有物理信息的导出（Unreal 的 USD 导出不写任何 UsdPhysics，见 `docs/UE_SCENES.md`）。`--expand-instancers` 把 PointInstancer 展开成每个实例一个 Xform，引用源文件里的原型（Newton 的 USD 导入不读 PointInstancer，UE 的模块化建筑件和植被都是这种形式，不展开就既不显示也不碰撞）；原型自身的变换随引用带入，遮罩和 `invisibleIds` 中的实例跳过，原 instancer 停用，同一原型的副本在编辑器里按重复模型显示。`--add-colliders` 给没有碰撞体、可见、任一方向不小于 5 cm 的 Mesh 加三角网格碰撞体，再由 `--simplify-colliders` 降面。两者都跳过路径匹配 `--bare` 的 prim（默认植被、天空、贴花、粒子；原型全部匹配的 instancer 保持原样）。CARLA Town10HD 裁剪（110 m × 110 m）：展开 118 个 instancer 的 2975 个实例，3172 个网格加碰撞（3450 万三角形，`--simplify-colliders 0.05` 后 263 个物体碰撞体），包装约 80 s、0.9 GB 内存。
 - 会动的单刚体 `usd_object`（不固定、无关节）在 isaaclab3 上经缓存覆盖层（`shared/asset_formats.rigid_body_layer`，`.cache/usd_objects/*_rigid_*`）：
-  三角网格与 `sdf` 碰撞体改为凸包；带 `scale` 时质量乘体积倍数（x·y·z），惯量与质心交给引擎按缩放后的碰撞体计算。原因：SimReady 的
+  三角网格与 `sdf` 碰撞体改为凸包；带 `scale` 时质量保持资产写的值（`mass` 可另指定），惯量与质心交给引擎按缩放后的碰撞体与这个质量计算。原因：SimReady 的
   `sdf` 碰撞在 Newton 上按三角网格处理，Franka 手指合拢时直接穿过 5 cm 的纸箱并把它挤开；资产写死的质量、惯量、质心不随 `scale` 变，
   缩到 0.2 的纸箱仍是 0.65 kg、惯量约为 5 cm 方块的 1000 倍、质心偏出 17 cm。修复后同一纸箱用脚本抓取（stiff Franka、差分 IK）能夹稳并抬起，
   与 Isaac Lab 的 `dex_cube` 表现一致。空心物体（碗、箱子）凸包后会被填实，需要容纳东西时设 `fix_root_link` 或在 USD 里给凸分解（保留）。
-  按体积缩小后可能很轻（这个纸箱只剩约 5 g），被夹爪挤压时 Newton 容易发散，需要时用 `mass` 指定（Isaac Lab 的 `dex_cube` 为 0.216 kg）。
+  质量不按体积缩：缩放是为了合适的尺寸，按体积缩会让这个纸箱只剩约 5 g，被夹爪挤压时 Newton 容易发散；要更真实的质量用 `mass` 指定（Isaac Lab 的 `dex_cube` 为 0.216 kg）。
 - 个别环境仿真发散（Task 读到的场景读数为 NaN/inf）时，这些环境按失败结束并复位，训练日志打印 `[task] 仿真在 N 个环境中发散…` 与累计次数，
   其余环境不受影响；全部环境都发散，或 Task 由有限的读数算出 NaN（代码问题）时仍报错停止（`shared/assembly/python_task.py`）。
 - Isaac Lab 的 `UsdFileCfg(scale=...)` 会用 spawn 的缩放替换资产顶层 prim 自带的缩放（包括 `xformOp:scale:unitsResolve`）。isaaclab3 的 `usd_object` 把文件自带的缩放乘回 spawn 缩放；修复前，厘米单位的 GRScenes 包装在仿真里放大了 100 倍。
