@@ -13,21 +13,27 @@ GRIP_NAME = re.compile(r'finger|gripper|claw|jaw', re.I)
 
 
 def gripper_columns(joints):
-    """A robot's gripper among its driven ``joints`` (``[{'name', 'type', 'limits', 'leaf'}]`` in NOMINAL order):
-    ``[(column, name, shut, open)]`` (``open`` the limit farther from 0: mirrored fingers open
-    both ways) -- short-travel sliding joints at the end of a branch (fingers), or joints named
-    like a gripper's. Only one or two: more (a dexterous hand) stay continuous."""
-    found = [(column, joint['name'], *sorted(map(float, joint['limits']), key=abs))  # (nearer 0, farther from 0)
-             for column, joint in enumerate(joints) if joint.get('limits') and (
-                 joint.get('type') == 'prismatic' and joint.get('leaf') and joint['limits'][1] - joint['limits'][0] <= 0.1
-                 or GRIP_NAME.search(joint['name']))]
-    return found if 1 <= len(found) <= 2 else []
+    """A robot's grippers among its driven ``joints`` (``[{'name', 'type', 'limits', 'leaf', 'parent', 'leader'}]`` in
+    NOMINAL order): ``[[(column, name, first, second)], ...]``, one list per gripper. A joint is a gripper's when it is a
+    short-travel sliding joint at the end of a branch (a finger), is named like one, or leads others through couplings
+    (a gripper driven at one joint). Those on one parent link are one gripper, one or two joints: more (the fingers of a
+    dexterous hand) stay continuous. ``second`` is where an action above 0 goes: for a sliding finger the end farther
+    from 0 (open; mirrored fingers open both ways), for a turning joint its upper limit."""
+    groups = {}
+    for column, joint in enumerate(joints):
+        limits = joint.get('limits')
+        if not limits or not (joint.get('type') == 'prismatic' and joint.get('leaf') and limits[1] - limits[0] <= 0.1
+                              or GRIP_NAME.search(joint['name']) or joint.get('leader')):
+            continue
+        ends = sorted(map(float, limits), key=abs) if joint.get('type') == 'prismatic' else sorted(map(float, limits))
+        groups.setdefault(joint.get('parent'), []).append((column, joint['name'], *ends))
+    return [group for group in groups.values() if len(group) <= 2]
 
 
 def render(slots, parameters, context=None) -> str:
     """``context['robots']``: ``[(name, mode, nominal)]`` of every robot the policy drives, ``nominal`` its joints'
     default positions in joint_position order (zeros for velocity or effort control). ``context['grippers']``:
-    ``{robot: [(column, name, shut, open)]}`` -- a gripper's joints, only opened or closed (``gripper_columns``)."""
+    ``{robot: [[(column, name, first, second)], ...]}`` -- its grippers, only opened or closed (``gripper_columns``)."""
     robots = (context or {}).get('robots') or []
     grippers = {name: rows for name, rows in ((context or {}).get('grippers') or {}).items() if rows}
     obs = (context or {}).get('obs_type') or 'PolicyObs'  # the trained layer's generated type
@@ -37,8 +43,9 @@ def render(slots, parameters, context=None) -> str:
     table = '\n'.join(f"    '{name}': ({', '.join(f'{value:.4g}' for value in nominal)}{',' if len(nominal) == 1 else ''}),"
                       f'  # {len(nominal)} 个关节，{_MODES.get(mode, mode)}'
                       for name, mode, nominal in robots)
-    gripper_table = '\n'.join(f"    '{name}': {{{', '.join(f'{column}: ({shut:.4g}, {open_:.4g})' for column, _, shut, open_ in rows)}}},"
-                              f"  # {'、'.join(joint for _, joint, _, _ in rows)}" for name, rows in grippers.items())
+    gripper_table = '\n'.join(
+        f"    '{name}': [{', '.join('{' + ', '.join(f'{column}: ({first:.4g}, {second:.4g})' for column, _, first, second in group) + '}' for group in groups)}],"
+        f"  # {'；'.join('、'.join(joint for _, joint, _, _ in group) for group in groups)}" for name, groups in grippers.items())
     gripper_table = f'{{\n{gripper_table}\n}}' if gripper_table else '{}'
     return f'''"""标准网络（由预设生成）：数值输入拼接、相机图像先过卷积编码器，再接隐藏层，输出每台受控机器人相对名义姿态的增量。
 
@@ -57,9 +64,10 @@ SCALE = {parameters["scale"]:g}  # 网络输出 1 单位时关节目标动多少
 NOMINAL = {{
 {table}
 }}
-# 夹爪只开或合：机器人名 -> {{关节在 NOMINAL 里的位置: (合, 开)}}。这几个关节的输出取平均，大于 0 张开，否则合上；
-# 按 SCALE 连续控制时，探索噪声会让手指每一步在全开和全合之间乱跳，抓住了也拿不稳。生成时按关节判断（末端短行程的
-# 滑动关节，或名字含 finger / gripper），每台机器人最多两个；要连续控制就删掉对应的一行。
+# 夹爪只开或合：机器人名 -> [每个夹爪 {{关节在 NOMINAL 里的位置: (一端, 另一端)}}]。一个夹爪几个关节的输出取平均，大于 0
+# 到“另一端”，否则到“一端”（滑动的手指另一端是张开）。按 SCALE 连续控制时，探索噪声会让手指每一步在全开和全合之间
+# 乱跳，抓住了也拿不稳。生成时按关节判断（末端短行程的滑动关节、名字含 finger / gripper，或被别的关节联动跟随的驱动
+# 关节），同一连杆上一到两个算一个夹爪；要连续控制就删掉对应的一项。
 GRIPPER = {gripper_table}
 # 网络以它为参照：别的东西的位置、所有速度和方向换到它的坐标系，它自己的朝向换成它感到的重力方向（ObsNet body）；
 # 走向目标的机器人不必先学坐标变换。改成 None 则按场景坐标原样输入。
@@ -86,11 +94,10 @@ def decode_action(action: Action, obs: {obs}) -> Targets:
     for name, nominal in NOMINAL.items():
         part = action[:, start:start + len(nominal)]
         target = action.new_tensor(nominal) + SCALE * part
-        grip = GRIPPER.get(name)
-        if grip:
+        for grip in GRIPPER.get(name, ()):
             columns = list(grip)
-            opened = part[:, columns].mean(-1, keepdim=True) > 0
-            target[:, columns] = torch.where(opened, action.new_tensor([grip[c][1] for c in columns]),
+            second = part[:, columns].mean(-1, keepdim=True) > 0
+            target[:, columns] = torch.where(second, action.new_tensor([grip[c][1] for c in columns]),
                                              action.new_tensor([grip[c][0] for c in columns]))
         targets[name] = target
         start += len(nominal)

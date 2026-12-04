@@ -3130,8 +3130,10 @@ class Editor:
                 'obs_type': f'{type_name(self.train_role or "policy")}Obs'}  # a blank project's first layer: policy
 
     def _joint_shapes(self, path, rows):
-        """Each row's joint type, limits and whether nothing movable hangs below it (a finger), for gripper_columns."""
+        """Each row's joint type, limits, parent link, whether nothing movable hangs below it (a finger) and whether
+        others follow it through couplings (a gripper's drive joint), for gripper_columns."""
         joints = ((self.info.get(path) or {}).get('kinematics') or {}).get('joints') or []
+        leaders = {link.get('leader') for link in (self._couplings(path) or {}).values()}
         by_name, children_of = {joint['name']: joint for joint in joints}, {}
         for joint in joints:
             children_of.setdefault(joint['parent'], []).append(joint)
@@ -3139,7 +3141,8 @@ class Editor:
         def leaf(link):
             return all(joint.get('type') in (None, 'fixed') and leaf(joint['child']) for joint in children_of.get(link, ()))
         return [{'name': row['name'], 'type': row['type'], 'limits': (by_name.get(row['name']) or {}).get('limits'),
-                 'leaf': leaf(row['link'])} for row in rows]
+                 'parent': (by_name.get(row['name']) or {}).get('parent'), 'leaf': leaf(row['link']),
+                 'leader': row['name'] in leaders} for row in rows]
 
     @action
     def apply_policy_preset(self, name=None, force=False, parameters=None):

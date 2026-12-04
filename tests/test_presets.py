@@ -164,12 +164,19 @@ def test_the_mlp_preset_opens_or_closes_a_gripper():
     import torch
 
     from shared.presets.policies.mlp import gripper_columns
-    arm = [{'name': f'joint{i}', 'type': 'revolute', 'limits': (-2, 2), 'leaf': False} for i in range(2)]
-    piper = arm + [{'name': 'gripper_joint1', 'type': 'prismatic', 'limits': (0, .05), 'leaf': True},
-                   {'name': 'gripper_joint2', 'type': 'prismatic', 'limits': (-.05, 0), 'leaf': True}]
-    assert gripper_columns(piper) == [(2, 'gripper_joint1', 0, .05), (3, 'gripper_joint2', 0, -.05)]
-    legs = [{'name': 'FL_calf_joint', 'type': 'revolute', 'limits': (-2.7, -.8), 'leaf': True}]
-    hand = arm + [{'name': f'finger{i}', 'type': 'revolute', 'limits': (0, 1.5), 'leaf': True} for i in range(5)]
+    arm = [{'name': f'joint{i}', 'type': 'revolute', 'limits': (-2, 2), 'leaf': False, 'parent': f'link{i}'} for i in range(2)]
+    piper = arm + [{'name': 'gripper_joint1', 'type': 'prismatic', 'limits': (0, .05), 'leaf': True, 'parent': 'link6'},
+                   {'name': 'gripper_joint2', 'type': 'prismatic', 'limits': (-.05, 0), 'leaf': True, 'parent': 'link6'}]
+    assert gripper_columns(piper) == [[(2, 'gripper_joint1', 0, .05), (3, 'gripper_joint2', 0, -.05)]]
+    # two arms, a gripper each (four fingers, two per hand); a gripper driven at one joint its fingers follow
+    fingers = [{'name': f'{side}_gripper_finger_joint{i}', 'type': 'prismatic', 'limits': (0, .05), 'leaf': True,
+                'parent': f'{side}_gripper_link'} for side in ('left', 'right') for i in (1, 2)]
+    assert [[name for _, name, _, _ in group] for group in gripper_columns(arm + fingers)] == [
+        ['left_gripper_finger_joint1', 'left_gripper_finger_joint2'], ['right_gripper_finger_joint1', 'right_gripper_finger_joint2']]
+    drive = {'name': 'drive_joint', 'type': 'revolute', 'limits': (0, .85), 'leaf': False, 'parent': 'base', 'leader': True}
+    assert gripper_columns(arm + [drive]) == [[(2, 'drive_joint', 0, .85)]]
+    legs = [{'name': 'FL_calf_joint', 'type': 'revolute', 'limits': (-2.7, -.8), 'leaf': True, 'parent': 'thigh'}]
+    hand = arm + [{'name': f'finger{i}', 'type': 'revolute', 'limits': (0, 1.5), 'leaf': True, 'parent': 'palm'} for i in range(5)]
     assert gripper_columns(legs) == [] and gripper_columns(hand) == []
     context = {'robots': [('piper', 'joint_position', [0., 0., .02, -.02])], 'grippers': {'piper': gripper_columns(piper)}}
     text = presets.render('policy', 'mlp', {}, {'scale': 0.25}, context)
