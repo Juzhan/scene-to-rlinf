@@ -162,6 +162,7 @@ body.rl-classic #rl-app { display: none; }
 .rl-jprog { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--rl-mute); }
 .rl-jprog .rl-bar { flex: 1; margin: 0; height: 6px; border-radius: 3px; background: #e9ecef; }
 .rl-jerror { padding: 8px 12px; border-radius: 8px; background: #fff5f5; color: #c92a2a; font-size: 12.5px; }
+.rl-jerror.warn { background: #fff8e6; color: #8a5a00; border-color: #f3dfa8; }
 .rl-resbody { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
 .rl-resnum { flex: 1; min-width: 260px; display: flex; flex-direction: column; gap: 12px; }
 .rl-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }

@@ -1834,7 +1834,8 @@
       <span class="grow"></span>
       ${busyJob(job) ? `<button class="rl-btn danger" data-job-stop="${esc(job.id)}">停止</button>` : ''}</div>
       <div class="rl-steps">${steps}</div>${progress}
-      ${job.error ? `<div class="rl-jerror">${esc(job.error)}</div>` : ''}`;
+      ${job.error ? `<div class="rl-jerror">${esc(job.error)}</div>` : ''}
+      ${!job.error && job.quiet > 300 ? `<div class="rl-jerror warn">日志已 ${Math.floor(job.quiet / 60)} 分钟没有更新，训练可能卡住了：展开日志看最后的输出，必要时停止</div>` : ''}`;
     const result = resultHtml(job);
     const found = job.curves || {};
     const curves = (found.groups || []).length ? `<section class="rl-tcard rl-curves"><h4>曲线<span class="rl-curvehead" data-curvehead></span>

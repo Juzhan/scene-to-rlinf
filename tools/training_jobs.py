@@ -330,14 +330,24 @@ def _remote_kill(job):
         pass
 
 
+def _group_alive(pgid):
+    """Whether any process of the group is left (not only its leader: Ray's workers outlive the run.py that led it)."""
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError, TypeError):
+        return False
+    return True
+
+
 def _kill_group(pid):
+    """End the whole process group: SIGTERM, then SIGKILL for whatever of it is still there after 5 s."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pid, sig)
         except (ProcessLookupError, PermissionError, TypeError):
             return
         for _ in range(50):
-            if not _alive(pid):
+            if not _group_alive(pid):
                 return
             time.sleep(.1)
 
@@ -425,7 +435,8 @@ def pull(job):
 
 
 def _execute(arguments, log_path, job=None, key=None):
-    """Run one command into its log (on the job's server if it has one); ``(exit code, the log's text)``."""
+    """Run one command into its log (on the job's server if it has one); ``(exit code, the log's text, reason)``:
+    ``reason`` says why it was ended early (a FATAL error in its log), else None."""
     if job is not None and _server(job):
         arguments = _remote(job, arguments, key)
     with open(log_path, 'ab') as log:
@@ -436,9 +447,66 @@ def _execute(arguments, log_path, job=None, key=None):
         # Nor does it inherit run.py's re-exec marker (an editor started by run.py has it): the command picks its
         # interpreter afresh, as typed by hand.
         environment = {key: value for key, value in os.environ.items() if key not in ('DISPLAY', _REEXEC_MARKER)}
-        code = subprocess.call(arguments, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                               env=environment)
-    return code, _ANSI.sub('', log_path.read_text(errors='replace'))
+        process = subprocess.Popen(arguments, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   env=environment)
+        code, reason = _watch(process, log_path, job)
+    return code, _ANSI.sub('', log_path.read_text(errors='replace')), reason
+
+
+# Errors after which a run never goes on: a Ray worker that hits one dies in a thread and the rest wait for it
+# forever. Seen in the log, the run is ended at once and the job says why.
+FATAL = ((re.compile(r'CUDA error: out of memory|CUDA out of memory|OutOfMemoryError|cudaErrorMemoryAllocation'),
+          '显存不足（CUDA out of memory）：减少并行环境数（训练设置），或先关掉占用显卡的其他程序'),)
+
+
+def _watch(process, log_path, job=None, every=3.0):
+    """Wait for ``process``: ``(exit code, None)``, or if its log shows a FATAL error, end it (and what it started)
+    and return ``(-1, reason)``."""
+    offset = log_path.stat().st_size if log_path.is_file() else 0
+    while True:
+        try:
+            return process.wait(timeout=every), None
+        except subprocess.TimeoutExpired:
+            pass
+        with open(log_path, 'rb') as handle:
+            handle.seek(max(0, offset - 200))  # a little overlap: a message split across two reads
+            text = handle.read().decode(errors='replace')
+            offset = handle.tell()
+        reason = next((said for pattern, said in FATAL if pattern.search(text)), None)
+        if reason is None:
+            continue
+        if job is not None and _server(job):
+            _remote_kill(job)
+        _end_others()
+        process.wait()
+        return -1, reason
+
+
+def _end_others():
+    """End every other process of this driver's group (the phase's run.py, Ray's workers), not the driver itself."""
+    group, me = os.getpgrp(), os.getpid()
+
+    def members():
+        found = []
+        for entry in Path('/proc').iterdir():
+            if entry.name.isdigit() and int(entry.name) != me:
+                try:
+                    fields = (entry / 'stat').read_text().rpartition(')')[2].split()
+                except OSError:
+                    continue
+                if int(fields[2]) == group and fields[0] != 'Z':  # pgrp; an ended child not reaped yet is gone
+                    found.append(int(entry.name))
+        return found
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in members():
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for _ in range(50):
+            if not members():
+                return
+            time.sleep(.1)
 
 
 def _video(text, job=None):
@@ -463,10 +531,12 @@ def _run_phase(job, phase):
             _save(job)
             return job, False
     syncing = _keep_pulling(job) if phase == 'train' and _server(job) else None
-    code, text = _execute(command(job, phase), log_path, job, phase)
+    code, text, reason = _execute(command(job, phase), log_path, job, phase)
     if syncing:
         syncing.set()
     job = _load(job['id'])
+    if reason:
+        job['error'] = reason
     if _server(job) and phase != 'check':
         if not job.get('run') and _trained(job)[0]:
             job['run'] = str(Path(_trained(job)[0]).parent)
@@ -518,10 +588,12 @@ def drive_test(job_id, step):
         job = _load(job_id)
         job['tests'][key].update(phase=phase, pid=os.getpid())
         _save(job)
-        code, text = _execute(command(job, phase, checkpoint), _test_log(job_id, key, phase), job, f'test_{key}_{phase}')
+        code, text, reason = _execute(command(job, phase, checkpoint), _test_log(job_id, key, phase), job, f'test_{key}_{phase}')
         job = _load(job_id)
         pull(job)
         test = job['tests'][key]
+        if reason:
+            test['error'] = reason
         if test['status'] == 'stopping':
             test.update(status='stopped', phase=None, ended=time.time())
             _save(job)
@@ -529,11 +601,11 @@ def drive_test(job_id, step):
         if phase == 'evaluate':
             test['evaluation'] = _evaluation(text)
             if code or not test['evaluation']:
-                test['error'] = f'评估失败（退出码 {code}）'
+                test['error'] = reason or f'评估失败（退出码 {code}）'
         else:
             test['video'] = _video(text, job)
             if code or not test['video']:
-                test['error'] = test['error'] or f'录像失败（退出码 {code}）'
+                test['error'] = test['error'] or reason or f'录像失败（退出码 {code}）'
         _save(job)
     test.update(status='failed' if test['error'] and not test['evaluation'] else 'done', phase=None, ended=time.time())
     if checkpoint == job.get('checkpoint'):
@@ -765,7 +837,10 @@ def detail(job_id, log_lines=60, group='overview'):
                 'log': _tail(_test_log(job_id, running['step'], log_phase), log_lines), 'commands': {}}
     phase = job.get('phase') or job.get('last_phase') or next((name for name in reversed(PHASES) if name in job['phases']
                                       and job['phases'][name]['status'] not in ('pending', 'skipped')), 'check')
-    return {**job, 'progress': _progress(job), 'curves': curves(job, group), 'log_phase': phase,
+    # seconds the running phase's log has been silent: a run that hangs (a worker died) only stops writing
+    log = _phase_log(job_id, phase)
+    quiet = time.time() - log.stat().st_mtime if job['status'] in RUNNING and log.is_file() else None
+    return {**job, 'progress': _progress(job), 'curves': curves(job, group), 'log_phase': phase, 'quiet': quiet,
             'log': _tail(_phase_log(job_id, phase), log_lines),
             'commands': {name: ' '.join(command(job, name)) for name in job['phases']
                          if name in ('check', 'train') or (job.get('snapshot') and job.get('checkpoint'))},

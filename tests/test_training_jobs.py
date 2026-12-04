@@ -4,6 +4,7 @@ import os
 import sys
 
 import pytest
+from pathlib import Path
 
 from tools import training_jobs
 
@@ -63,7 +64,7 @@ def test_a_phase_picks_its_interpreter_afresh(jobs, monkeypatch):
     """An editor started by run.py carries its re-exec marker; a phase must not, or run.py stays on the wrong Python."""
     monkeypatch.setenv('RLINF_GROUP_INTERPRETER', '1')
     training_jobs.JOBS.parent.mkdir(parents=True)
-    code, text = training_jobs._execute(_script('import os; print(os.environ.get("RLINF_GROUP_INTERPRETER"))'),
+    code, text, _ = training_jobs._execute(_script('import os; print(os.environ.get("RLINF_GROUP_INTERPRETER"))'),
                                         training_jobs.JOBS.parent / 'phase.log')
     assert code == 0 and text.strip().endswith('None')
 
@@ -271,6 +272,39 @@ def test_curves_show_the_epochs_the_log_has_before_tensorboard_writes_them(jobs,
     run.mkdir(parents=True)
     points = {item['tag']: item['points'] for item in training_jobs.curves({**job, 'run': str(jobs)}, 'overview')['items']}
     assert points['env/success_once'] == [[0, .25], [1, .5], [2, 1.0]]
+
+
+def test_a_run_that_runs_out_of_gpu_memory_is_ended_with_the_reason(tmp_path):
+    """A Ray worker that hits CUDA out of memory dies in a thread and the run waits forever: seen in the log, the
+    command and what it started are ended at once."""
+    import subprocess
+    import time
+    hung = ('import subprocess, sys, time; subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"]); '
+            'print("torch.AcceleratorError: CUDA error: out of memory", flush=True); time.sleep(600)')
+    script = f"""
+import sys, time
+sys.path.insert(0, {str(training_jobs.ROOT)!r})
+from pathlib import Path
+from tools import training_jobs
+start = time.time()
+code, text, reason = training_jobs._execute([sys.executable, '-c', {hung!r}], Path({str(tmp_path / 'train.log')!r}))
+print(code, round(time.time() - start), reason)
+"""
+    driver = subprocess.Popen([sys.executable, '-c', script], cwd=training_jobs.ROOT, stdout=subprocess.PIPE, text=True,
+                              start_new_session=True)
+    out, _ = driver.communicate(timeout=60)
+    code, seconds, reason = out.split(' ', 2)
+    assert code == '-1' and int(seconds) < 20 and '显存不足' in reason, out
+    time.sleep(.5)
+    left = [entry.name for entry in Path('/proc').iterdir() if entry.name.isdigit() and _pgrp(entry) == driver.pid]
+    assert left == [], left  # the sleeping child too
+
+
+def _pgrp(entry):
+    try:
+        return int((entry / 'stat').read_text().rpartition(')')[2].split()[2])
+    except (OSError, IndexError, ValueError):
+        return None
 
 
 pytestmark = pytest.mark.group_core
