@@ -203,7 +203,14 @@ body.rl-classic #rl-app { display: none; }
 .rl-curves h4 .rl-seg button { flex: none; padding: 0 10px; font-weight: 500; }
 .rl-curves h4 .rl-seg small { margin-left: 4px; color: var(--rl-mute); font-size: 10.5px; }
 
-.rl-logcard h4 { display: flex; align-items: center; gap: 8px; }
+.rl-logcard h4 { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; margin-bottom: 0; }
+.rl-logcard.open h4 { margin-bottom: 10px; }
+.rl-logcard .rl-fold { display: grid; place-items: center; width: 16px; height: 16px; color: var(--rl-mute); transform: rotate(-90deg);
+                       transition: transform .15s; }
+.rl-logcard.open .rl-fold { transform: none; }
+.rl-logcard .rl-fold svg { width: 14px; height: 14px; }
+.rl-logtail { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/1.4 ui-monospace, monospace;
+              color: var(--rl-mute); font-weight: 400; }
 .rl-log { margin: 0; max-height: 280px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: #1e2126; color: #d0d4da;
           font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
 .rl-page { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }

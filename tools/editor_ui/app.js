@@ -545,6 +545,7 @@
   // weights, layers), its last run and a picture of it when a run recorded one. Shown when the editor opens without
   // a project, and from the project menu.
   let home = null, homeTemplate = 'go2_reach', homeFind = '';
+  const SCAN_MAP_TEMPLATE = false;  // 导入扫描地图: hidden from 新建项目 until the scanned-map workflow is finished
   const ROBOT_NAMES = {go2: 'Go2 机器狗', piper_x: 'Piper X 机械臂', piper: 'Piper 机械臂', franka: 'Franka 机械臂', franka_panda: 'Franka 机械臂', m20: 'M20'};
   const robotsOf = card => [...new Set(card.robots || [])].map(r => ROBOT_NAMES[r] || r).join(' + ');
   const TEMPLATE_TITLES = {blank: '空白场景', go2_reach: '机器狗到达目标', piper_pick: '机械臂抓方块',
@@ -567,7 +568,7 @@
     const taken = new Set(home.projects.map(item => item.name));
     let name = $('rl-hm-name') ? $('rl-hm-name').value : '';
     if (!name || taken.has(name)) { name = 'my_scene'; for (let n = 2; taken.has(name); n++) name = `my_scene_${n}`; }
-    const templates = [...home.templates, {name: 'map', label: '从空白场景开始，导入点云或 3D 高斯扫描的地图', robots: []}];
+    const templates = [...home.templates, ...(SCAN_MAP_TEMPLATE ? [{name: 'map', label: '从空白场景开始，导入点云或 3D 高斯扫描的地图', robots: []}] : [])];
     const tags = card => [card.weights ? '<i class="ok">带权重</i>' : '', card.layers > 1 ? `<i>${card.layers} 层</i>` : ''].join('');
     const tpl = templates.map(card => `<button class="rl-hcard tpl${card.name === homeTemplate ? ' on' : ''}" data-tpl="${esc(card.name)}">
         <div class="pic">${cardPicture(card)}</div><div class="txt"><b>${esc(TEMPLATE_TITLES[card.name] || card.name)}</b>
@@ -1551,6 +1552,7 @@
   let smoothing = +((store && store.getItem('rl.smoothing')) || 0.6);
   // What the open run's page looks at: the checkpoint chosen (null: the last) and the curves' step range (null: all).
   let jobLook = {id: null, step: null, zoom: null, wide: new Set()};
+  let logOpen = !!(store && store.getItem('rl.logOpen') === '1');
   let smoothStart = smoothing;  // the field's value when a run's page is drawn: it keeps its own afterwards, so the card is not redrawn
   const JOB_STATUS = {queued: '排队中', running: '进行中', stopping: '停止中', done: '完成', failed: '失败', stopped: '已停止'};
   const PHASE_STATUS = {pending: '未开始', running: '进行中', done: '完成', failed: '失败', skipped: '跳过', stopped: '已停止'};
@@ -1840,9 +1842,13 @@
         <button class="rl-btn" data-job-board title="这个项目的全部运行，可对比">TensorBoard</button></span></h4>
       <div class="rl-charts" data-chartbox></div></section>` : '';
     const phaseLabel = job.log_label || (phases.find(([key]) => key === job.log_phase) || [])[1] || '';
-    const log = `<section class="rl-tcard rl-logcard"><h4>日志<span class="rl-psub">${esc(phaseLabel)}</span>
-      ${job.commands && job.commands[job.log_phase] ? `<span class="grow"></span><button class="rl-link" data-copy="${esc(job.commands[job.log_phase])}">复制命令</button>` : ''}</h4>
-      <pre class="rl-log">${esc(job.log || '')}</pre></section>`;
+    // Folded by default (its last line shows); opened or folded by its title, remembered by the browser.
+    const lastLine = (job.log || '').trimEnd().split('\n').pop() || '';
+    const log = `<section class="rl-tcard rl-logcard${logOpen ? ' open' : ''}"><h4 data-log-toggle title="${logOpen ? '收起' : '展开'}日志">
+      <i class="rl-fold">${I.chev}</i>日志<span class="rl-psub">${esc(phaseLabel)}</span>
+      ${logOpen ? '' : `<span class="rl-logtail">${esc(lastLine)}</span>`}<span class="grow"></span>
+      ${job.commands && job.commands[job.log_phase] ? `<button class="rl-link" data-copy="${esc(job.commands[job.log_phase])}">复制命令</button>` : ''}</h4>
+      ${logOpen ? `<pre class="rl-log">${esc(job.log || '')}</pre>` : ''}</section>`;
     return {head, result, curves, log};
   }
   function patch(box, key, html) {  // only what changed: a playing video or a scrolled log stays as it is
@@ -1944,6 +1950,10 @@
   $('rl-train').addEventListener('click', event => {
     const toggle = event.target.closest('[data-train-bool]');
     if (toggle) return editTraining({op: 'set', name: toggle.dataset.trainBool, value: !toggle.classList.contains('on')});
+    if (event.target.closest('[data-log-toggle]') && !event.target.closest('button')) {
+      logOpen = !logOpen; if (store) store.setItem('rl.logOpen', logOpen ? '1' : '0');
+      return renderTraining();
+    }
     const button = event.target.closest('#rl-train button');
     if (!button) return;
     const remove = button.dataset.randRemove;
