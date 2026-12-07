@@ -357,6 +357,17 @@ def test_backend_is_recorded_not_part_of_policy_interface(project, tmp_path):
     assert replay.env.eval.init_params.backend == 'mjlab'
 
 
+def test_model_registry_name_is_not_policy_interface(project, tmp_path):
+    """A project copied under a new name registers its model under a new name; its weights still fit."""
+    _, cfg, module = project
+    snapshot = create_snapshot(cfg, module, tmp_path / "run")
+    cfg.actor.model.model_type = "renamed-copy-policy"
+    assert compare_project(snapshot, cfg, module)["policy_interface_matches"]
+    cfg.actor.model.action_dim = 6
+    with pytest.raises(ValueError, match="model.action_dim"):
+        compare_project(snapshot, cfg, module)
+
+
 def test_snapshots_with_backend_in_interface_still_compare(project, tmp_path):
     _, cfg, module = project
     snapshot = create_snapshot(cfg, module, tmp_path / "run")

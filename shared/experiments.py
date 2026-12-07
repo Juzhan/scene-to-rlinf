@@ -462,7 +462,13 @@ def verify_snapshot(path, *, allow_shared_change=False):
 def _policy_interface(signature):
     # Snapshots before 2026-10-22 kept the backend inside the interface. Policy code is
     # compared through _project_sources, since older snapshots hashed its raw bytes.
-    return {key: value for key, value in signature["interface"].items() if key not in ("backends", "code")}
+    # ``model_type`` is the name a project registers its model builder under, so a project
+    # copied under a new name gets a new one; the network is policy.py plus the remaining
+    # model settings, which stay compared.
+    interface = {key: value for key, value in signature["interface"].items() if key not in ("backends", "code")}
+    if isinstance(interface.get("model"), dict):
+        interface["model"] = {key: value for key, value in interface["model"].items() if key != "model_type"}
+    return interface
 
 
 def _backends(signature):
