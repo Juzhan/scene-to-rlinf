@@ -278,6 +278,7 @@ entities:
 - 环境、步进、自动复位与 manager 均为 IL3 原生 `ManagerBasedRLEnv`；由 `isaaclab.app.launch_simulation` 判断是否需要 Kit（无 Kit 相机/可视化时不启动），`Owner.close` 退出它。
 - 物理引擎由训练配方 `env.*.init_params.physics` 选择（命令行如 `+env.train.init_params.physics=ovphysx`），不写进 scene.yaml，同一项目两种引擎都能跑。两者都直接取 IL3 自带运动任务预设 `RoughPhysicsCfg()`：
   - `newton`（默认）：`newton_mjwarp`（NewtonCfg：2 子步、MJWarp njmax 1000/nconmax 300、pyramidal 锥、implicitfast）。`simulation.newton` 覆盖 NewtonCfg 字段，其中 `solver` 覆盖 MJWarpSolverCfg 字段；未知字段报错。
+    抓取小物体时把子步调到 1.25 ms 以下（`dt: 0.005` 时 `simulation.newton.num_substeps: 4`）。MuJoCo 的接触时间常数不低于 2 倍子步，2 个子步（2.5 ms）时接触与摩擦偏软：Franka 夹住 5 cm、0.1 kg 的方块，若手偏离方块中心 1.5 cm 或只夹上沿，抬起时方块绕手指合拢方向转动（至约 70°）后滑落，OvPhysX 同一动作不转。改为 4 个子步后，三种夹法（居中、偏心、只夹上沿）都能抬起；改摩擦锥/impratio、condim 4 扭转摩擦或调软接触刚度都无效（my_scene_8，手写抓取—抬起—带噪声搬运对照）。物理耗时随子步增加，该项目每轮训练约慢 17%。预设默认仍为 2，已有 Newton 权重不受影响。
   - `ovphysx`：`ovphysx`（免 Kit 的 PhysX）。`simulation.physx` 只能设 OvPhysxCfg 暴露的字段（GPU 缓冲等）；isaac 后端 PhysxCfg 里其余的场景选项 OvPhysX 不写入 USD，出现时报 NotImplementedError，不静默忽略。
   - 各引擎忽略对方的块（与 mjlab 忽略 `physx` 相同）；dt/gravity 仍写在 `simulation`。
 - 网页编辑器“项目”页的“仿真（train.yaml）”栏切换物理引擎与渲染器：可选项来自各后端 `project.SIMULATION_CHOICES`（isaaclab3 为 newton/ovphysx 与 newton/ovrtx，isaac、mjlab 为空），与场景修改一样在保存时写入 `train.yaml` 的 `env.train.init_params.physics/renderer`，只改这一两行，注释与格式不动；`view`、评估都按它运行。性能参考：`franka_apple_crate` 加入 SimReady 铝梯（13 个部件、均为 SDF 碰撞）后，OvPhysX 每物理子步从 2.4 ms 升到 9.1 ms，单环境预览每步约 50 ms（约 20 fps，预览上限为 1/step_dt = 50 fps）；Newton 为 3.4 ms/子步、每步约 19 ms；Newton GL 画面每帧约 10–12 ms。
