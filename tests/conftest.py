@@ -10,10 +10,13 @@ fails in a small environment; set ``WORKSPACE_TEST_GROUP`` to collect only that 
 Without the variable all files are collected, as before.
 """
 import os
+import tempfile
 from pathlib import Path
 import re
 
 GROUP = os.environ.get("WORKSPACE_TEST_GROUP", "").strip()
+# Editors started by tests (also in subprocesses) keep source history and drafts out of outputs/editor.
+os.environ.setdefault("RLINF_EDITOR_STATE", tempfile.mkdtemp(prefix="rlinf-editor-state-"))
 MARKER = re.compile(r"^pytestmark = pytest\.mark\.(group_\w+)", re.M)
 
 

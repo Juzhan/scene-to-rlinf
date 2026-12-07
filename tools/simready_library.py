@@ -50,7 +50,8 @@ from shared import simready
 
 PAGE = Path(__file__).with_name('simready_library.html')
 APP = Path(__file__).with_name('editor_ui')
-APP_FILES = {'app.js': 'text/javascript; charset=utf-8', 'app.css': 'text/css; charset=utf-8'}
+APP_FILES = {**{name: 'text/javascript; charset=utf-8' for name in ('app.js', 'code.js', 'vendor/code-editor.js')},
+             **{name: 'text/css; charset=utf-8' for name in ('app.css', 'code.css')}}
 # viser's client with the editor's patches (tools/viser_client/rlinf.patch, built by tools/build_viser_client.py):
 # the editor's page at / (and /editor/), connected to viser's websocket on its own port.
 VIEWER = Path(__file__).with_name('viser_client') / 'viewer.html'
@@ -182,6 +183,8 @@ class _Handler(BaseHTTPRequestHandler):
             if url.path == '/api/ui/camera.jpg':
                 frame = self.editor.ui_camera()
                 return self._send(200, frame, 'image/jpeg') if frame else self._send(204, b'', 'image/jpeg')
+            if url.path.startswith('/api/code/'):
+                return self._send(200, self.editor.code_get(url.path[10:], query))
             if url.path.startswith('/api/ui/'):
                 return self._send(200, self.editor.ui_get(url.path[8:], query))
             if url.path.startswith('/ui/'):
@@ -233,7 +236,13 @@ class _Handler(BaseHTTPRequestHandler):
                 query = dict(urllib.parse.parse_qsl(url.query))
                 return self._send(200, self.editor.import_file(query.get('batch', ''), query.get('path', ''), self.rfile,
                                                                int(self.headers.get('Content-Length') or 0)))
-            request = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+            length = int(self.headers.get('Content-Length') or 0)
+            if not 0 <= length <= 24 * 1024 * 1024:
+                self.close_connection = True
+                return self._send(413, {'error': '请求超过 24 MiB'})
+            request = json.loads(self.rfile.read(length) or b'{}')
+            if not isinstance(request, dict):
+                raise ValueError('请求必须是 JSON 对象')
             if url.path == '/api/import/finish':
                 return self._send(200, self.editor.import_finish(request))
             if url.path == '/api/import/needs':
@@ -247,10 +256,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.editor.outliner_post(url.path[14:], request))
             if url.path.startswith('/api/ui/'):
                 return self._send(200, self.editor.ui_post(url.path[8:], request))
+            if url.path.startswith('/api/code/'):
+                return self._send(200, self.editor.code_post(url.path[10:], request))
             if url.path.startswith('/api/jobs/'):
                 return self._send(200, self.editor.jobs_post(url.path[10:], request))
         except (KeyError, ValueError) as error:
-            return self._send(400, {'error': str(error)})
+            from tools.editor_files import FileConflict
+            return self._send(409 if isinstance(error, FileConflict) else 400, {'error': str(error)})
         except Exception as error:  # noqa: BLE001 - reported to the page
             traceback.print_exc()
             return self._send(500, {'error': str(error)})

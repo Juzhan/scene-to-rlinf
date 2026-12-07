@@ -1,0 +1,32 @@
+#rl-code { position: absolute; inset: var(--rl-top) 0 0; z-index: 60; pointer-events: auto; background: #fff; color: #283445; display: flex; flex-direction: column; }
+#rl-code[hidden], #rl-code [hidden] { display: none !important; }
+#rl-code header { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid #e1e6ed; background: #f8fafc; flex-wrap: wrap; }
+#rl-code header > div { margin-right: 16px; display: grid; gap: 2px; }
+#rl-code .code-project { color: #798597; font-size: 11px; }
+#rl-code button { border: 1px solid #dce2ea; background: white; border-radius: 5px; padding: 6px 10px; text-align: left; }
+#rl-code button:hover { background: #edf3fc; }
+#rl-code button.primary { background: #316ee8; color: white; border-color: #316ee8; }
+#rl-code .grow { flex: 1; }
+#rl-code .code-body { display: flex; flex: 1; min-height: 0; }
+#rl-code .code-files { width: 200px; padding: 12px 8px; flex-shrink: 0; overflow: auto; border-right: 1px solid #e1e6ed; background: #fafbfd; }
+#rl-code .code-files button { display: flex; gap: 8px; width: 100%; border: 0; margin: 3px 0; background: transparent; overflow-wrap: anywhere; font: 12px monospace; }
+#rl-code .code-files button span { margin-left: auto; color: #8995a6; font: 10px system-ui; white-space: nowrap; }
+#rl-code .code-files button.selected { background: #e9f0ff; color: #1f5cc6; }
+#rl-code main { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+#rl-code .code-filebar { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-bottom: 1px solid #eef1f5; }
+#rl-code .code-filebar span { flex: 1; font-size: 11px; color: #8894a4; }
+#rl-code .code-filebar button { font-size: 11px; border: 0; padding: 4px; color: #708099; }
+#rl-code .code-editor { flex: 1; min-height: 120px; overflow: hidden; }
+#rl-code .code-status { background: #f3f6fb; border-top: 1px solid #e1e6ed; font-size: 12px; padding: 8px 16px; min-height: 32px; }
+#rl-code .code-status.error { color: #b73939; }
+#rl-code .code-status button { margin-left: 15px; font-size: 11px; padding: 2px 8px; }
+#rl-code .code-output { max-height: 28vh; overflow: auto; }
+#rl-code .code-log { font: 11px/1.5 monospace; margin: 0; padding: 0 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#rl-code .code-diagnostics button { display: block; width: 100%; color: #b73939; border: 0; border-bottom: 1px solid #f3e4e4; border-radius: 0; font: 12px monospace; white-space: pre-wrap; }
+#rl-code .code-versions { width: 360px; border-left: 1px solid #e1e6ed; overflow: auto; flex-shrink: 0; }
+#rl-code .code-versions header { justify-content: space-between; padding: 10px; }
+#rl-code .code-versions p { color: #8792a0; padding: 0 12px; font-size: 12px; }
+#rl-code .code-version { display: block; margin: 8px; width: calc(100% - 16px); font: 12px monospace; }
+#rl-code .code-compare { padding: 12px; }
+#rl-code .code-compare pre { max-height: 50vh; overflow: auto; white-space: pre-wrap; font: 11px/1.6 monospace; background: #f5f7fa; padding: 10px; }
+@media (max-width: 1000px) { #rl-code .code-files { width: 145px; } #rl-code .code-filebar span { display: none; } #rl-code .code-versions { width: 280px; } }

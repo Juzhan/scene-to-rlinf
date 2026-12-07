@@ -56,7 +56,7 @@ def test_check_runs_project_static_hook(monkeypatch, capsys):
 
     cfg = OmegaConf.create({"runner": {"only_eval": False}, "env": {"train": {"env_type": "probe"}}})
     module = SimpleNamespace(check=Mock(return_value={"entities": 3}))
-    monkeypatch.setattr(run, "compose_project", lambda *_: (cfg, module))
+    monkeypatch.setattr(run, "compose_project", lambda *_, **__: (cfg, module))
     monkeypatch.setattr(rlinf.envs, "get_env_cls", lambda *_: object)
     monkeypatch.setattr(sys, "argv", ["run.py", "check", "probe"])
     run.main()

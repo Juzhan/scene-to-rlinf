@@ -250,7 +250,7 @@ def test_a_run_can_start_from_the_weights_another_saved(jobs, tmp_path, monkeypa
         training_jobs.start('demo', init={'job': source, 'step': 3})
     job = training_jobs.start('demo', init={'job': source, 'step': 4})
     assert job['init'] == {'job': source, 'step': 4, 'checkpoint': str(weights)}
-    assert training_jobs.command(job, 'train') == ['bash', 'run.sh', 'train', 'demo', '--allow-scene-change',
+    assert training_jobs.command(job, 'train') == ['bash', 'run.sh', 'train', 'demo', '--source', job['source'], '--allow-scene-change',
                                                    f'+actor.model.initial_checkpoint={weights}']
     monkeypatch.setattr(training_jobs._servers, 'server', lambda name: {'name': name})
     with pytest.raises(ValueError, match='同一台机器'):

@@ -43,7 +43,7 @@
     undo: svg('<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>'), redo: svg('<path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>'),
     play: svg('<path d="M7 4l13 8-13 8z"/>'), focus: svg('<circle cx="12" cy="12" r="3"/><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/>'),
     trash: svg('<path d="M4 7h16M10 11v6M14 11v6M5 7l1 13h12l1-13M9 7V4h6v3"/>'), x: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
-    chev: svg('<path d="M6 9l6 6 6-6"/>'), scene: svg('<path d="M3 20h18M6 20V10l6-5 6 5v10"/>'),
+    chev: svg('<path d="M6 9l6 6 6-6"/>'), code: svg('<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>'), scene: svg('<path d="M3 20h18M6 20V10l6-5 6 5v10"/>'),
     target: svg('<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>'),
     network: svg('<circle cx="5" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="12" r="2"/><path d="M7 6.8l10 4.4M7 17.2l10-4.4"/>'),
     plus: svg('<path d="M12 5v14M5 12h14"/>'), upload: svg('<path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>'),
@@ -88,7 +88,8 @@
       <button class="rl-icon" id="rl-undo" title="撤回 Ctrl+Z">${I.undo}</button>
       <button class="rl-icon" id="rl-redo" title="重做 Ctrl+Shift+Z">${I.redo}</button>
       <button id="rl-discard" hidden title="放弃全部未保存的修改，回到上次保存的状态（可撤回）">放弃修改</button>
-      <button id="rl-save" title="保存到 scene.yaml（Ctrl+S）">保存</button>
+      <button id="rl-code-open" class="rl-codelink" title="项目代码：task.py、policy.py、train.yaml 和辅助文件（打开上次看的文件）">${I.code}<span>代码</span></button>
+      <button id="rl-save" title="保存整个项目（Ctrl+S）">保存</button>
     </header>
     <div id="rl-nav" title="点轴：沿该轴看；拖动：绕视点旋转"></div>
     <div id="rl-tools">
@@ -130,8 +131,26 @@
     if (!response.ok) throw new Error(data.error || response.statusText);
     return data;
   }
+  let codeWorkspace = null;
+  // Every way into the code panel: the top 代码 (the file open last), a card's 代码 (its file), a class or function link
+  // (that definition in its file). The cards draw them with codeLink, one look everywhere.
+  async function openCode(path, symbol) {
+    try {
+      if (!codeWorkspace) {
+        const style = document.createElement('link'); style.rel = 'stylesheet'; style.href = API + 'ui/code.css'; document.head.append(style);
+        const module = await import(API + 'ui/code.js');
+        codeWorkspace = module.createWorkspace({api, toast, kick, root: $('rl-app')});
+      }
+      await codeWorkspace.open(path, symbol);
+    } catch (error) { toast(error.message, true); }
+  }
   async function act(path, body) {
-    try { const data = await api(path, body); kick(); return data; } catch (error) { toast(error.message, true); }
+    try {
+      if (codeWorkspace && ['ui/save', 'ui/undo', 'ui/redo'].includes(path)) await codeWorkspace.flush();
+      const data = await api(path, body); kick();
+      if (codeWorkspace && ['ui/save', 'ui/undo', 'ui/redo', 'ui/reload'].includes(path)) await codeWorkspace.afterAction();
+      return data;
+    } catch (error) { toast(error.message, true); }
   }
   // Continuous edits (a drag): one request in flight, the latest value next.
   const live = {};
@@ -253,6 +272,7 @@
   // ------------------------------------------------------------------ top bar
   let ui = null, shownCamera = null;
   function renderTop() {
+    codeWorkspace?.projectChanged(ui.workspace);
     if (!ui) return;
     // Another editor process (restarted): viser's reconnect does not bring its scene back, so the page loads
     // afresh, the 3D view and the lists from the new process.
@@ -303,6 +323,14 @@
     if (shownCamera !== ui.camera) { shownCamera = ui.camera; img.src = `${API}api/ui/camera.jpg?r=${ui.camera}`; }
   }
   $('rl-problem').onclick = () => toast(ui.problem, true);
+  $('rl-code-open').onclick = () => openCode();
+  document.addEventListener('click', event => {
+    const b = event.target.closest('[data-code]');
+    if (b) { event.stopPropagation(); openCode(b.dataset.code, b.dataset.symbol); }
+  }, true);
+  addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); event.stopImmediatePropagation(); act('ui/save', {}); }
+  }, true);
   $('rl-save').onclick = () => act('ui/save', {});
   $('rl-discard').onclick = () => dialog('放弃修改', '<p>放弃全部未保存的修改，回到上次保存的状态？之后仍可撤回。</p>', [
     ['取消', '', closeDialog], ['放弃修改', 'danger', () => { closeDialog(); act('ui/discard', {}); }]]);
@@ -469,7 +497,7 @@
   // Esc closes what is open over the page (a dialog, a list, a menu, a pick) and stops there: viser's own
   // Esc would also clear the selection.
   addEventListener('keydown', event => {
-    if (event.key !== 'Escape') return;
+    if (event.target.closest?.('#rl-code') || event.key !== 'Escape') return;
     const open = !$('rl-dialog').hidden || !$('rl-pop').hidden || !$('rl-menu').hidden || (ui && ui.picking);
     if (!open) return;
     event.stopImmediatePropagation(); event.preventDefault();
@@ -489,7 +517,7 @@
   // Unsaved edits before something that needs the project on disk: 取消 / 不保存 / 保存 -> null | 'discard' | 'save'.
   // What 不保存 means is the caller's (leave the project: drop the edits; train: the version last saved).
   function settleUnsaved(what, without) {
-    const dirty = (ui && ui.dirty) || (training && training.dirty);
+    const dirty = (ui && ui.dirty) || (training && training.dirty) || codeWorkspace?.dirty;
     if (!dirty) return Promise.resolve('clean');
     return new Promise(resolve => dialog('有未保存的修改', `<p>${what}之前，要保存这些修改吗？</p>
       <p class="rl-hint">不保存：${without}</p>`, [
@@ -1361,12 +1389,16 @@
         {step: f.unit === 'm' ? .01 : .05, digits: 3, unit: f.unit || ''})}</div>`;
     return `<div class="rl-comp rl-task${c.ready ? ' live' : ''}" data-condition="${c.index}">${rows}</div>`;
   }
+  // The one look of a way into the code: a small 代码 link, opening the file (at symbol's class or def if given).
+  // label '' gives the icon alone (a dense row); the tooltip always says which file and definition it opens.
+  const codeLink = (file, symbol, label = '代码') => `<button class="rl-codelink${label ? '' : ' icon'}" data-code="${esc(file)}"${symbol
+    ? ` data-symbol="${esc(symbol)}"` : ''} title="在代码面板打开 ${esc(file)}${symbol ? ` 的 ${esc(symbol)}` : ''}">${I.code}${label ? `<span>${label}</span>` : ''}</button>`;
   function taskCard(s) {
     const k = s.task || {}, conditions = k.conditions || [], many = conditions.length > 1;
     if (k.state === 'readonly' && !k.conditions) {  // task.py is not Task = compose(...): what it reads, read-only
       const m = k.summary || {}, row = (label, items) => items && items.length
         ? `<div class="rl-field"><span class="rl-lbl">${label}</span><span class="rl-ro" title="${esc(items.join(' · '))}">${items.map(esc).join(' · ')}</span></div>` : '';
-      return `<div class="rl-comp rl-task"><div class="top"><strong>task.py</strong><span class="tag">只读</span></div>
+      return `<div class="rl-comp rl-task"><div class="top"><strong>task.py</strong></div>
         ${row('读取', m.reads)}${row('用到', m.uses)}<div class="rl-why" title="${esc(k.reason || '')}">${esc(k.reason || '')}</div>
         <button class="rl-btn wide subtle" data-task-replace>${I.plus}<span>用任务卡重写…</span></button></div>`;
     }
@@ -2025,7 +2057,7 @@
     dropScope('th');
     const where = servers.length && !active ? `<span class="rl-where"><em>运行在</em>${dd([['', '本机'], ...servers.map(item => [item.name, item.name, item.host])], runAt,
       value => { runAt = value; if (store) store.setItem('rl.runAt', value); renderTraining(); }, {scope: 'th', search: false})}</span>` : '';
-    patch(box.querySelector('.rl-thead'), 'h', `<h3>训练</h3><span class="rl-psub">${esc(training.recipe || 'train.yaml')}</span>
+    patch(box.querySelector('.rl-thead'), 'h', `<h3>训练</h3><span class="rl-psub">${esc(training.recipe || 'train.yaml')}</span>${codeLink((training.recipe || 'train.yaml').split('/').pop())}
       <span class="grow"></span>${dirty ? '<span class="rl-pdirty">未保存</span>' : ''}${where}${start}`);
     const rail = `<button class="rl-titem${jobView === 'settings' ? ' on' : ''}" data-job-view="settings">${I.network}<span>训练设置</span></button>
       <div class="rl-tgroup">运行记录</div>` + (list.length ? list.map(job => {
@@ -2137,10 +2169,10 @@
     const out = [], layers = s.components, two = layers.length > 1;
     if (!layers.length) {  // a blank project: no policy until a model is added
       const ready = (s.drivable || s.robots || []).length > 0;  // robots a policy could drive (it has none yet)
-      out.push(['policy', `<span class="mod">${I.network}</span>策略`, `<button class="rl-btn wide subtle above" data-act="add_model"${ready ? '' : ' disabled'}
+      out.push(['policy', `<span class="mod">${I.network}</span>策略 ${codeLink('policy.py')}`, `<button class="rl-btn wide subtle above" data-act="add_model"${ready ? '' : ' disabled'}
         title="${ready ? '新建一层策略，用标准网络：读哪些输入在它的卡片里选，驱动场景里的机器人' : '先添加机器人'}">${I.plus}<span>添加模型</span></button>
         ${ready ? '' : '<div class="rl-hint">先添加机器人，策略才有要控制的对象</div>'}`]);
-      out.push(['task', `<span class="mod">${I.target}</span>任务`, taskCard(s)]);
+      out.push(['task', `<span class="mod">${I.target}</span>任务 ${codeLink('task.py')}`, taskCard(s)]);
       return out;
     }
     const arrow = dashed => `<svg viewBox="0 0 12 30" width="12" height="30"><path d="M6 2v24" stroke="currentColor" stroke-width="2"
@@ -2173,7 +2205,7 @@
     const driven = s.robots.filter(r => r.mode !== 'none');
     const targets = s.robots.length ? flow(last, `${roleName(last.role)} 的动作经 policy.py 的 decode_action 换成每台机器人各关节的目标，`
         + '按这里选的方式（位置 / 速度 / 力矩）下发；“不控制”的机器人保持默认姿态', driven.length > 0)
-      + `<div class="rl-comp rl-targets"><div class="top"><strong>控制对象</strong><span class="grow"></span></div>${s.robots.map(r =>
+      + `<div class="rl-comp rl-targets"><div class="top"><strong>控制对象</strong><span class="grow"></span>${codeLink('policy.py', 'decode_action')}</div>${s.robots.map(r =>
         `<div class="rl-robot${r.mode === 'none' ? ' none' : ''}"><span class="ico">${svg(ICON.robot)}</span>
           <span class="nm" data-path="${esc(r.path || '')}">${esc(r.key)}</span><em>${r.joints ? `${r.joints} 个关节${r.followers ? ` +${r.followers} 联动跟随` : ''}` : ''}</em>
           ${dd(MODES, r.mode, mode => act('outliner/mode', {id: 'entity:' + r.path, mode}), {disabled: !s.automatic || !r.path})}</div>`).join('')}</div>` : '';
@@ -2182,8 +2214,8 @@
     const shape = !s.layered ? '' : two
       ? `<button class="rl-btn wide subtle above" data-act="merge_policy" title="去掉 ${esc(layers[0].role)}，只留 ${esc(last.role)}">${I.x}<span>去掉 ${esc(layers[0].role)}</span></button>`
       : `<button class="rl-btn wide subtle above" data-act="split_policy" title="加一层上层规划：不直接控制机器人，把目标、路径或指令交给下一层">${I.plus}<span>增加一层…</span></button>`;
-    out.push(['policy', `<span class="mod">${I.network}</span>策略`, shape + train + layers.map((c, i) => card(c) + (layers[i + 1] ? between(c, layers[i + 1]) : '')).join('') + targets]);
-    out.push(['task', `<span class="mod">${I.target}</span>任务`, taskCard(s)]);
+    out.push(['policy', `<span class="mod">${I.network}</span>策略 ${codeLink('policy.py')}`, shape + train + layers.map((c, i) => card(c) + (layers[i + 1] ? between(c, layers[i + 1]) : '')).join('') + targets]);
+    out.push(['task', `<span class="mod">${I.target}</span>任务 ${codeLink('task.py')}`, taskCard(s)]);
     return out;
   }
   // A component's inputs as one list: the entities it reads, then what it reads from outside the scene (the
@@ -2247,6 +2279,7 @@
     let rows = `<div class="rl-field"><span class="rl-lbl">网络</span>${dd(models, current,
       value => value.startsWith('preset:') ? applyPreset(value.slice(7)) : act('outliner/component', {role: c.role, field: 'model', value}),
       {placeholder: '选择…', disabled: !models.length})}
+      ${current.startsWith('.policy:') ? codeLink('policy.py', current.split(':')[1], '') : ''}
       <button class="rl-icon sm" data-model-new="${esc(c.role)}" title="新建网络类">${I.plus}</button></div>`;
     if (!c.trained)
       return `<div class="rl-comp rl-model">${head}${rows}</div>`;
@@ -2293,7 +2326,7 @@
     const n = (inspector.scene || {}).network || {}, state = n.state;
     if (state !== 'edited' && state !== 'handwritten') return act('outliner/policy_preset', {name});
     dialog('覆盖 policy.py', `<p>policy.py ${state === 'edited' ? '是由预设生成后手改的' : '是自己写的'}，用预设重新生成会<b>替换现有内容</b>。</p>
-      <p class="rl-hint">可以先复制一份再覆盖；覆盖后仍可用 Ctrl-Z 撤回场景的改动，但 policy.py 需要自己备份。</p>`, [
+      <p class="rl-hint">覆盖先写进草稿，原文件另存为 policy.py.bak；保存前可“放弃修改”，保存后也能在 代码 → 版本 里取回。</p>`, [
       ['取消', '', closeDialog], ['覆盖', 'danger', () => { closeDialog(); act('outliner/policy_preset', {name, force: true}); }]]);
   }
   // The subject picker: the scene's things as the tree lists them, a robot's frames (its tcp: where an arm works) and
@@ -2358,7 +2391,7 @@
     const body = {op: 'edit', ...request};
     const r = await act('outliner/task', body);
     if (!r || r.written !== false || r.state !== 'readonly') return r;
-    dialog('覆盖 task.py', '<p>task.py 会被<b>替换</b>，原文件留作 task.py.bak。</p>', [
+    dialog('覆盖 task.py', '<p>task.py 会被<b>替换</b>（先写进草稿，原文件另存为 task.py.bak）。保存前可“放弃修改”，保存后也能在 代码 → 版本 里取回。</p>', [
       ['取消', '', closeDialog], ['覆盖', 'danger', () => { closeDialog(); act('outliner/task', {...body, force: true}); }]]);
     return r;
   }
@@ -2681,7 +2714,7 @@
     if (taskNew) { const [index, slot] = taskNew.dataset.taskNew.split(':'); return act('outliner/task_entity', {index: +index, slot}); }
     if (t.closest('[data-task-add]')) return editTask({op: 'add'});
     if (t.closest('[data-task-replace]')) {
-      return dialog('用任务卡重写', '<p>设置好任务后，task.py 会被<b>替换</b>，原文件留作 task.py.bak。</p>', [
+      return dialog('用任务卡重写', '<p>设置好任务后，task.py 会被<b>替换</b>（先写进草稿，原文件另存为 task.py.bak）。保存前可“放弃修改”，保存后也能在 代码 → 版本 里取回。</p>', [
         ['取消', '', closeDialog], ['重写', 'danger', () => { closeDialog(); editTask({op: 'start'}); }]]);
     }
     const taskLink = t.closest('[data-tlink]');
@@ -2849,6 +2882,7 @@
       try {
         ui = await api('ui/state'); renderTop();
         if (ui.start && !startShown) { startShown = true; showHome(true); }
+        if (codeWorkspace?.visible) { await sleep(1000); continue; }
         await loadGuide();
         await loadTree();
         const data = await api('ui/inspector' + (inspector.revision === null ? '' : `?revision=${inspector.revision}`));

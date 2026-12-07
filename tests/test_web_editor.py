@@ -253,12 +253,14 @@ editor.edit_task({{'op': 'reward', 'index': distance, 'shape': 'closeness', 'wei
 reward = editor.task_state()['reward']
 close, now = reward['terms'][distance], reward['preview'][distance]
 assert close['half'] == 0.5 and abs(now['rate'] - 6 * 2 ** (-now['value'] / 0.5)) < 1e-3, (close, now)
+editor.save()  # the task card writes the code draft; saving writes the project
 assert 'Closeness(Distance(' in open({str(project / 'task.py')!r}).read()
 editor.edit_task({{'op': 'reward', 'index': distance, 'shape': 'amount'}})  # back to 按量: a cost per metre again
 assert editor.task_state()['reward']['terms'][distance]['weight'] == -4
 editor.edit_task({{'op': 'reward', 'index': distance, 'shape': 'closeness'}})  # 贴近 from a cost: points for being close
 assert editor.task_state()['reward']['terms'][distance]['weight'] == 10
 editor.edit_task({{'op': 'reward', 'remove': 'alive'}})
+editor.save()
 assert editor.task_state()['reward']['alive'] == 0 and 'alive=0' in open({str(project / 'task.py')!r}).read()
 editor.edit_task({{'op': 'reward', 'add': 'alive'}})
 editor.edit_task({{'op': 'reward', 'failure': 7}})
@@ -348,6 +350,7 @@ card = editor.ui_get('inspector', {{}})['scene']
 assert [component['role'] for component in card['components']] == ['policy'], card['components']
 inputs = [item['key'] for item in card['components'][0]['inputs']]
 assert inputs == ['franka_panda', 'policy'], inputs  # the robot's own readings and its last action
+editor.save()  # the model is written to the code draft; saving writes the project
 assert 'ObsNet' in open({str(target / 'policy.py')!r}).read()
 editor.server.stop()
 '''
@@ -1286,25 +1289,25 @@ try:
     assert network['training']['hidden_dims'] == [128, 128], network['training']
     # The project's own policy.py is not replaced without confirming.
     editor.outliner_post('policy_preset', {{'name': 'mlp'}})
-    assert presets.state(project / 'policy.py') == 'handwritten'
+    assert presets.state(editor.policy_file()) == 'handwritten'
     editor.outliner_post('policy_preset', {{'name': 'mlp', 'force': True}})
-    assert presets.state(project / 'policy.py') == 'generated'
-    described = presets.describe(project / 'policy.py')
+    assert presets.state(editor.policy_file()) == 'generated'
+    described = presets.describe(editor.policy_file())
     assert described['parameters'] == {{'scale': 0.25}} and described['slots'] == {{}}, described
     # The decode holds Go2's standing pose (the controllers take absolute targets), taken from the asset's defaults.
-    assert "'robot': (0.1, -0.1, 0.1, -0.1, 0.8, 0.8, 1, 1, -1.5, -1.5, -1.5, -1.5)" in (project / 'policy.py').read_text()
+    assert "'robot': (0.1, -0.1, 0.1, -0.1, 0.8, 0.8, 1, 1, -1.5, -1.5, -1.5, -1.5)" in editor.policy_file().read_text()
     network = editor.panel_context()['network']
     assert network['preset']['name'] == 'mlp' and network['preset']['label'] == '标准网络'
     # Its declared parameter writes policy.py again (still as generated).
     editor.outliner_post('policy_preset', {{'name': 'mlp', 'parameters': {{'scale': 0.5}}}})
-    assert 'SCALE = 0.5' in (project / 'policy.py').read_text()
+    assert 'SCALE = 0.5' in editor.policy_file().read_text()
     # Regenerating policy.py re-reads the scene; a pending train.yaml value survives that reload.
     editor.outliner_post('train_setting', {{'name': 'hidden_dims', 'value': '256, 64'}})
     editor.outliner_post('policy_preset', {{'name': 'mlp', 'parameters': {{'scale': 0.4}}}})
-    assert 'SCALE = 0.4' in (project / 'policy.py').read_text()
+    assert 'SCALE = 0.4' in editor.policy_file().read_text()
     assert editor.pending['training'] == {{'hidden_dims': [256, 64]}}, editor.pending['training']
     # A hand edit afterwards is kept: the preset does not write over it.
-    policy = project / 'policy.py'
+    policy = editor.policy_file()
     policy.write_text(policy.read_text().replace('SCALE = 0.4', 'SCALE = 0.6'))
     editor.outliner_post('policy_preset', {{'name': 'mlp', 'parameters': {{'scale': 0.5}}}})
     assert presets.state(policy) == 'edited' and 'SCALE = 0.6' in policy.read_text()
@@ -1414,7 +1417,7 @@ project = Path({str(project)!r})
 editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
 try:
     added = editor.outliner_post('policy_model_new', {{'role': 'policy', 'name': 'PolicyNet', 'template': 'mlp'}})
-    text = (project / 'policy.py').read_text()
+    text = editor.policy_file().read_text()
     assert 'class PolicyNet(' in text, text[-600:]
     assert text.count('from torch import nn') == 1, text[:600]
     assert text.count('from shared.policy import ObsNet') == 1, text[-900:]
@@ -1429,11 +1432,11 @@ try:
     # The same name again does not write a second class: the layer just uses the one already there.
     again = editor.add_policy_model.__wrapped__(editor, 'policy', 'PolicyNet', 'mlp')
     assert again['created'] is False
-    text = (project / 'policy.py').read_text()
+    text = editor.policy_file().read_text()
     assert text.count('class PolicyNet(') == 1, text[-600:]
     # A different name is a second class; what policy.py already imports is not imported twice.
     editor.outliner_post('policy_model_new', {{'role': 'policy', 'name': 'PolicyNet2', 'template': 'mlp'}})
-    text = (project / 'policy.py').read_text()
+    text = editor.policy_file().read_text()
     assert 'class PolicyNet2(' in text and text.count('from shared.policy import ObsNet') == 1, text[-600:]
     # A name that is not a class name is refused before anything is written.
     try:
@@ -1449,12 +1452,12 @@ try:
     editor.save()
     data = yaml.safe_load(Path({str(scene)!r}).read_text())
     assert data['policy']['layers']['policy']['model'] == '.policy:Policy'
-    assert presets.state(project / 'policy.py') == 'generated'
+    assert presets.state(editor.policy_file()) == 'generated'
     editor.load()
-    body = (project / 'policy.py').read_text()
+    body = editor.policy_file().read_text()
     editor.outliner_post('policy_preset_drop', {{}})
-    after = (project / 'policy.py').read_text()
-    assert presets.state(project / 'policy.py') == 'handwritten' and 'SCALE' in after
+    after = editor.policy_file().read_text()
+    assert presets.state(editor.policy_file()) == 'handwritten' and 'SCALE' in after
     assert after == body.split('\\n', 3)[3]  # only the three marker lines went
     assert 'def decode_action' in after
 finally:
@@ -1486,6 +1489,7 @@ try:
     # A fixed layer passed through as a dict of what it reads.
     made = editor.add_policy_model.__wrapped__(editor, 'planner', 'PlanPass')  # the layer decides: a fixed one hands on
     assert made['created'] is True
+    editor.save()  # the class is written to the code draft; saving writes the project
     body = (project / 'policy.py').read_text().split('class PlanPass', 1)[1]
     assert 'return {{' in body and "'position': obs.destination.position" in body, body[:400]
     assert editor.panel_context()['components'][0]['model'] == '.policy:PlanPass'
@@ -1533,8 +1537,8 @@ import shared.presets as presets
 import tools.web_editor as W
 
 project = Path({str(project)!r})
-task_py = project / 'task.py'
 editor = W.Editor({str(scene)!r}, port=0, native_preview=False)
+task_py = editor.task_file()
 try:
     task = editor.ui_inspector()['scene']['task']
     assert task['state'] == 'missing' and len(task['conditions']) == 1 and not task['ready']
@@ -1613,13 +1617,13 @@ try:
     refused = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'entity:robot', 'name': 'reach_point'}})
     assert refused['written'] is False and refused['state'] == 'readonly', refused
     taken = editor.outliner_post('task', {{'op': 'start'}})  # the refused choices are complete: written now
-    assert taken['written'] and 'my_term()' in (project / 'task.py.bak').read_text(), taken
+    assert taken['written'] and 'my_term()' in (editor.source_directory() / 'task.py.bak').read_text(), taken
     # A new project's stub (evaluate returning {{}}) is the card's to write: no confirmation, no .bak.
     task_py.write_text('def evaluate(obs):' + chr(10) + '    return {{}}' + chr(10))
-    (project / 'task.py.bak').unlink()
+    (editor.source_directory() / 'task.py.bak').unlink()
     assert editor.ui_scene()['task']['state'] == 'empty'
     fresh = editor.outliner_post('task', {{'op': 'edit', 'index': 0, 'subject': 'entity:robot', 'name': 'reach_point'}})
-    assert fresh['written'] and not (project / 'task.py.bak').exists(), fresh
+    assert fresh['written'] and not (editor.source_directory() / 'task.py.bak').exists(), fresh
 finally:
     editor.server.stop()
 

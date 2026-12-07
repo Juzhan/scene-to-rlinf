@@ -4,7 +4,7 @@
 仿真由 Isaac Lab 3（Newton 或 OvPhysX 物理）推进，训练由 RLinf 执行。
 
 - 安装见下文“安装”；资产不在 git 中，由安装第 1 步取得，之后运行不需要联网
-- 网页编辑器与训练页用法：[docs/EDITOR.md](docs/EDITOR.md)；部署细节、案例与验证状态：[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- 网页编辑器支持场景设计、源码编辑/上传、Git 历史和检查/短试运行；用法：[docs/EDITOR.md](docs/EDITOR.md)；部署细节、案例与验证状态：[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - 修改或新建项目前先读 [AGENTS.md](AGENTS.md)；后端钩子与能力差异见 [docs/SCENE_BACKENDS.md](docs/SCENE_BACKENDS.md)
 - 基础版 Demo 计划（扫描地图、预设、向导与一键训练）：[docs/DEMO_PLAN.md](docs/DEMO_PLAN.md)
 

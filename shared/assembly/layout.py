@@ -189,7 +189,7 @@ def load_assembly(path, cameras=False, *, overrides=None, factories=None, _stack
     return _entity(root, cameras, factories_for() if factories is None else factories)
 
 
-def load_scene_config(path):
+def load_scene_config(path, *, source_directory=None):
     data = _read_config(Path(path).resolve(), ("name", "entities", "connections", "observations",
                         "application", "simulation", "world", "actions", "task", "targets", "regions", "authoring", "control",
                         "policy", "variables", "visualization"), "scene")
@@ -197,7 +197,7 @@ def load_scene_config(path):
         raise ValueError(f"{path}: the regions section was replaced by abstract entities; "
                          "declare each region in entities with kind: abstract")
     from .layers import normalize
-    return normalize(data, Path(path).resolve().parent)
+    return normalize(data, Path(source_directory) if source_directory else Path(path).resolve().parent)
 
 
 def load_world_spec(path, cameras=False, *, factories=None, backend=DEFAULT_BACKEND):

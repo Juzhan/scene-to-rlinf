@@ -7,17 +7,18 @@ from .layers import type_name
 HEADER = '# Generated from scene.yaml; edit the scene and run check to refresh.\n'
 
 
-def observation_fields(scene, *, catalog_directory=None, settings=None, factories=None, terms=None,
+def observation_fields(scene, *, catalog_directory=None, source_directory=None, settings=None, factories=None, terms=None,
                        extra_fields=None):
     """Selectable information path -> catalog entry, as exposed by SceneInfo."""
     from .catalog import describe_scene
     from .layout import load_scene_config
     scene = Path(scene).resolve()
     from .layers import normalize
-    settings = load_scene_config(scene) if settings is None else normalize(settings, catalog_directory or scene.parent)
+    settings = (load_scene_config(scene, source_directory=source_directory) if settings is None else
+                normalize(settings, source_directory or catalog_directory or scene.parent))
     # A project entry knows its own package; the path alone cannot identify a
     # project added to ``projects.__path__``, so its factories are passed in.
-    catalog = describe_scene(settings, directory=catalog_directory or scene.parent,
+    catalog = describe_scene(settings, directory=catalog_directory or scene.parent, source_directory=source_directory,
                              factories=factories, term_registry=terms)
     fields = {item['id']: item for item in catalog['observations']
               if item.get('available', True) and item.get('observation_selectable', True)
@@ -125,10 +126,10 @@ def _layer_contracts(control):
     return ''.join(lines)
 
 
-def generate(scene, *, catalog_directory=None, settings=None, factories=None, terms=None,
+def generate(scene, *, catalog_directory=None, source_directory=None, settings=None, factories=None, terms=None,
              extra_fields=None, write=True):
     scene = Path(scene).resolve()
-    settings, fields = observation_fields(scene, catalog_directory=catalog_directory, settings=settings,
+    settings, fields = observation_fields(scene, catalog_directory=catalog_directory, source_directory=source_directory, settings=settings,
                                           factories=factories, terms=terms, extra_fields=extra_fields)
     groups = {'SceneInfo': list(fields)}
     selections = selected_fields(settings)
@@ -203,7 +204,7 @@ def generate(scene, *, catalog_directory=None, settings=None, factories=None, te
     lines.append('SCENE_FIELDS = ' + repr(tuple(groups['SceneInfo'])) + '\n')
     lines.append(_contracts(settings, world))
     text = ''.join(lines)
-    target = scene.parent / 'observation.py'
+    target = Path(source_directory or scene.parent) / 'observation.py'
     if target.exists() and not target.read_text().startswith(HEADER):
         raise ValueError(f'{target} is not generated; rename it before generating observation types')
     if not write:

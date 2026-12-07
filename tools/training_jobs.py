@@ -185,19 +185,20 @@ def command(job, phase, checkpoint=None, episodes=None):
     evaluate and record use ``checkpoint`` (default: the training's last). A record of ``episodes`` (a quick test)
     runs until that many episodes have ended, at most their full length."""
     project = job['project']
+    source = ['--source', job['source']] if job.get('source') else []
     if phase == 'check':
-        return ['bash', 'run.sh', 'check', project]
+        return ['bash', 'run.sh', 'check', project, *source]
     if phase == 'train':
         start = job.get('init') or {}
         if not start.get('checkpoint'):
-            return ['bash', 'run.sh', 'train', project]
+            return ['bash', 'run.sh', 'train', project, *source]
         weights = start['checkpoint']
         entry = _server(job)
         if entry:
             weights = _servers.remote_path(entry, weights)
         # Initialized from those weights, the project as it is now (task and rewards may have changed; the policy's
         # inputs and actions may not: run.py checks them against that run's snapshot). Optimizer and epochs start anew.
-        return ['bash', 'run.sh', 'train', project, '--allow-scene-change', f'+actor.model.initial_checkpoint={weights}']
+        return ['bash', 'run.sh', 'train', project, *source, '--allow-scene-change', f'+actor.model.initial_checkpoint={weights}']
     snapshot, checkpoint = job.get('snapshot'), checkpoint or job.get('checkpoint')
     if not snapshot or not checkpoint:
         raise ValueError(f'{PHASE_LABELS[phase]}需要训练产生的快照和检查点')
@@ -282,37 +283,53 @@ def start(project, phases=PHASES, server=None, camera=None, init=None):
     videos are recorded from (the editor's view when it was started; default: the backend's own). ``init``
     ``{'job', 'step'}``: start from the weights a run of this project saved at that epoch (not a resume: the
     optimizer, the learning-rate schedule and the epoch count start anew)."""
-    if not (ROOT / 'projects' / project / 'train.yaml').is_file():
-        raise ValueError(f'projects/{project} 没有 train.yaml，不能训练')
-    if server:
-        _servers.server(server)
-    busy = _busy(project)
-    if busy:
-        raise ValueError(f'{project} 有训练或测试在进行（{busy}）；等它结束或先停止')
-    phases = [phase for phase in PHASES if phase in phases]
-    if init:
-        source = _load(init['job'])
-        if source['project'] != project:
-            raise ValueError('只能从这个项目自己的存档接着训练')
-        if (source.get('server') or None) != (server or None):
-            raise ValueError(f'那次训练的存档在{source.get("server") or "本机"}：接着训练要在同一台机器上')
-        init = {'job': source['id'], 'step': int(init['step']), 'checkpoint': _checkpoint_of(source, init['step'])}
-    created = time.time()
-    job_id = f'{datetime.fromtimestamp(created).strftime("%Y%m%d_%H%M%S")}_{project}'
-    folder = JOBS / job_id
-    folder.mkdir(parents=True)
-    job = {'id': job_id, 'project': project, 'server': server or None, 'created': created, 'started': None, 'ended': None,
-           'status': 'queued', 'phase': None, 'error': None, 'pid': None,
-           'phases': {phase: {'status': 'pending', 'started': None, 'ended': None, 'exit_code': None}
-                      for phase in phases},
-           'run': None, 'snapshot': None, 'checkpoint': None, 'evaluation': None, 'video': None, 'progress': None,
-           'tests': {}, 'camera': camera if camera and camera.get('eye') and camera.get('target') else None,
-           'envs': recipe_envs(project),
-           'init': init or None}
-    job['status'] = 'running'
-    _save(job)
-    _spawn(job)
-    return job
+    if not isinstance(project, str) or not project.isidentifier():
+        raise ValueError('项目名必须是 Python 标识符')
+    from tools.editor_files import project_lock
+    with project_lock(ROOT / 'projects' / project, ROOT / 'outputs' / 'editor'):
+        if not (ROOT / 'projects' / project / 'train.yaml').is_file():
+            raise ValueError(f'projects/{project} 没有 train.yaml，不能训练')
+        if server:
+            _servers.server(server)
+        busy = _busy(project)
+        if busy:
+            raise ValueError(f'{project} 有训练或测试在进行（{busy}）；等它结束或先停止')
+        phases = [phase for phase in PHASES if phase in phases]
+        if init:
+            source = _load(init['job'])
+            if source['project'] != project:
+                raise ValueError('只能从这个项目自己的存档接着训练')
+            if (source.get('server') or None) != (server or None):
+                raise ValueError(f'那次训练的存档在{source.get("server") or "本机"}：接着训练要在同一台机器上')
+            init = {'job': source['id'], 'step': int(init['step']), 'checkpoint': _checkpoint_of(source, init['step'])}
+        created = time.time()
+        import uuid
+        job_id = f'{datetime.fromtimestamp(created).strftime("%Y%m%d_%H%M%S")}_{project}_{uuid.uuid4().hex[:6]}'
+        folder = JOBS / job_id
+        folder.mkdir(parents=True)
+        job = {'id': job_id, 'project': project, 'server': server or None, 'created': created, 'started': None, 'ended': None,
+               'status': 'queued', 'phase': None, 'error': None, 'pid': None,
+               'phases': {phase: {'status': 'pending', 'started': None, 'ended': None, 'exit_code': None}
+                          for phase in phases},
+               'run': None, 'snapshot': None, 'checkpoint': None, 'evaluation': None, 'video': None, 'progress': None,
+               'tests': {}, 'camera': camera if camera and camera.get('eye') and camera.get('target') else None,
+               'envs': recipe_envs(project),
+               'init': init or None}
+        # Local submissions freeze source before the worker starts. Remote synchronization remains
+        # the existing server adapter's responsibility until it can carry a frozen submission too.
+        job['source'], job['source_commit'] = None, None
+        if not server:
+            from tools.editor_files import GitHistory, source_files, read_text
+            from tools.editor_checks import freeze_source
+            root = ROOT / 'projects' / project
+            contents = {name: read_text(root / name) for name in source_files(root)}
+            revision = GitHistory(root, ROOT / 'outputs' / 'editor').record(contents, '提交训练')
+            job['source'] = str(freeze_source(root, folder / 'source' / ('_submission_' + uuid.uuid4().hex), contents, revision))
+            job['source_commit'] = revision
+        job['status'] = 'running'
+        _save(job)
+        _spawn(job)
+        return job
 
 
 def _busy(project):

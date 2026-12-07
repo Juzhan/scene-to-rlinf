@@ -264,7 +264,7 @@ def _project_package(directory):
         return None
 
 
-def describe_scene(source, *, directory=None, factories=None, term_registry=None,
+def describe_scene(source, *, directory=None, source_directory=None, factories=None, term_registry=None,
                    asset_metadata=None, term_metadata=None):
     """Return a JSON-safe candidate catalog, retaining stable YAML identifiers.
 
@@ -277,11 +277,11 @@ project registries and metadata are discovered for ordinary Python packages.
         if directory is None:
             raise ValueError("An in-memory scene catalog requires directory")
         from .layers import normalize
-        settings = normalize(deepcopy(dict(source)), Path(directory))
+        settings = normalize(deepcopy(dict(source)), Path(source_directory or directory))
     else:
         source = Path(source).resolve()
         source_path = source
-        directory, settings = source.parent, load_scene_config(source)
+        directory, settings = source.parent, load_scene_config(source, source_directory=source_directory)
     package = _project_package(directory)
     from .project import project_registry
     from .visuals import geometry_backend

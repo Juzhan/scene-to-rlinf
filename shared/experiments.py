@@ -306,6 +306,11 @@ def create_snapshot(cfg, module, run_directory=None):
     previous_manifest = read_manifest(previous_snapshot)[1] if previous_snapshot else None
     project_name = previous_manifest["project"] if previous_manifest else project_root.name
     original_package = module.project.package
+    submission_file = project_root / '.source-version.json'
+    source_submission = (json.loads(submission_file.read_text()) if submission_file.is_file()
+                         else (previous_manifest or {}).get('source_submission'))
+    if source_submission:
+        project_name = source_submission['project']
     identifier = uuid.uuid4().hex[:12]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     destination = (Path(run_directory).expanduser().resolve() if run_directory else
@@ -394,6 +399,7 @@ def create_snapshot(cfg, module, run_directory=None):
                     if path.is_file() and not path.is_symlink()}
     manifest = {"format_version": 1, "created_at": datetime.now(timezone.utc).isoformat(),
                 "project": project_name, "original_project": str(project_root), "original_package": original_package,
+                "source_submission": source_submission,
                 "package": package, "snapshot_path": str(snapshot), "source_files": source_files,
                 "frozen_files": frozen_files, "signature": signatures, "assets": list(assets.values()),
                 "remote_assets": sorted(remote_assets), "dependencies": _versions(),

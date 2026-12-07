@@ -1059,6 +1059,7 @@ class Editor:
         import viser
         from tools.simready_library import viewer_problem
         self.scene = None
+        self.files = None
         self._edit(scene)
         atexit.register(self.discard_copy)
         # With the patched page built, ``port`` is the editor's page (the library server) and viser's
@@ -1170,11 +1171,21 @@ class Editor:
     def _edit(self, target):
         """Edit ``target`` through a fresh working copy (``self.scene``); only save writes ``target``."""
         target = Path(target).resolve()
+        check = getattr(self, 'code_check', None)
+        if check and check.project_root != target.parent:
+            check.cancel()
+            self.code_check = None
         text = target.read_text()
+        from tools.editor_files import ProjectFiles
+        files = ProjectFiles(target.parent)  # Validate the next project before releasing this one.
+        files.readonly_names.add(target.name)
         working = editing_copy(target)
+        if self.scene is not None:
+            self.discard_copy()
+        elif getattr(self, 'files', None) is not None:
+            self.files.close()
         working.write_text(text)
-        if self.scene is not None and self.scene != working:
-            self.discard_copy()  # the previous environment's copy
+        self.files = files
         self.target, self.scene, self.saved_text = target, working, text
         self.task_draft = None  # another project's task does not apply here
         self.task_takeover = False
@@ -1184,6 +1195,11 @@ class Editor:
         (shared.assembly.starter.create_draft) when the editor leaves it unsaved; the save path keeps it until
         publish_draft has copied it into projects/."""
         if self.scene is not None:
+            if getattr(self, 'files', None) is not None and not self.files._lease.closed:
+                from tools.editor_files import atomic_text
+                if self.scene.is_file():
+                    atomic_text(self.files.path(self.target.name), self.scene.read_text())
+                self.files.close()
             self.scene.unlink(missing_ok=True)
             draft = self.scene.parent.parent
             if drop_draft and draft.name.startswith('rlinf-environment-'):
@@ -1191,7 +1207,7 @@ class Editor:
 
     def load(self, snapshot=None, state=None):
         with self.lock:
-            self.snapshot = snapshot or SceneDocument(self.scene).snapshot()
+            self.snapshot = snapshot or SceneDocument(self.scene, source_directory=self.source_directory()).snapshot()
             self.disk_text = self.scene.read_text()
             if self.history_scene != self.scene:  # Undo never crosses into another environment.
                 self.undo, self.redo, self.history_scene = [], [], self.scene
@@ -3032,8 +3048,15 @@ class Editor:
                     + '；保存后写入 scene.yaml')
 
     # ------------------------------------------------------- the network: policy.py preset and train.yaml settings
+    def source_directory(self):
+        files = getattr(self, 'files', None)
+        return files.directory if files else Path(self.target).parent
+
+    def recipe_scene(self):
+        return self.source_directory() / self.target.name
+
     def policy_file(self):
-        return Path(self.target).parent / 'policy.py'
+        return self.files.path('policy.py') if getattr(self, 'files', None) else Path(self.target).parent / 'policy.py'
 
     def policy_models(self):
         """The model classes (and factories) policy.py defines, for choosing a layer's model:
@@ -3086,7 +3109,7 @@ class Editor:
         from shared.assembly.editing import training_settings
         described = presets.describe(self.policy_file())
         try:
-            training = training_settings(self.scene)
+            training = training_settings(self.recipe_scene())
         except Exception:  # noqa: BLE001 - a project without a readable recipe still shows the network
             training = {'hidden_dims': [], 'action_std': None}
         training = {**training, **{name: value for name, value in (self.pending.get('training') or {}).items()
@@ -3105,7 +3128,7 @@ class Editor:
         self.load()
         with self.lock:
             # Scene fields (components among them) are in the working copy now; these exist only in the editor.
-            self.pending = {**self.pending, **{key: kept[key] for key in ('training', 'simulation') if kept.get(key)}}
+            self.pending = {**self.pending, **{key: kept[key] for key in ('training', 'simulation', 'hardware') if kept.get(key)}}
             if kept.get('randomization') is not None:
                 self.pending['randomization'] = kept['randomization']
         self.panel_revision += 1
@@ -3150,7 +3173,8 @@ class Editor:
 
         Choosing a preset again keeps the parameters the file already has; a hand-edited file is only overwritten when
         ``force``. The scene is reloaded, so the policy card reads the new classes."""
-        project = Path(self.target).parent
+        project = self.source_directory()
+        self.checkpoint()
         described = presets.describe(self.policy_file())
         chosen = dict((described or {}).get('parameters') or {})
         chosen.update({key: float(value) for key, value in (parameters or {}).items()})
@@ -3227,8 +3251,8 @@ class Editor:
             needed.append('from shared.policy import ObsNet')
         if [kind for kind in types if kind not in imported]:  # the layer's generated type, at run time (not TYPE_CHECKING)
             needed.append(f'from .observation import {", ".join(kind for kind in types if kind not in imported)}')
-        path.write_text(text.rstrip('\n') + '\n' + ('\n'.join(needed) + '\n' if needed else '') + stub)
         self.checkpoint()
+        path.write_text(text.rstrip('\n') + '\n' + ('\n'.join(needed) + '\n' if needed else '') + stub)
         self._reload_policy()
         self.pending['components'].setdefault(role, {})['model'] = f'.policy:{name}'
         self.report(f'policy.py 末尾加了 class {name}（{MODEL_TEMPLATES[template][0]}），{role} 用它；'
@@ -3298,7 +3322,7 @@ class Editor:
                 value = float(value)
             except (TypeError, ValueError):
                 raise ValueError('动作噪声须为数值') from None
-        saved = training_settings(self.scene).get(name)
+        saved = training_settings(self.recipe_scene()).get(name)
         self.checkpoint(('training', name))
         if value == saved:
             self.pending['training'].pop(name, None)
@@ -3321,7 +3345,7 @@ class Editor:
         except ValueError:
             shown = str(project / 'train.yaml')
         try:
-            found = training_recipe(self.scene)
+            found = training_recipe(self.recipe_scene())
         except ValueError as error:  # no train.yaml (or none readable): the page says so
             return {'fields': [], 'randomization': [], 'entities': [], 'kinds': {}, 'categories': list(CATEGORIES),
                     'tiers': [], 'tier': 'custom', 'dirty': False, 'recipe': shown, 'error': str(error)}
@@ -3350,7 +3374,7 @@ class Editor:
         """The physics engine and renderer train.yaml names (pending choices first), with the backend's options."""
         from shared.assembly.editing import simulation_settings
         try:
-            _, choices, current = simulation_settings(self.target)
+            _, choices, current = simulation_settings(self.recipe_scene())
         except Exception:  # noqa: BLE001 - a scene without a readable recipe has no engine choice
             return {}
         return {name: {'value': self.pending['simulation'].get(name, current[name]),
@@ -3361,7 +3385,7 @@ class Editor:
         """The GPUs a run uses (pending choice first) and this machine's GPUs."""
         from shared.assembly.editing import hardware_settings
         try:
-            hardware = hardware_settings(self.scene)
+            hardware = hardware_settings(self.recipe_scene())
         except Exception as error:  # noqa: BLE001 - shown instead of the choice
             return {'gpus': [], 'custom': None, 'available': local_gpus(), 'error': str(error)}
         if self.pending.get('hardware') is not None:
@@ -3376,7 +3400,7 @@ class Editor:
         from shared.assembly.editing import training_recipe
         project = self.project_name()
         status = training_jobs.gpu_status()
-        values = {field['name']: field['value'] for field in training_recipe(self.scene)['fields']}
+        values = {field['name']: field['value'] for field in training_recipe(self.recipe_scene())['fields']}
         values.update(self.pending.get('training') or {})
         envs = values.get('total_num_envs')
         need = training_jobs.memory_need(project, envs) if project and envs else None
@@ -3438,7 +3462,7 @@ class Editor:
             if tier is None:
                 raise ValueError(f'未知的档位 {request.get("name")}')
             for name, value in tier['values'].items():
-                current = next(field['value'] for field in training_recipe(self.scene)['fields'] if field['name'] == name)
+                current = next(field['value'] for field in training_recipe(self.recipe_scene())['fields'] if field['name'] == name)
                 if value == current:
                     self.pending['training'].pop(name, None)
                 else:
@@ -3452,7 +3476,7 @@ class Editor:
             if not gpus or gpus[0] < 0:
                 raise ValueError('至少选一块显卡')
             self.checkpoint(('training', 'gpus'))
-            self.pending['hardware'] = None if gpus == hardware_settings(self.scene)['gpus'] else gpus
+            self.pending['hardware'] = None if gpus == hardware_settings(self.recipe_scene())['gpus'] else gpus
             self.panel_revision += 1
             return self.training_state()
         if op == 'simulation':
@@ -3470,7 +3494,7 @@ class Editor:
             else:
                 value = self._training_number(field, request.get('value'))
             self.checkpoint(('training', name))
-            saved = next(item['value'] for item in training_recipe(self.scene)['fields'] if item['name'] == name)
+            saved = next(item['value'] for item in training_recipe(self.recipe_scene())['fields'] if item['name'] == name)
             if value == saved:
                 self.pending['training'].pop(name, None)
             else:
@@ -3602,7 +3626,7 @@ class Editor:
 
     # ------------------------------------------------------------------ the task (task.py)
     def task_file(self):
-        return Path(self.target).parent / 'task.py'
+        return self.files.path('task.py') if getattr(self, 'files', None) else Path(self.target).parent / 'task.py'
 
     def task_entities(self, kind):
         """What fills a condition's slot of ``kind``: ``[[key, label]]``. ``region`` and ``direction`` are abstract
@@ -4343,7 +4367,7 @@ class Editor:
             return {'written': False}
         chosen, parameters, contexts, reward = self._task_chosen(state['conditions'], current.get('parameters') or {},
                                                                  current)
-        result = presets.apply_task(Path(self.target).parent, chosen, parameters, contexts,
+        result = presets.apply_task(self.source_directory(), chosen, parameters, contexts,
                                     force=bool(request.get('force')) or self.task_takeover, reward=reward)
         if result['written']:
             self.task_draft, self.task_takeover = None, False  # task.py says it now
@@ -4477,6 +4501,16 @@ class Editor:
     # The app replaces viser's panels: a top bar, the scene tree with its lenses on the left, the selection's
     # properties on the right. It reads ui_get and edits through ui_post, which call the same methods as
     # the 3D view; viser keeps the view, the gizmos and the clicks in it.
+    def code_get(self, name, query):
+        from tools.editor_code import get
+        with self.lock:
+            return get(self, name, query)
+
+    def code_post(self, name, request):
+        from tools.editor_code import post
+        with self.lock:
+            return post(self, name, request)
+
     def ui_get(self, name, query):
         with self.lock:
             if name == 'state':
@@ -4513,7 +4547,7 @@ class Editor:
         project = target.parent.name if target.name == 'scene.yaml' else target.name
         simulation = {}
         try:
-            _, choices, current = simulation_settings(self.target)
+            _, choices, current = simulation_settings(self.recipe_scene())
             simulation = {name: {'value': self.pending['simulation'].get(name, current[name]),
                                  'options': [[key, label] for key, (label, _) in options.items()]}
                           for name, options in choices.items()}
@@ -4525,7 +4559,7 @@ class Editor:
             dirty = True
         command = self._preview_command()
         return {'project': project, 'dirty': bool(dirty), 'undo': len(self.undo) > 0, 'redo': len(self.redo) > 0,
-                'boot': self.boot, 'status': self.last_status, 'last_error': self.last_error, 'jobs': self._job_cards(), 'simulation': simulation, 'command': command,
+                'workspace': self.files.directory.name, 'boot': self.boot, 'status': self.last_status, 'last_error': self.last_error, 'jobs': self._job_cards(), 'simulation': simulation, 'command': command,
                 'textures': self.show_textures, 'style': self.style, 'outline': self._outlined(),
                 'problem': self.backend_problem, 'gizmo': self.gizmo_mode, 'snap': self.snap, 'start': self.start_screen,
                 'viewers': len(self.server.get_clients()),  # 0 while the page's websocket never reached the 3D view
@@ -4852,7 +4886,7 @@ class Editor:
         meaning = (meta.get('label') or field).split('（')[0]
         unit = meta.get('units') or info.get('unit')
         note = f'[{shape}] {entity} 的{meaning}' + (f'（{unit}）' if unit else '')
-        source = Path(self.scene).parent / 'policy.py'
+        source = self.policy_file()
         text = source.read_text()
         taken = {node.name for node in ast.parse(text).body if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
         model = type_name(name)
@@ -4867,9 +4901,10 @@ class Editor:
                 f"        return {{'{part}': obs.{token}}}  # {note}\n")
         payload = self.collect()
         payload['layers'] = {'add': {'name': name, 'model': f'.policy:{model}', 'period': period, 'inputs': [token]}}
+        self.checkpoint()
         source.write_text(text.rstrip('\n') + '\n' + stub)
         try:
-            self._apply(payload)
+            self._apply(payload, record=False)
         except Exception:
             source.write_text(text)
             raise
@@ -5323,7 +5358,7 @@ class Editor:
 
     def _ui_simulation(self, request):
         from shared.assembly.editing import simulation_settings
-        _, choices, current = simulation_settings(self.target)
+        _, choices, current = simulation_settings(self.recipe_scene())
         name, value = request.get('name'), request.get('value')
         if name not in choices or value not in choices[name]:
             raise ValueError(f'没有这个选项：{name} = {value}')
@@ -6216,7 +6251,7 @@ class Editor:
         """Edits not yet in scene.yaml (pending fields, structural edits held in the working copy) or train.yaml."""
         return self.dirty() or self.disk_text != self.saved_text or bool(self.pending.get('simulation')) \
             or bool(self.pending.get('training')) or self.pending.get('randomization') is not None \
-            or self.pending.get('hardware') is not None
+            or self.pending.get('hardware') is not None or bool(getattr(self, 'files', None) and self.files.changed())
 
     def dirty(self):
         try:
@@ -6238,7 +6273,7 @@ class Editor:
     def _apply(self, payload, *, select=None, record=True):
         if record:
             self.checkpoint()
-        result = apply_edits(self.scene, payload)
+        result = apply_edits(self.scene, payload, source_directory=self.source_directory())
         if select is not None:
             self.selected = select
         self.load(result['snapshot'])
@@ -6246,49 +6281,24 @@ class Editor:
 
     @action
     def save(self, *, quiet=False):
-        # Saving is not an undo step: undo still returns to the edit before it.
-        simulation = dict(self.pending.get('simulation') or {})  # applying reloads, which clears pending
-        training = dict(self.pending.get('training') or {})
-        randomization = copy.deepcopy(self.pending.get('randomization'))
-        hardware = self.pending.get('hardware')
-        result = self._apply(self.collect(), record=False)
-        if self.target.read_text() != self.saved_text:
-            raise ValueError('scene.yaml 已在编辑器外被修改，未覆盖；点击“放弃修改并重新加载”读取新内容')
-        text = self.scene.read_text()
-        result = {**result, 'changed': text != self.saved_text}
-        if simulation:
-            from shared.assembly.editing import write_simulation_settings
-            write_simulation_settings(self.target, simulation)
-            self.pending['simulation'] = {}
-            result['changed'] = True
-            self._show_simulation()
-        if training:
-            from shared.assembly.editing import write_training_settings, write_training_recipe
-            write_training_settings(self.target, {key: value for key, value in training.items()
-                                                 if key in ('hidden_dims', 'action_std')})
-            write_training_recipe(self.target, {key: value for key, value in training.items()
-                                                if key not in ('hidden_dims', 'action_std')})
-            self.pending['training'] = {}
-            result['changed'] = True
-        if randomization is not None:
-            from shared.assembly.editing import write_randomization
-            write_randomization(self.target, randomization)
-            result['changed'] = True
-        if hardware is not None:
-            from shared.assembly.editing import write_hardware_settings
-            write_hardware_settings(self.target, hardware)
-            self.pending['hardware'] = None
-            result['changed'] = True
-        if result['changed']:
-            temporary = self.target.with_name(f'.{self.target.name}.save')
-            temporary.write_text(text)
-            os.replace(temporary, self.target)
-            self.saved_text = text
+        from tools.editor_code import stage
+        stage(self)
+        errors = self.files.diagnostics()
+        if errors:
+            error = errors[0]
+            raise ValueError(f"{error['path']}:{error['line']} {error['message']}")
+        result = self.files.commit()
+        self.saved_text = self.target.read_text()
         if self.draft:
             from shared.assembly.starter import publish_draft
             exporting = bool(self.export_thread and self.export_thread.is_alive())
             self.discard_copy()  # not part of the published project
+            from tools.editor_files import GitHistory
+            old_history = GitHistory(self.files.root, self.files.state)
             target, self.draft = publish_draft(self.target, self.draft).resolve(), None
+            new_history = GitHistory(target.parent, self.files.state)
+            if old_history.repo.exists() and not new_history.repo.exists():
+                old_history.repo.rename(new_history.repo)
             self.scene = None
             self._edit(target)
             self.load()
@@ -6300,7 +6310,7 @@ class Editor:
             self.report(f'环境已保存：{target.parent}；训练模型和任务可继续配置')
             return result
         if not quiet:
-            self.report('已写入 scene.yaml；训练前请运行 run.py check' if result['changed'] else '没有配置变化')
+            self.report('项目已保存 · 版本 ' + result['commit'][:8] if result['changed'] else '没有待保存的修改')
         return result
 
     def _save_first(self):
@@ -6324,7 +6334,7 @@ class Editor:
                     'labels': dict(self.labels), 'parameters': dict(self.parameters),
                     'pending': copy.deepcopy(self.pending), 'train': self.train_role,
                     'observations': frozenset(key for key, on in self.observation_enabled.items() if on),
-                    'selected': self.selected, 'task': self._task_text(), 'task_draft': copy.deepcopy(self.task_draft)}
+                    'selected': self.selected, 'files': self.files.contents() if getattr(self, 'files', None) else {}, 'task': self._task_text(), 'task_draft': copy.deepcopy(self.task_draft)}
 
     def _task_text(self):
         """task.py as written now (the task card writes it at once; undo restores it with the scene)."""
@@ -6333,8 +6343,8 @@ class Editor:
 
     @staticmethod
     def same_state(a, b):
-        plain = ('text', 'labels', 'parameters', 'pending', 'train', 'observations', 'task', 'task_draft')
-        if any(a[key] != b[key] for key in plain) or a['nodes'].keys() != b['nodes'].keys():
+        plain = ('text', 'labels', 'parameters', 'pending', 'train', 'observations', 'task', 'task_draft', 'files')
+        if any(a.get(key) != b.get(key) for key in plain) or a['nodes'].keys() != b['nodes'].keys():
             return False
         return all(np.allclose(a['nodes'][key], b['nodes'][key], atol=1e-9) for key in a['nodes'])
 
@@ -6382,7 +6392,9 @@ class Editor:
         state = source.pop()
         target.append(current)
         self.undo_tag, self.open_section = None, None
-        if state['task'] != current['task'] and state['task'] is not None:
+        if getattr(self, 'files', None) and 'files' in state:
+            self.files.restore(state['files'])
+        elif state['task'] != current['task'] and state['task'] is not None:
             self.task_file().write_text(state['task'])
         self.task_draft = copy.deepcopy(state['task_draft'])
         self.panel_revision += 1
@@ -6393,7 +6405,7 @@ class Editor:
             os.replace(temporary, self.scene)
             self.load(state=state)
         else:
-            self.load(self.snapshot, state=state)
+            self.load(state=state)
         self.report(f'已{verb}（剩余 {len(self.undo)} 步可撤回）')
 
     # ----------------------------------------------------------- native meshes
@@ -6616,7 +6628,7 @@ class Editor:
         self.simulation_items = []
         gui = self.server.gui
         try:
-            backend, choices, current = simulation_settings(self.target)
+            backend, choices, current = simulation_settings(self.recipe_scene())
         except Exception as error:  # noqa: BLE001 - a project without a readable recipe
             with self.simulation_folder:
                 self.simulation_items.append(gui.add_markdown(f'<small>读不到 train.yaml：{html.escape(str(error))}</small>'))
@@ -7904,6 +7916,7 @@ class Editor:
                 catalog=self.library_catalog, asset=self.library_asset, status=self.library_status, add=self.library_add,
                 shelf_get=self.shelf_get, shelf_post=self.shelf_post, shelf_picture=self.shelf_picture,
                 outliner_get=self.outliner_get, outliner_post=self.outliner_post, ui_get=self.ui_get, ui_post=self.ui_post,
+                code_get=self.code_get, code_post=self.code_post,
                 ui_camera=self.ui_camera, import_file=self.import_file, import_finish=self.import_finish, import_needs=self.import_needs,
                 jobs_get=self.jobs_get, jobs_post=self.jobs_post, job_video=self.job_video, job_download=self.job_download,
                 project_thumbnail=lambda name: project_thumbnail(ROOT / 'projects' / name) if re.fullmatch(r'[\w.-]+', name) else None,

@@ -125,8 +125,9 @@ def policy_section(data):
 class SceneDocument:
     """Edit one scene.yaml, retaining its comments, templates and unknown fields."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, source_directory=None):
         self.path = Path(path).expanduser().resolve()
+        self.source_directory = Path(source_directory) if source_directory else self.path.parent
         self.yaml = YAML(typ="rt")
         self.yaml.preserve_quotes = True
         self.yaml.width = 120
@@ -703,7 +704,7 @@ class SceneDocument:
             raise ValueError("Choose a nonempty ordered list of unique observation terms")
         observations = self.data.setdefault("observations", {})
         from .entity_information import signal_profile
-        if (self.path.parent / 'task.py').is_file():
+        if (self.source_directory / 'task.py').is_file():
             observations[profile] = list(terms)
             if any(signal_profile(name).startswith('camera__') for name in terms):
                 self.data.setdefault('application', {})['enable_cameras'] = True
@@ -761,7 +762,7 @@ class SceneDocument:
                                       isinstance(settings["weight"], bool) or not isfinite(settings["weight"])):
             raise ValueError("Reward weight must be a finite number")
         from .catalog import describe_scene
-        catalog = describe_scene(_plain(self.data), directory=self.path.parent)
+        catalog = describe_scene(_plain(self.data), directory=self.path.parent, source_directory=self.source_directory)
         candidates = {item["id"] for item in catalog["rewards"] if "enabled" in item}
         if name not in candidates:
             raise ValueError(f"Unknown task reward: {name}. Add custom reward terms in YAML first.")
@@ -867,7 +868,7 @@ class SceneDocument:
         from .catalog import describe_scene
         from .visuals import load_visuals
         visuals = load_visuals(self.path, self) if self.data == self.original else {}
-        catalog = describe_scene(_plain(self.data), directory=self.path.parent)
+        catalog = describe_scene(_plain(self.data), directory=self.path.parent, source_directory=self.source_directory)
         asset_previews = {entry["id"]: entry.get("preview") for entry in catalog.get("assets", [])}
         entity_metadata = {entry["path"]: entry for entry in catalog["entities"]}
         entities = []
@@ -935,7 +936,7 @@ class SceneDocument:
         """The internal control mapping (layers.control_from_policy for a ``policy:``), {} without a policy."""
         if 'policy' in self.data:
             from .layers import control_from_policy
-            return control_from_policy(_plain(self.data['policy']), self.path.parent)
+            return control_from_policy(_plain(self.data['policy']), self.source_directory)
         return self.data.get('control', {})
 
     def _interface(self):
@@ -946,9 +947,9 @@ class SceneDocument:
         self.check_revision(expected)
         if self.data == self.original:
             return False
-        if (self.path.parent / 'task.py').is_file():
+        if (self.source_directory / 'task.py').is_file():
             from .object_schema import generate
-            generate(self.path, settings=_plain(self.data), write=False)
+            generate(self.path, settings=_plain(self.data), source_directory=self.source_directory, write=False)
         buffer = StringIO()
         self.yaml.dump(self.data, buffer)
         content = buffer.getvalue()
@@ -969,9 +970,9 @@ class SceneDocument:
                 os.unlink(filename)
         self.files[str(self.path)] = sha256(self.path.read_bytes()).hexdigest()
         self.original = deepcopy(self.data)
-        if (self.path.parent / 'task.py').is_file():
+        if (self.source_directory / 'task.py').is_file():
             from .object_schema import generate
-            generate(self.path)
+            generate(self.path, source_directory=self.source_directory)
         return True
 
 
@@ -1001,12 +1002,12 @@ def _preview(node, directory, metadata=None):
             "note": "Schematic proxy only: dimensions, body frames and generated terrain are not physical previews"}
 
 
-def apply_edits(path, payload):
+def apply_edits(path, payload, *, source_directory=None):
     """Apply explicit edits from a CLI/Blender snapshot; fail on external changes."""
     allowed = {"policy_create", "layers", "control_train", "control_modes", "components", "revision", "entities", "visualization", "observations", "actions", "rewards", "task", "variables", "add_entities", "connections", "layout_groups", "remove_entities", "layout_parents", "labels", "selectable", "rename"}
     if not isinstance(payload, dict) or payload.keys() - allowed:
         raise ValueError("Unknown edit payload fields; expected revision, entities, visualization, observations, actions, components, rewards, add_entities, connections or layout_groups")
-    document = SceneDocument(path)
+    document = SceneDocument(path, source_directory=source_directory)
     if "revision" not in payload:
         raise ValueError("Edits require the revision returned by inspect")
     document.check_revision(payload["revision"])

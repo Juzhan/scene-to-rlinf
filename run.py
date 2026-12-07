@@ -106,12 +106,20 @@ def declares_backend(directory, overrides=()):
         OmegaConf.select(OmegaConf.load(path), "env.train.init_params.backend") for path in recipe_paths(directory))
 
 
-def compose_project(name, config="train", overrides=(), *, register=True):
+def compose_project(name, config="train", overrides=(), *, register=True, source=None):
     from hydra import compose, initialize_config_dir
 
     if not name.isidentifier() or not config.isidentifier():
         raise ValueError("Project and configuration names must be Python identifiers")
-    directory = ROOT / "projects" / name
+    directory = Path(source).resolve() if source else ROOT / "projects" / name
+    if source:
+        import json
+        marker = directory / '.source-version.json'
+        if not directory.name.isidentifier() or not marker.is_file() or json.loads(marker.read_text()).get('project') != name:
+            raise ValueError('--source requires a frozen source copy of this project')
+        # A unique importable package also reaches interface-probe subprocesses via PYTHONPATH.
+        sys.path.insert(0, str(directory.parent))
+        os.environ['PYTHONPATH'] = os.pathsep.join([str(directory.parent), os.environ.get('PYTHONPATH', '')])
     has_project_module = (directory / "project.py").is_file()
     if not has_project_module and not (directory / "__init__.py").is_file():
         raise ValueError(f"Unknown project: {name}")
@@ -128,7 +136,8 @@ def compose_project(name, config="train", overrides=(), *, register=True):
     follow_train_backend(cfg, overrides)
     _configure_checkpoint_interval(cfg)
     _configure_batches(cfg)
-    extension = f"projects.{name}.project" if has_project_module else f"projects.{name}"
+    package = directory.name if source else f"projects.{name}"
+    extension = package + ".project" if has_project_module else package
     os.environ["RLINF_EXT_MODULE"] = extension
     module = import_module(extension)
     if register and cfg.runner.get("task_type") != "sft":
@@ -263,6 +272,7 @@ def main():
     parser.add_argument("operation", choices=("list", "check", "smoke", "probe", "view", "record", "train", "evaluate", "new", "edit", "catalog"))
     parser.add_argument("project", nargs="?")
     parser.add_argument("--config", default="train")
+    parser.add_argument("--source", type=Path, help="Use a source copy frozen at browser submission")
     parser.add_argument("--snapshot", type=Path, help="Use the frozen project and recipe from a saved run")
     parser.add_argument("--allow-scene-change", action="store_true", help="Evaluate an intentionally changed scene with the same policy interface")
     parser.add_argument("--allow-shared-change", action="store_true", help="Explicitly accept and record changed shared framework code")
@@ -273,6 +283,10 @@ def main():
     parser.add_argument("--board", action="store_true", help="train: serve this experiment's TensorBoard records while training")
     parser.add_argument("--board-port", type=int, default=6006, help="first TensorBoard port to try (default 6006)")
     args, overrides = parser.parse_known_args()
+    if args.source and args.operation not in ("check", "smoke", "train"):
+        parser.error("--source supports check, smoke and train; use --snapshot for saved runs")
+    if args.source and args.snapshot:
+        parser.error("Use either --source or --snapshot")
     if args.board and args.operation != "train":
         parser.error("--board is only available for train")
     if (args.conditions or args.condition) and args.operation != "evaluate":
@@ -323,7 +337,7 @@ def main():
         if not snapshot_operation:
             module.register()
     elif snapshot_operation:
-        cfg, module = compose_project(args.project, args.config, overrides, register=False)
+        cfg, module = compose_project(args.project, args.config, overrides, register=False, source=args.source)
         if cfg.runner.get("task_type") == "sft":
             if args.board:
                 parser.error("--board is not wired into project SFT recipes yet")
@@ -351,7 +365,7 @@ def main():
                 allow_shared_change=args.allow_shared_change, allow_legacy_checkpoint=args.allow_legacy_checkpoint,
                 overrides=overrides)
     else:
-        cfg, module = compose_project(args.project, args.config, overrides)
+        cfg, module = compose_project(args.project, args.config, overrides, source=args.source)
         if cfg.runner.get("task_type") == "sft":
             return execute_project_recipe(cfg, module, args.operation, preview_options)
     if snapshot_operation:
@@ -411,7 +425,7 @@ def main():
         print("PASS static project configuration and registration; no simulator or model instantiated")
         for warning in (report or {}).get("warnings") or ():
             print(f"WARN {warning}")
-        if not declares_backend(ROOT / "projects" / args.project, overrides):
+        if not declares_backend(args.source or ROOT / "projects" / args.project, overrides):
             print(f"WARN the project recipes do not set env.train.init_params.backend; running on the shared default "
                   f"{OmegaConf.select(environment, 'init_params.backend')!r} (configs/state_ppo.yaml); "
                   "new projects name isaaclab3")
