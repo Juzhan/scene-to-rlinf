@@ -1931,16 +1931,18 @@ def object_layer(path, prim, convex=False):
     return output
 
 
-def rigid_body_layer(path, scale=(1., 1., 1.)):
+def rigid_body_layer(path, scale=(1., 1., 1.), convex=True):
     """A cached USD layer over ``path``, a single dynamic rigid body (``usd_object`` without joints): its mesh
-    colliders as convex hulls, and with a ``scale`` its inertia and centre of mass taken from the scaled shape.
-    Returns the layer path.
+    colliders as convex hulls (unless ``convex`` is false), and with a ``scale`` its inertia and centre of mass
+    taken from the scaled shape. Returns the layer path.
 
     - A triangle-mesh or ``sdf`` collider (SimReady authors PhysX's ``sdf``) on a body that moves lets thin
       parts pass through on Newton: closing Franka fingers cut through a 5 cm SimReady box and squeezed it out.
       A convex hull holds (as imported objects get, shared/asset_import.py); a hollow object (a bowl, a crate)
       loses its cavity, so keep such objects fixed (``fix_root_link``: unchanged) or give them a convex
-      decomposition in the USD (kept).
+      decomposition in the USD (kept). A non-convex body whose own shape is its working surface, such as a bat
+      whose thick handle and thin blade are one mesh, gets a hull that tilts the face: ``convex=False`` keeps
+      the authored collider.
     - The spawn ``scale`` shrinks the geometry but not an authored mass, inertia or centre of mass: a SimReady
       box scaled 0.2 kept its 26 cm box's inertia (~1000x a 5 cm cube's) and a centre of mass 17 cm off. Those
       two are left for the engine to compute from the scaled colliders, for the authored mass. The mass itself
@@ -1951,7 +1953,8 @@ def rigid_body_layer(path, scale=(1., 1., 1.)):
     scale = tuple(float(value) for value in scale)
     scaled = any(abs(value - 1.) > 1e-9 for value in scale)
     key = hashlib.sha256(json.dumps({'source': source_hashes(path), 'scale': [round(v, 9) for v in scale],
-                                     'writer': digest(__file__)}, sort_keys=True).encode()).hexdigest()[:12]
+                                     'convex': bool(convex), 'writer': digest(__file__)},
+                                    sort_keys=True).encode()).hexdigest()[:12]
     output = ROOT / '.cache/usd_objects' / f'{path.stem}_rigid_{key}.usda'
     if output.is_file():
         return output
@@ -1968,7 +1971,7 @@ def rigid_body_layer(path, scale=(1., 1., 1.)):
     out.SetDefaultPrim(wrapper)
 
     def wanted(prim):
-        collider = prim.IsA(UsdGeom.Mesh) and prim.HasAPI(UsdPhysics.CollisionAPI) and (
+        collider = convex and prim.IsA(UsdGeom.Mesh) and prim.HasAPI(UsdPhysics.CollisionAPI) and (
             not prim.HasAPI(UsdPhysics.MeshCollisionAPI)
             or UsdPhysics.MeshCollisionAPI(prim).GetApproximationAttr().Get() in (None, 'none', 'sdf', 'meshSimplification'))
         return collider, prim.HasAPI(UsdPhysics.MassAPI) and scaled

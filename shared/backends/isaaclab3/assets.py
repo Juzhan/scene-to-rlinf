@@ -294,7 +294,7 @@ def _pd_actuators(usd_path, actuators, joints, followers=()):
 
 def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dict | None = None,
                exclude: list | None = None, prim: str | None = None, moved: dict | None = None,
-               actuators: dict | None = None, couplings: dict | None = None):
+               actuators: dict | None = None, couplings: dict | None = None, collider: str = 'convex_hull'):
     """Imported USD object, simulated as its UsdPhysics schemas say (``usd_body_structure``).
 
     One rigid body is a dynamic rigid object; jointed bodies are an articulation without actuators,
@@ -319,6 +319,9 @@ def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dic
     orientation}`` in the entity frame; ``scene_edit_layer``, shared/assembly/composition.py).
     ``prim`` takes one object out of such a scene (relative to the default prim; ``object_layer``): the
     entity is that object alone, placed at its own origin (``object_pose``), static until it has a mass.
+    ``collider`` (a single moving rigid body): ``convex_hull`` (default) replaces its mesh colliders with
+    convex hulls (``rigid_body_layer``); ``authored`` keeps the USD's, for a non-convex body whose hull would
+    change its working surface (a bat: the hull over handle and blade tilts the face).
     ``fix_root_link`` fixes the object in place: the articulation root, or the rigid body made
     kinematic. A USD without rigid bodies stays static geometry (terrain tiles); with a ``mass`` its
     root becomes the rigid body. ``mass`` replaces the authored mass of a single body and is required
@@ -359,8 +362,10 @@ def usd_object(usd_path, mass=None, scale=1.0, fix_root_link=False, springs: dic
         raise ValueError(f'{usd_path}: springs and couplings act on movable joints; this object has none')
     layer = scene_edit_layer(path, exclude, moved) if exclude or moved else path
     layer = joint_spring_layer(layer, springs) if springs else layer
+    if collider not in ('convex_hull', 'authored'):
+        raise ValueError(f"{usd_path}: collider must be 'convex_hull' or 'authored', not {collider!r}")
     if structure == 'rigid' and not fix_root_link:  # a body that moves: convex colliders, mass scaled with it
-        layer = rigid_body_layer(layer, given)
+        layer = rigid_body_layer(layer, given, convex=collider == 'convex_hull')
     spawn = sim.UsdFileCfg(usd_path=str(joint_coupling_layer(layer, couplings) if couplings else layer), scale=scale)
     if structure == 'articulation':
         if mass is not None:
