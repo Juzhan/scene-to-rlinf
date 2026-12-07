@@ -13,7 +13,7 @@ its native event terms::
         com: {bodies: [base], x: [-0.03, 0.03], y: [-0.03, 0.03]}
         push: {interval_s: [8, 12], velocity: {x: [-0.5, 0.5], y: [-0.5, 0.5]}}
         actuator: {stiffness: [0.5, 1.0], damping: [0.5, 1.5], distribution: log_uniform}
-        latency: {steps: [0, 2]}
+        latency: {steps: [0, 2], time_constant_s: [0.1, 0.2]}
       ball:
         observation_noise:
           position: {bias: 0.003, drift: 0.004, drift_time: 2.0, white: 0.001}
@@ -27,6 +27,9 @@ partner the pair gets :func:`unit_contact_friction` of it under the scene's
 ``actuator`` scales a robot's joint stiffness and damping (its PD gains: soft, sagging servos).
 ``latency`` delays a driven robot's joint targets by a whole number of the policy's decision steps,
 drawn per environment at every reset, so the policy acts on what it saw that many steps earlier.
+Its optional ``time_constant_s`` then passes the delayed targets through a first-order lag at the
+physics rate (time constant drawn per environment at every reset): a servo that eases toward each
+new target, as a position-controlled arm with its own trajectory planner does.
 ``observation_noise`` is a sensor model on what the policy layers read (``<entity>.<quantity>``,
 never the Task): per element a bias drawn at every reset, a slow drift (an Ornstein-Uhlenbeck
 process with standard deviation ``drift`` and time constant ``drift_time`` seconds) and white
@@ -170,9 +173,11 @@ def resolve(spec, description):
                                                   for gain in ACTUATOR_GAINS if gain in value}))
                 continue
             if prop == 'latency':
-                if value.keys() != {'steps'}:
-                    raise ValueError(f'{place}: expected steps: [low, high]')
-                result.append(Randomization(path, key, prop, range=_steps(f'{place}.steps', value['steps'])))
+                if 'steps' not in value or value.keys() - {'steps', 'time_constant_s'}:
+                    raise ValueError(f'{place}: expected steps: [low, high], optional time_constant_s: [low, high]')
+                lag = ({'time_constant_s': _range(f'{place}.time_constant_s', value['time_constant_s'], positive=True)}
+                       if 'time_constant_s' in value else {})
+                result.append(Randomization(path, key, prop, range=_steps(f'{place}.steps', value['steps']), axes=lag))
                 continue
             if prop == 'observation_noise':
                 result.append(Randomization(path, key, prop, axes=_noise(place, value)))
@@ -229,6 +234,12 @@ def noise_sources(randomizations):
 def latency_steps(randomizations):
     """``{robot scene key: (low, high)}`` decision steps by which its targets are delayed."""
     return {item.key: item.range for item in randomizations if item.property == 'latency'}
+
+
+def latency_lags(randomizations):
+    """``{robot scene key: (low, high)}`` time constants (s) of the first-order lag after the delay."""
+    return {item.key: item.axes['time_constant_s'] for item in randomizations
+            if item.property == 'latency' and 'time_constant_s' in item.axes}
 
 
 def unit_contact_friction(value, settings):

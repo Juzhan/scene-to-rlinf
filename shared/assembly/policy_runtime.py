@@ -87,6 +87,49 @@ class TargetDelay:
         return delayed
 
 
+class TargetLag:
+    """``randomization.<robot>.latency.time_constant_s``: a robot's joint targets reach its controller through a
+    first-order lag advanced once per physics step ``dt``, its time constant drawn per environment from
+    ``[low, high]`` at every reset. After a reset the first target is taken as is, so a new episode starts
+    without easing in from the previous one."""
+
+    def __init__(self, ranges, num_envs, dt, device):
+        if not dt > 0:
+            raise ValueError('the lag needs a positive physics step')
+        self.ranges, self.dt = dict(ranges), float(dt)
+        self.alphas = {key: torch.zeros(num_envs, 1, device=device) for key in self.ranges}
+        self.fresh = torch.ones(num_envs, dtype=torch.bool, device=device)
+        self.state = {}
+        self.reset(None)
+
+    def reset(self, env_ids):
+        rows = slice(None) if env_ids is None else env_ids
+        for key, (low, high) in self.ranges.items():
+            count = self.alphas[key][rows].shape[0]
+            tau = low + (high - low) * torch.rand(count, 1, device=self.fresh.device)
+            self.alphas[key][rows] = 1 - torch.exp(-self.dt / tau)
+        self.fresh[rows] = True
+
+    def __call__(self, targets, robot_of):
+        """``targets`` {endpoint: [B, n]} -> the lagged targets after one more physics step."""
+        if not self.ranges:
+            return targets
+        lagged = {}
+        for name, value in targets.items():
+            key = robot_of.get(name)
+            if key not in self.alphas:
+                lagged[name] = value
+                continue
+            state = self.state.get(name)
+            if state is None:
+                state = self.state[name] = value.clone()
+            state[self.fresh] = value[self.fresh]
+            state += self.alphas[key] * (value - state)
+            lagged[name] = state.clone()
+        self.fresh[:] = False
+        return lagged
+
+
 class ComponentInput:
     """Read named native tensors without flattening or encoding; a declared ``observation_noise`` is the only noise
     added (:class:`ObservationNoise`).

@@ -6,7 +6,7 @@ chain and hands decoded targets to Isaac Lab 3's own joint action terms.
 from functools import lru_cache
 from shared.assembly.control import load_factory
 from shared.assembly.policy_runtime import ComponentInput as BaseInput, FeedbackChain as BaseChain, TargetDelay, \
-    validate_targets
+    TargetLag, validate_targets
 
 
 class ComponentInput(BaseInput):
@@ -48,9 +48,11 @@ def _config_type():
                     occupied.add(key)
             dimension = sum(endpoint.action_dim for endpoint in self.endpoints.values())
             self.chain = FeedbackChain(cfg.control, cfg.dt, env, dimension, cfg.settings)
-            from shared.assembly.randomization import latency_steps
-            self.delay = TargetDelay(latency_steps((cfg.settings or {}).get('_randomization', ())), env.num_envs,
-                                     env.device)
+            from shared.assembly.randomization import latency_lags, latency_steps
+            randomization = (cfg.settings or {}).get('_randomization', ())
+            self.delay = TargetDelay(latency_steps(randomization), env.num_envs, env.device)
+            self.lag = TargetLag(latency_lags(randomization), env.num_envs, cfg.dt, env.device)
+            self.targets = None
             self.robot_of = {name: endpoint.cfg.asset_name for name, endpoint in self.endpoints.items()}
 
         @property
@@ -65,14 +67,21 @@ def _config_type():
             if (self.chain.tick - 1) % self.chain.periods[self.chain.driver] == 0:
                 targets = self.chain.decode(action, self.chain.readers[self.chain.driver]())
                 validate_targets(targets, self.endpoints, self.chain.env.num_envs, action.device)
-                targets = self.delay(targets, self.robot_of)
+                self.targets = self.delay(targets, self.robot_of)
+                if not self.lag.ranges:
+                    for name, endpoint in self.endpoints.items():
+                        endpoint.process_actions(self.targets[name])
+            if self.lag.ranges and self.targets is not None:
+                # The lag advances every physics step, toward the latest (delayed) decision's targets.
+                lagged = self.lag(self.targets, self.robot_of)
                 for name, endpoint in self.endpoints.items():
-                    endpoint.process_actions(targets[name])
+                    endpoint.process_actions(lagged[name])
             for endpoint in self.endpoints.values():
                 endpoint.apply_actions()
         def reset(self, env_ids=None):
             self.chain.reset(env_ids)
             self.delay.reset(env_ids)
+            self.lag.reset(env_ids)
             for endpoint in self.endpoints.values():
                 endpoint.reset(env_ids)
 
