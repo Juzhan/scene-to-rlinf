@@ -198,7 +198,7 @@ def command(job, phase, checkpoint=None, episodes=None):
             weights = _servers.remote_path(entry, weights)
         # Initialized from those weights, the project as it is now (task and rewards may have changed; the policy's
         # inputs and actions may not: run.py checks them against that run's snapshot). Optimizer and epochs start anew.
-        return ['bash', 'run.sh', 'train', project, *source, '--allow-scene-change', f'+actor.model.initial_checkpoint={weights}']
+        return ['bash', 'run.sh', 'train', project, *source, '--allow-scene-change', f'++actor.model.initial_checkpoint={weights}']
     snapshot, checkpoint = job.get('snapshot'), checkpoint or job.get('checkpoint')
     if not snapshot or not checkpoint:
         raise ValueError(f'{PHASE_LABELS[phase]}需要训练产生的快照和检查点')

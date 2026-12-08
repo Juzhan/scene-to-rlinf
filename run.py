@@ -356,9 +356,11 @@ def main():
         from shared.experiments import checkpoint_compatibility, effective_checkpoint, prepare_replay
         checkpoint = effective_checkpoint(cfg, args.operation, preview_options.checkpoint if preview_options else None)
         if args.operation == "train" and not cfg.runner.get("resume_dir"):
+            # Initial weights only need the policy interface (inputs, actions, policy.py) of the run that made them:
+            # the shared code that run used does not decide this new run, which records its own.
             replay_report = checkpoint_compatibility(
                 cfg, module, checkpoint, allow_scene_change=args.allow_scene_change,
-                allow_shared_change=args.allow_shared_change, allow_legacy_checkpoint=args.allow_legacy_checkpoint)
+                allow_shared_change=True, allow_legacy_checkpoint=args.allow_legacy_checkpoint)
         else:
             cfg, module, replay_report = prepare_replay(
                 cfg, module, checkpoint=checkpoint, allow_scene_change=args.allow_scene_change,

@@ -26,7 +26,7 @@ bash run.sh edit --scene path/scene.yaml --port 8093 --no-native-preview
 
 输入停顿后会暂存代码草稿。预设、任务卡、增加网络类也写同一份草稿，**保存项目 / Ctrl+S**
 才把源码、场景和训练配置一起写回原项目。图形编辑仍可撤回/重做；代码输入有编辑器自己的 Ctrl+Z。
-若终端或另一个编辑器改了原文件，保存会拒绝覆盖，保留草稿供比较和下载。
+终端或另一个编辑器改了原文件时：编辑器里没改过的文件，保存时直接采用外部的新内容；两边都改过且内容不同，保存会拒绝覆盖，保留草稿供比较和下载。
 每个文件用原子替换，普通写入失败会回滚本次已写文件；不承诺机器掉电时的多文件事务。
 
 **版本** 查看保存历史、查看某文件的旧内容，并可恢复整个项目到草稿，确认后再保存。
@@ -188,7 +188,7 @@ npm run build
   - isaaclab3 的快速测试物理跑在 CPU 上（`env.train.init_params.device=cpu`，只有画面在 GPU 上，约 1 GB），训练进行中也能测，不拖慢训练。
   - 训练之后共享代码改过时也照样运行（`--allow-shared-change`，策略的输入、动作与 policy.py 仍按快照核对），结果卡注明改过的文件；失败时显示日志里最后的错误。
   - 同一项目同时只测一个。结果只记在那个存档上（`tests[step].quick`），不改这次运行的结果，也不覆盖那个存档已有的完整评估（结果卡仍显示完整评估，快速测试另起一行，视频是最新一次的）。多环境的完整评估是训练后的 evaluate 阶段。
-- **接着训练**：以所选存档的权重为起点，按项目现在的任务、奖励和训练设置新开一次训练（`run.py train <项目> --allow-scene-change +actor.model.initial_checkpoint=<full_weights.pt>`），运行页标出起点。优化器、学习率进度和轮数从头开始，不是完整续训；策略的输入、动作和 policy.py 须与那次一致，否则启动时报错。
+- **接着训练**：以所选存档的权重为起点，按项目现在的任务、奖励和训练设置新开一次训练（`run.py train <项目> --allow-scene-change ++actor.model.initial_checkpoint=<full_weights.pt>`，项目 train.yaml 已写的初始权重被它覆盖），运行页标出起点。优化器、学习率进度和轮数从头开始，不是完整续训；策略的输入、动作和 policy.py 须与那次一致，否则启动时报错。
 - **下载**：所选存档的 zip（`tools/policy_export.py`），含被训练层的权重、快照里的 policy.py / observation.py、它们用到的少数 shared 模块、interface.json（输入名称与形状、动作个数、关节顺序、决策步长）和 `run_policy.py`（只需 torch，载入权重并由观察算出动作与关节目标）。
 
 ## 细节

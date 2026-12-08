@@ -63,12 +63,18 @@ def test_edit_conflict_atomic_save_and_exact_git_contents(files):
 
 
 def test_external_change_never_overwritten(files):
+    """A file edited outside and not in the draft is taken as it is now; one edited on both sides is refused."""
     files.put('policy.py', 'value=2', files.get('policy.py')['revision'])
     (files.root / 'task.py').write_text('external=1')
+    result = files.commit()
+    assert result['files'] == ['policy.py'] and (files.root / 'policy.py').read_text() == 'value=2'
+    assert (files.root / 'task.py').read_text() == 'external=1' and files.get('task.py')['text'] == 'external=1'
+    assert GitHistory(files.root, files.state).file(result['commit'], 'task.py') == 'external=1'
+    files.put('task.py', 'mine=1', files.get('task.py')['revision'])
+    (files.root / 'task.py').write_text('external=2')
     with pytest.raises(FileConflict, match='task.py'):
         files.commit()
-    assert (files.root / 'policy.py').read_text() == 'value = 1\n'
-    assert (files.root / 'task.py').read_text() == 'external=1'
+    assert (files.root / 'task.py').read_text() == 'external=2'
 
 
 def test_git_failure_rolls_back_source_writes(files, monkeypatch):

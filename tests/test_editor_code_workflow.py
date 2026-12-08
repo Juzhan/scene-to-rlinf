@@ -40,6 +40,9 @@ try:
     post(editor, 'write', {'workspace': workspace, 'path': 'policy.py', 'text': row['text'] + marker, 'revision': row['revision']})
     editor.info['world/robot']['node'].local = F.transform((1.5, 0.5, 0.05), np.eye(3))
     editor.pending['training'] = {'hidden_dims': [64, 64]}
+    task = editor.files.get('task.py')  # edited here and outside: a real conflict
+    post(editor, 'write', {'workspace': workspace, 'path': 'task.py', 'text': task['text'] + '\n# browser edit\n',
+                           'revision': task['revision']})
     (root / 'task.py').write_text(original['task.py'] + '\n# external edit\n')
     try:
         editor.save.__wrapped__(editor)

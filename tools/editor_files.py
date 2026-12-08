@@ -166,6 +166,16 @@ class ProjectFiles:
             result[name] = self._cache[name][1]
         return result
 
+    def _adopt(self, name, text):
+        """Take the project's current ``text`` of ``name`` as both its base and its draft."""
+        self.original[name] = text
+        target = safe_path(self.directory, name)
+        if text is None:
+            target.unlink(missing_ok=True)
+        else:
+            atomic_text(target, text)
+        self._cache.pop(name, None)
+
     def changed(self):
         return {name: text for name, text in self.contents().items() if text != self.original.get(name)}
 
@@ -291,9 +301,16 @@ class ProjectFiles:
         """
         with project_lock(self.root, self.state):
             contents = self.contents()
-            for name, before in self.original.items():
-                if read_text(safe_path(self.root, name)) != before:
+            for name, before in list(self.original.items()):
+                outside = read_text(safe_path(self.root, name))
+                if outside == before:
+                    continue
+                mine = contents.get(name)
+                if mine != before and mine != outside:  # changed here and there, differently
                     raise FileConflict(f'{name} 已在编辑器外修改，未覆盖；重新加载或比较后再保存')
+                # Not edited here (or edited to the same text): the draft follows the file on disk.
+                self._adopt(name, outside)
+                contents[name] = outside
             for name in contents.keys() - self.original.keys():
                 if safe_path(self.root, name).exists():
                     raise FileConflict(f'{name} 已在编辑器外创建，未覆盖')
